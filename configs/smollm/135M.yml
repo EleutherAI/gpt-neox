@@ -1,4 +1,5 @@
 # Based on https://huggingface.co/HuggingFaceTB/SmolLM-135M/blob/main/config.json
+# and https://github.com/huggingface/smollm/blob/main/text/pretraining/smollm1/config_smollm1_135M.yaml
 
 {
   "pipe_parallel_size": 1,
@@ -37,5 +38,5 @@
   "tokenizer_type": "HFTokenizer",
   # "vocab-file": "/path/to/SmolLM-135M/tokenizer.json",
 
-  "init_method_std": 0.02
+  "init_method_std": 0.0416 # 1/sqrt(hidden_size), as in training
 }
