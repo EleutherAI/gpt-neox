@@ -101,6 +101,62 @@ BF16_DEFAULTS = {
     "immediate_grad_update": False,
 }
 
+
+def _resolve_precision(precision, config):
+    """Validate DeepSpeed precision options and enable the selected mode."""
+    if isinstance(precision, str):
+        precision = precision.lower()
+    if precision not in (None, "fp16", "bfloat16", "fp32"):
+        raise ValueError(
+            f"Unsupported precision {precision!r}. Use fp16, bfloat16 or fp32."
+        )
+
+    # DeeperSpeed also accepts the older spelling inside its config.
+    if "bfloat16" in config:
+        if "bf16" in config:
+            raise ValueError(
+                "Specify BF16 options only once using 'bf16' or 'bfloat16'."
+            )
+        config["bf16"] = config.pop("bfloat16")
+
+    for key, mode, defaults in (
+        ("fp16", "fp16", FP16_DEFAULTS),
+        ("bf16", "bfloat16", BF16_DEFAULTS),
+    ):
+        if key not in config:
+            continue
+        options = config[key]
+        if not isinstance(options, dict):
+            raise TypeError(f"{key} must be a dictionary")
+        unsupported = sorted(
+            f"{key}.{name}" for name in options if name not in defaults
+        )
+        if unsupported:
+            if key == "fp16" and ("type" in options or "fp16" in options):
+                raise ValueError(
+                    f"Unsupported legacy FP16 configuration: {', '.join(unsupported)}. "
+                    "Remove the legacy keys for FP16. For BF16 replace the fp16 "
+                    "section with top-level 'precision: bfloat16'."
+                )
+            raise ValueError(
+                f"Unsupported {key.upper()} configuration option(s): {', '.join(unsupported)}. "
+                f"Select {mode} with top-level 'precision' or '{key}.enabled'."
+            )
+        if "enabled" in options and not isinstance(options["enabled"], bool):
+            raise TypeError(f"{key}.enabled must be a boolean")
+        if options.get("enabled"):
+            if precision is not None and precision != mode:
+                raise ValueError(
+                    f"{key}.enabled conflicts with precision {precision!r}"
+                )
+            precision = mode
+
+    if precision in ("fp16", "bfloat16"):
+        key = "fp16" if precision == "fp16" else "bf16"
+        config[key] = {**config.get(key, {}), "enabled": True}
+    return precision or "fp32"
+
+
 # NeoX optimizer defaults
 OPT_DEFAULT = "Adam"
 OPT_PARAMS_DEFAULTS = {
@@ -704,7 +760,7 @@ class NeoXArgs(*BASE_CLASSES):
             # Check to make sure the key is not already changed from defaults, and raise an exception if it is
             # This is to prevent users from accidentally writing arguments both in deepspeed_extra_args and in the base level
             # of the configuration file
-            if hasattr(neox_args, key):
+            if key in neox_args:
                 raise ValueError(
                     f"Key {key} is already specified elsewhere. Reading in a different value from the 'deepspeed_extra_args' option in the configuration file will cause undefined behavior."
                 )
@@ -822,16 +878,11 @@ class NeoXArgs(*BASE_CLASSES):
         config = self.get_parent_class_value_dict_extra_ds(
             NeoXArgsDeepspeedConfig, only_non_defaults=True
         )
-        if self.precision == "fp16":
-            fp16_config = copy.deepcopy(FP16_DEFAULTS)
-            fp16_config.update(config.get("fp16", {}))
-            fp16_config["enabled"] = True
-            config["fp16"] = fp16_config
-        elif self.precision == "bfloat16":
-            bf16_config = copy.deepcopy(BF16_DEFAULTS)
-            bf16_config.update(config.get("bf16", {}))
-            bf16_config["enabled"] = True
-            config["bf16"] = bf16_config
+        precision = _resolve_precision(self.precision, config)
+        if precision == "fp16":
+            config["fp16"] = {**FP16_DEFAULTS, **config["fp16"]}
+        elif precision == "bfloat16":
+            config["bf16"] = {**BF16_DEFAULTS, **config["bf16"]}
         return config
 
     @property
@@ -1147,87 +1198,22 @@ class NeoXArgs(*BASE_CLASSES):
             }
         )
 
-        # Normalize precision before using it. validate_types() accepts Literal
-        # strings case-insensitively, so derived values must do the same.
-        if isinstance(self.precision, str):
-            self.update_value("precision", self.precision.lower())
-
-        for field_name in ["fp16", "bf16"]:
-            value = getattr(self, field_name)
-            if value is not None and not isinstance(value, dict):
-                raise TypeError(f"{field_name} must be a dictionary")
-
-        # These legacy keys were silently ignored by DeepSpeed. Precision is a
-        # top-level NeoX setting; the fp16 dictionary is only for DeepSpeed's
-        # actual FP16 options.
-        if self.fp16:
-            unsupported_keys = sorted({"fp16", "type"}.intersection(self.fp16))
-            if unsupported_keys:
-                keys = ", ".join(f"fp16.{key}" for key in unsupported_keys)
-                raise ValueError(
-                    f"Unsupported legacy FP16 configuration: {keys}. Set the "
-                    "top-level 'precision' field to 'fp16' or 'bfloat16' instead."
-                )
-
-            unsupported_keys = sorted(set(self.fp16).difference(FP16_DEFAULTS))
-            if unsupported_keys:
-                keys = ", ".join(f"fp16.{key}" for key in unsupported_keys)
-                raise ValueError(f"Unsupported FP16 configuration option(s): {keys}")
-
-        if self.bf16:
-            fp16_only_keys = {
-                "auto_cast",
-                "bf16",
-                "consecutive_hysteresis",
-                "hysteresis",
-                "initial_scale_power",
-                "loss_scale",
-                "loss_scale_window",
-                "min_loss_scale",
-                "type",
+        # Keep one copy of each precision section when serializing to workers.
+        # Both NeoX and DeepSpeed must select the same model dtype.
+        config = self.get_parent_class_value_dict_extra_ds(
+            NeoXArgsDeepspeedConfig, only_non_defaults=True
+        )
+        self.precision = _resolve_precision(self.precision, config)
+        self.fp16 = config.get("fp16")
+        self.bf16 = config.get("bf16")
+        if self.deepspeed_extra_args is not None:
+            self.deepspeed_extra_args = {
+                key: value
+                for key, value in self.deepspeed_extra_args.items()
+                if key not in ("fp16", "bf16", "bfloat16")
             }
-            unsupported_keys = sorted(fp16_only_keys.intersection(self.bf16))
-            if unsupported_keys:
-                keys = ", ".join(f"bf16.{key}" for key in unsupported_keys)
-                raise ValueError(
-                    f"Unsupported BF16 configuration: {keys}. BF16 does not use "
-                    "FP16 loss scaling; select it with top-level 'precision: bfloat16'."
-                )
 
-            unsupported_keys = sorted(set(self.bf16).difference(BF16_DEFAULTS))
-            if unsupported_keys:
-                keys = ", ".join(f"bf16.{key}" for key in unsupported_keys)
-                raise ValueError(f"Unsupported BF16 configuration option(s): {keys}")
-
-        # Derive precision from DeepSpeed-style enabled flags when an explicit
-        # top-level precision was not supplied.
-        if self.fp16 and self.fp16.get("enabled", False):
-            if self.precision is None:
-                self.update_value("precision", "fp16")
-            else:
-                if self.precision != "fp16":
-                    raise ValueError(
-                        "DeepSpeed fp16 is enabled but top-level precision is not fp16"
-                    )
-
-        if self.bf16 and self.bf16.get("enabled", False):
-            if self.precision is None:
-                self.update_value("precision", "bfloat16")
-            else:
-                if self.precision != "bfloat16":
-                    raise ValueError(
-                        "DeepSpeed bf16 is enabled but top-level precision is not bfloat16"
-                    )
-
-        if self.precision == "fp16":
-            fp16_args = copy.deepcopy(self.fp16) if self.fp16 else {}
-            fp16_args["enabled"] = True
-            self.update_value("fp16", fp16_args)
-        elif self.precision == "bfloat16":
-            bf16_args = copy.deepcopy(self.bf16) if self.bf16 else {}
-            bf16_args["enabled"] = True
-            self.update_value("bf16", bf16_args)
-
+        if self.precision == "bfloat16":
             zero_stage = (self.zero_optimization or ZERO_DEFAULTS)["stage"]
             if self.data_types is None:
                 fp32_grad_accum = False
@@ -1239,8 +1225,6 @@ class NeoXArgs(*BASE_CLASSES):
                 logging.warn(
                     "Outstanding DeepSpeed issue means that pp>0, zero1, and bf16 will break without fp32 grads"
                 )
-        else:
-            self.update_value("precision", "fp32")
 
         # zero optimization
         if self.zero_optimization is None:

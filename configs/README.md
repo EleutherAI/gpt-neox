@@ -336,6 +336,11 @@ derives `precision: bfloat16`. Explicit overrides—even when equal to a default
 are preserved. GPT-NeoX fills in any omitted values below. Only the listed keys
 are accepted.
 
+A precision section supplied through `deepspeed_extra_args` follows the same
+selection and validation rules. Specify each section once. For example, putting
+`loss_scale` in a top-level `fp16` section and another `fp16` section inside
+`deepspeed_extra_args` raises an error.
+
 #### `fp16` dictionary
 
 | Key | Type | Effective default | What it does |
@@ -355,6 +360,13 @@ dictionary option. `hysteresis` and `consecutive_hysteresis` are honored by the
 loss scaler used with ZeRO stages 1–3. DeepSpeed's non-ZeRO fused and unfused
 FP16 optimizer wrappers do not consume those two settings; they reduce the
 scale on every overflow. The other dynamic settings are used by both paths.
+
+Earlier FP16 runs using dynamic loss scaling with no tuning options used
+the optimizer's fallback defaults. With ZeRO stages 1–3, the initial scale was
+`2 ** 32` and hysteresis was `1`. GPT-NeoX now supplies `2 ** 16` and `2`.
+To reproduce the earlier ZeRO settings, set `fp16.initial_scale_power: 32`
+and `fp16.hysteresis: 1`. For the non-ZeRO unfused FP16 optimizer, set
+`fp16.min_loss_scale: 0.25` to reproduce its earlier minimum.
 
 For example, this keeps all defaults except the initial scale:
 
