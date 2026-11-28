@@ -95,6 +95,9 @@ def _make_flash_attention(mode, num_heads=2, head_dim=16):
     return attention
 
 
+pytestmark = pytest.mark.unforked
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "mode", ["none", "rotary-full", "rotary-partial", "alibi", "sliding-window"]
