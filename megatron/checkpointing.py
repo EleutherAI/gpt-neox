@@ -24,7 +24,6 @@ import re
 import shutil
 import time
 import random
-import sys
 import numpy as np
 
 try:
@@ -468,13 +467,10 @@ def load_checkpoint(
             torch.cuda.set_rng_state(state_dict["cuda_rng_state"])
             mpu.get_cuda_rng_tracker().set_states(state_dict["rng_tracker_states"])
         except KeyError:
-            print_rank_0(
-                "Unable to load optimizer from checkpoint {}. "
-                "Specify --no-load-rng or --finetune to prevent "
-                "attempting to load the optimizer state, "
-                "exiting ...".format(checkpoint_name)
+            raise RuntimeError(
+                f"Checkpoint {checkpoint_name} has no RNG state. "
+                "Set no_load_rng or finetune to load it without one."
             )
-            sys.exit()
 
     torch.distributed.barrier()
     if mpu.get_data_parallel_rank() == 0:

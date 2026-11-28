@@ -4,11 +4,13 @@ Arguments for gpt-neox. All of the following can be specified in your .yml confi
 
 LR Scheduler Arguments
 
-- **lr_decay_style**: typing.Literal['constant', 'linear', 'cosine', 'exponential']
+- **lr_decay_style**: typing.Literal['constant', 'linear', 'cosine', 'exponential', 'wsd']
 
     Default = linear
 
-    Learning rate decay function. Choose from 'constant', 'linear', 'cosine', 'exponential'.
+    Learning rate decay function. Choose from 'constant', 'linear', 'cosine', 'exponential', 'wsd'.
+    'wsd' implements the Warmup-Stable-Decay schedule from the MiniCPM paper
+    (https://arxiv.org/abs/2404.06395): linear warmup, constant LR, then cosine decay.
 
 - **lr_decay_iters**: int
 
@@ -34,6 +36,13 @@ LR Scheduler Arguments
     Default = 0.01
 
     Percentage of total iterations to warmup on (.01 = 1 percent of all training iters).
+
+- **wsd_decay_ratio**: float
+
+    Default = 0.1
+
+    Fraction of the iterations after warmup spent in the final cosine decay to min_lr
+    when lr_decay_style is 'wsd'.
 
 - **override_lr_scheduler**: bool
 
@@ -104,6 +113,12 @@ Logging Arguments
     Default = None
 
     Directory to save logs to.
+
+- **quiet**: bool
+
+    Default = False
+
+    Skip the argument printout at launch and only show DeepSpeed warnings and errors.
 
 - **tensorboard_dir**: str
 
@@ -273,7 +288,9 @@ Mixture of Expert (MoE) Arguments
     Default = sinkhorn
 
     What token routing algorithm to use. Currently only sinkhorn is supported for training.
-    TopK is only used for inference/eval.
+    TopK is only intended for inference/eval: it does not apply a load balancing loss,
+    so configuring it with moe_num_experts > 1 logs a warning that training with it
+    will silently produce a poorly balanced MoE model.
 
 - **moe_lbl_in_fp32**: bool
 
@@ -377,19 +394,67 @@ Model Arguments
 
     Default = False
 
-    Use fused layer norm kernel (if `norm` is `layernorm`).
+    Use the fused layer norm kernel when `norm` or `qk_norm` is `layernorm`.
 
 - **rmsnorm_fusion**: bool
 
     Default = False
 
-    Use fused RMS norm kernel (if `norm` is `rmsnorm`).
+    Use the fused RMS norm kernel when `norm` or `qk_norm` is `rmsnorm`.
 
-- **use_qk_layernorm**: bool
+- **use_qk_norm**: bool
 
     Default = False
 
     Use QK Normalization
+
+- **qk_norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
+
+    Default = None
+
+    Normalization to use for Q and K. When unset, this inherits `norm`, so Q/K
+    normalization uses the same normalization as the rest of the model. Set it
+    explicitly to use a different Q/K normalization.
+
+- **qk_norm_type**: typing.Literal['per_head', 'across_heads']
+
+    Default = per_head
+
+    How to apply QK Normalization when `use_qk_norm` is set. Choose from:
+        - "per_head": normalize each head independently over the head dimension,
+          i.e. over [*, H] (Qwen3 / Megatron-core / TorchTitan style). Works for
+          both MHA and GQA.
+        - "across_heads": normalize over all heads jointly, i.e. over [*, N, H]
+          (OLMo2 style). Under tensor parallelism this is rank-local by default;
+          enable `qk_norm_across_tp` to compute the normalization statistics
+          over the full TP-sharded Q/K projections. For GQA the query and key
+          projections have different numbers of heads (N vs. KV heads), so
+          `qk_norm_separate` must be enabled to construct separate query/key
+          norms with differently sized parameters.
+
+- **qk_norm_across_tp**: bool
+
+    Default = False
+
+    Compute full-projection Q and K normalization statistics across
+    tensor-parallel ranks when `qk_norm_type` is "across_heads". Q and K
+    statistics are packed into one tensor and reduced with a single
+    model-parallel all-reduce in forward (with the corresponding autograd
+    reduction in backward), then Q and K are normalized independently. RMSNorm
+    and ScaleNorm reduce sums of squares; LayerNorm variants reduce sums and sums
+    of squares. The default False preserves rank-local normalization. Requires
+    `use_qk_norm`. Fused and Transformer Engine Q/K norms are not supported with
+    this flag because their kernels compute statistics internally; select a
+    native `qk_norm`, disable norm fusion, or leave this flag disabled.
+
+- **qk_norm_separate**: bool
+
+    Default = False
+
+    Use separate (independently learned) norms for the query and key projections
+    when `use_qk_norm` is set. When False, query and key share a single norm.
+    GQA/MQA with "across_heads" QK normalization requires this to be True because
+    the query and key norm parameter shapes differ; otherwise an error is raised.
 
 - **layernorm_epsilon**: float
 
@@ -472,7 +537,7 @@ Model Arguments
     specified in attention_config defining each layer.
 
     An example config is given below:
-          "sparse_attention": {
+          "sparsity_config": {
             "block": 16,
             "different_layout_per_head": true,
             "num_local_blocks": 4,
@@ -531,7 +596,7 @@ Model Arguments
 
     Default = False
 
-    Enable bias and gelu fusion.
+    Fuse the MLP bias addition with GELU. Requires ``use_bias_in_mlp=True``.
 
 - **bias_dropout_fusion**: bool
 
@@ -557,11 +622,23 @@ Model Arguments
 
     Move the cross entropy unreduced loss calculation for lm head to fp16.
 
+- **cross_entropy_fusion**: bool
+
+    Default = False
+
+    Fuse vocabulary-parallel cross entropy operations and reduce its tensor-parallel collectives from three to two.
+
 - **init_method_std**: float
 
     Default = 0.02
 
     Standard deviation of the zero mean normal distribution used for weight initialization.
+
+- **init_truncation**: float
+
+    Default = None
+
+    Truncate normal inits at +/- init_truncation standard deviations. OLMo uses 3.
 
 - **apply_query_key_layer_scaling**: bool
 
@@ -580,6 +657,32 @@ Model Arguments
     Default = False
 
     Run attention masking and softmax in fp32.
+
+- **attn_softmax_clipping**: bool
+
+    Default = False
+
+    Apply soft_clip to attention probabilities using
+    ``clip((zeta - gamma) * softmax(logits) + gamma, 0, 1)``. This is supported
+    by global attention and aMLP tiny attention, but not by Flash, Transformer
+    Engine, or sparse attention backends. When false, the zeta and gamma
+    arguments are ignored.
+
+- **attn_softmax_clipping_zeta**: float
+
+    Default = 1.03
+
+    Upper stretch bound for attention softmax clipping. Must be at least 1.0.
+    The soft_clip experiments in https://arxiv.org/abs/2410.16682 use 1.03.
+    This argument is only used when ``attn_softmax_clipping`` is true.
+
+- **attn_softmax_clipping_gamma**: float
+
+    Default = -0.03
+
+    Lower stretch bound for attention softmax clipping. Must be at most 0.0.
+    The soft_clip experiments in https://arxiv.org/abs/2410.16682 use -0.03.
+    This argument is only used when ``attn_softmax_clipping`` is true.
 
 - **rotary_pct**: float
 
@@ -603,19 +706,20 @@ Model Arguments
     Defaults to false, but is left configurable to maintain backward-compatibility
     with GPT-NeoX checkpoints that were trained with this flag.
 
-- **init_method**: typing.Literal['normal', 'scaled_normal', 'orthogonal', 'scaled_orthogonal', 'xavier_uniform', 'xavier_normal', 'wang_init', 'small_init', 'single_residual_scaled_normal']
+- **init_method**: typing.Literal['normal', 'scaled_normal', 'orthogonal', 'scaled_orthogonal', 'xavier_uniform', 'xavier_normal', 'wang_init', 'small_init', 'single_residual_scaled_normal', 'fan_in']
 
     Default = normal
 
-    Init function used on all layers except ff residual outputs - choose from
-    ["normal", "scaled_normal", "orthogonal", "scaled_orthogonal", "xavier_uniform", "xavier_normal", "wang_init", "small_init"]
+    Init function used on embeddings, the readout, and the input weights of each layer.
+    "fan_in" uses std = fan_in ** -0.5 from each weight's full input dimension.
 
-- **output_layer_init_method**: typing.Literal['normal', 'scaled_normal', 'orthogonal', 'scaled_orthogonal', 'xavier_uniform', 'xavier_normal', 'wang_init', 'small_init', 'single_residual_scaled_normal']
+- **output_layer_init_method**: typing.Literal['normal', 'scaled_normal', 'orthogonal', 'scaled_orthogonal', 'xavier_uniform', 'xavier_normal', 'wang_init', 'small_init', 'single_residual_scaled_normal', 'fan_in', 'layer_scaled_normal', 'zero']
 
     Default = scaled_normal
 
-    Init function used for ff residual outputs - choose from
-    ["normal", "scaled_normal", "orthogonal", "scaled_orthogonal", "xavier_uniform", "xavier_normal", "wang_init", "small_init"]
+    Init function used on the output weights of each layer, which write to the residual stream.
+    "layer_scaled_normal" uses std = init_method_std / sqrt(2 * (layer_number + 1)).
+    "zero" initializes them to zero.
 
 - **gmlp_attn_dim**: int
 
@@ -651,11 +755,15 @@ Model Arguments
 
     If false, norms (e.g. LayerNorm) will not have bias terms
 
-- **use_bias_in_attn_linear**: bool
+- **use_bias_in_attn_linear**: typing.Literal['all', 'none', 'qkv']
 
-    Default = True
+    Default = all
 
-    If false, attn_linear (e.g. QKVO) will not have bias terms
+    Which attention linear layers have bias terms:
+    "all": the fused Q/K/V projection and the attention output projection;
+    "none": neither;
+    "qkv": the Q/K/V projection only (e.g. Qwen 1 through Qwen 2.5).
+    For backward compatibility, true and false are accepted and mean "all" and "none".
 
 - **use_bias_in_mlp**: bool
 
@@ -671,7 +779,7 @@ Model Arguments
     If enabled, will train *only* the soft prompt, and freezes the rest of the model.
     parameters in the dict are:
         'enabled': bool = True # enables soft prompting
-        'num_tokens': int = 10 # length of the soft prompt in tokens
+        'n_tokens': int = 10 # length of the soft prompt in tokens
         'init_string': str = '' # if provided, initialize the soft prompt with the word embeddings of this string
         'init_range': float = 0.5 # if no init string is provided, initialize the soft prompt with a uniform distribution between -init_range and init_rang
 
@@ -849,30 +957,6 @@ Optimizer Arguments
 
     Zero Optimizer stage
 
-- **zero_reduce_scatter**: bool
-
-    Default = None
-
-    Zero: Uses reduce or reduce scatter instead of allreduce to average gradients
-
-- **zero_contiguous_gradients**: bool
-
-    Default = None
-
-    Zero: Copies the gradients to a contiguous buffer as they are produced. Avoids memory fragmentation during backward pass. Only useful when running very large models.
-
-- **zero_reduce_bucket_size**: int
-
-    Default = None
-
-    Zero: Number of elements reduced/allreduced at a time. Limits the memory required for the allgather for large model sizes
-
-- **zero_allgather_bucket_size**: int
-
-    Default = None
-
-    Zero: Number of elements allgathered at a time. Limits the memory required for the allgather for large model sizes
-
 - **lr**: float
 
     Default = None
@@ -942,12 +1026,6 @@ Misc. Arguments
     Default = False
 
     Use workarounds for known problems with Torch ONNX exporter
-
-- **deepscale**: bool
-
-    Default = False
-
-    (Deprecated) enable DeepSpeed (helper flag for user code, no impact on DeepSpeed backend)'
 
 - **deepscale_config**: str
 
@@ -1140,6 +1218,12 @@ Text Generation arguments
 
     NOTE: Requires internet connection
 
+- **eval_tasks_limit**: int
+
+    Default = None
+
+    Number of examples per lm_eval_harness task. None runs every example.
+
 ## NeoXArgsTokenizer
 
 Tokenizer Arguments
@@ -1149,6 +1233,12 @@ Tokenizer Arguments
     Default = GPT2BPETokenizer
 
     Type of tokenizer to use - should be one of ["GPT2BPETokenizer", "HFTokenizer", "HFGPT2Tokenizer", "SPMTokenizer", "CharLevelTokenizer", "TiktokenTokenizer"]
+
+- **tokenizer_eod_token**: str
+
+    Default = None
+
+    End-of-document token for HFTokenizer and SPMTokenizer when the vocab has no "<|endoftext|>", e.g. "<|end_of_text|>" for Llama 3.
 
 - **padded_vocab_size**: int
 
@@ -1166,6 +1256,14 @@ Training Arguments
     Default = None
 
     Path to combined dataset to split.
+
+- **preserve_data_order**: bool
+
+    Default = False
+
+    Preserve source document and sample order for training, repeating that order each epoch.
+    Requires dataset_impl='gpt2', pack_impl='packed', and a single training dataset.
+    Validation and test datasets retain their default ordering. Ordered index maps are cached separately.
 
 - **use_shared_fs**: bool
 
@@ -1372,6 +1470,14 @@ Training Arguments
     Packing implementation, can be one of "packed", "pack_until_overflow", or "unpacked".
 
     warning: pack_until_overflow is very naive and will likely have issues with pretraining scale datasets
+
+- **inter_document_attention_masking**: bool
+
+    Default = False
+
+    Prevent tokens in packed gpt2 dataset samples from attending across document
+    boundaries, and restart position ids at each boundary. Requires flash attention
+    in every layer or te_mha.
 
 - **dataset_impl**: typing.Literal['gpt2', 'pairwise', 'online']
 
@@ -1606,6 +1712,14 @@ Training Arguments
 
     Interval between running evaluation on validation set.
 
+- **extra_eval_iters**: list
+
+    Default = None
+
+    Additional iterations when evaluation should run on the validation set.
+    Include iteration 0 to evaluate before training starts.
+    Must be a list of ints or `None`.
+
 - **split**: str
 
     Default = 969, 30, 1
@@ -1703,78 +1817,78 @@ Training Arguments
 
     Partition Activations across GPUs before checkpointing.
 
-- **clip_grad**: float
-
-    Default = 1.0
-
-    Gradient clipping based on global L2 norm.
-
 - **char_level_ppl**: bool
 
     Default = False
 
     Whether to calculate character level perplexity as well as token level perplexity. (may incur a time cost)
 
-- **use_mup**: bool
+- **parameterization**: typing.Literal['sp', 'mup', 'completep']
+
+    Default = sp
+
+    How initialization, forward multipliers, and per-layer learning rates scale with model size.
+    "sp" is the standard parameterization. "mup" scales with width relative to mup_base_hidden_size.
+    "completep" also scales with depth relative to mup_base_num_layers (https://arxiv.org/abs/2505.01618).
+
+- **mup_base_hidden_size**: int
+
+    Default = None
+
+    Hidden size of the base model whose hyperparameters transfer. Required for mup and completep.
+
+- **mup_base_num_layers**: int
+
+    Default = None
+
+    Number of layers of the base model whose hyperparameters transfer. Required for completep.
+
+- **completep_alpha**: float
+
+    Default = 1.0
+
+    Depth exponent for completep, between 0.5 and 1. Residual branches are multiplied by
+    (num_layers / mup_base_num_layers) ** -completep_alpha. 1.0 is CompleteP and 0.5 is depth-muP.
+
+- **mup_independent_weight_decay**: bool
 
     Default = False
 
-    Whether to use Microsoft's Mup https://github.com/microsoft/mup
+    Multiply the weight decay of hidden weight matrices by the width multiplier, so the product of
+    learning rate and weight decay stays constant across width.
 
 - **coord_check**: bool
 
     Default = False
 
-    Whether to generate a "coord check" plot to verify mup's implementation in neox
-
-- **save_base_shapes**: bool
-
-    Default = False
-
-    Whether to save base shapes for mup. This will save the shapes to the path specified in base-shapes-file.
-
-- **base_shapes_file**: str
-
-    Default = None
-
-    Path to the base shapes to save to/load from
-
-- **mup_init_scale**: float
-
-    Default = 1.0
-
-    Initialization scale: All the parameters are multiplied by this value
+    Train models of several widths for a few steps, save the mean absolute activation of each layer
+    to coord_check.<rank>.csv, and exit. Used to check that activations stay the same size across width.
 
 - **mup_attn_temp**: float
 
     Default = 1.0
 
-    Attention temperature: Reciprocal of the multiplier applied to the input to attention softmax
+    Attention temperature for mup and completep. Attention scores are scaled by
+    1 / (head_dim * mup_attn_temp) before softmax. Must be greater than zero.
 
 - **mup_output_temp**: float
 
     Default = 1.0
 
-    Output temperature: Reciprocal of the multiplier applied to the input to softmax that
-    produces the distribution over output tokens.
+    Output temperature for mup and completep. Logits are divided by mup_output_temp times the
+    width multiplier. Must be greater than zero.
 
 - **mup_embedding_mult**: float
 
     Default = 1.0
 
-    Scalar by which we multiply the output of the embedding layer
+    Multiplier on the embedding output for mup and completep.
 
 - **mup_rp_embedding_mult**: float
 
     Default = 1.0
 
-    Scalar by which we multiply vectors representing relative position
-
-- **mup_width_scale**: int
-
-    Default = 2
-
-    What to scale width by when creating the delta model for mup
+    Multiplier on learned position embeddings.
 
 ## NeoXArgsDeepspeedConfig
 
@@ -1887,9 +2001,9 @@ match the EleutherAI DeeperSpeed revision pinned by this repository.
 
 - **gradient_clipping**: float
 
-    Default = 1.0
+    Default = 0.0
 
-    Enable gradient clipping with provided value
+    Gradient clipping based on the global L2 norm. A value of 0.0 disables clipping.
 
 - **zero_optimization**: dict
 
@@ -1935,11 +2049,11 @@ match the EleutherAI DeeperSpeed revision pinned by this repository.
 
     Dictionary as described in Deepspeed documentation: https://www.deepspeed.ai/docs/config-json/#flops-profiler
 
-- **communication_data_type**: bool
+- **communication_data_type**: typing.Literal['fp16', 'bf16', 'fp32']
 
     Default = None
 
-    During gradient averaging, perform communication with selected data type. By default it will be determined by selected regime
+    During gradient averaging, perform communication with selected data type: fp16, bf16 or fp32. By default it will be determined by selected regime
 
 - **activation_checkpointing**: dict
 
@@ -1948,14 +2062,6 @@ match the EleutherAI DeeperSpeed revision pinned by this repository.
     Configuration for using activation checkpointing.
 
     Dictionary as described in Deepspeed documentation: https://www.deepspeed.ai/docs/config-json/#activation-checkpointing
-
-- **sparse_attention**: dict
-
-    Default = None
-
-    Configuration for using sparse attention.
-
-    Dictionary as described in Deepspeed documentation: https://www.deepspeed.ai/docs/config-json/#sparse-attention
 
 - **data_efficiency**: dict
 
