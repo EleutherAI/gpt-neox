@@ -410,7 +410,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
     fp16_lm_cross_entropy: bool = False
     """
     Compute per-token LM cross entropy in FP16. During training, a nonzero `z_loss`
-    upcasts LM logits to FP32 for the combined loss and triggers a warning at training startup.
+    upcasts LM logits to FP32 for the combined loss.
     Validation and test skip Z-loss and use FP16 cross entropy.
     """
 

@@ -621,7 +621,9 @@ Model Arguments
 
     Default = False
 
-    Compute per-token LM cross entropy in FP16. During training, a nonzero `z_loss` upcasts LM logits to FP32 for the combined loss. Validation and test skip Z-loss and use FP16 cross entropy.
+    Compute per-token LM cross entropy in FP16. During training, a nonzero `z_loss`
+    upcasts LM logits to FP32 for the combined loss.
+    Validation and test skip Z-loss and use FP16 cross entropy.
 
 - **cross_entropy_fusion**: bool
 
