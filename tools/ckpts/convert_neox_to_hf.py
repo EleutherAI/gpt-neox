@@ -301,13 +301,15 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "setting for the Q/K/V and attention output projections."
         )
 
-    def gated_size(hidden_dim):
-        # takes in a hidden dim and calculates intermediate dim of a LLaMAParallelMLP.
-        # (only used if intermediate_size not specified in config)
-        # hidden-size * 8 / 3 , rounded up to nearest multiple of 256
-        ff_dim = int(2 * hidden_dim * 4 / 3)
-        ff_dim = 256 * ((ff_dim + 256 - 1) // 256)
-        return ff_dim
+    def gated_ffn_size(neox_config):
+        # The width of the gated MLP that NeoX builds (see ParallelMLP)
+        ffn_dim = get_key(neox_config, "intermediate-size") or int(
+            (get_key(neox_config, "expansion-factor") or 4)
+            * get_key(neox_config, "hidden-size")
+        )
+        multiple_of = get_key(neox_config, "mlp-multiple-of", 1)
+        ffn_dim = int(ffn_dim * 2 / 3) // 2
+        return multiple_of * ((ffn_dim + multiple_of - 1) // multiple_of)
 
     class TokenizerArgs:
         # kinda hacky.
@@ -362,11 +364,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     if architecture == "mistral" or architecture == "llama":
         args.update(
             {
-                "intermediate_size": get_key(
-                    neox_config,
-                    "intermediate-size",
-                    gated_size(get_key(neox_config, "hidden-size")),
-                ),
+                "intermediate_size": gated_ffn_size(neox_config),
                 "num_key_value_heads": get_key(
                     neox_config,
                     "num-kv-heads",
