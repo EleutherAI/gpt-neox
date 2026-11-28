@@ -93,7 +93,8 @@ Stage: gpt-neox
 
     case '{{ BUILD_FUSED_KERNELS }}' in
         true)
-            uv pip install --system --no-build-isolation /megatron/fused_kernels
+            TORCH_CUDA_ARCH_LIST="7.0 8.0 8.6 8.9 9.0+PTX" \
+                uv pip install --system --no-build-isolation /megatron/fused_kernels
             ;;
         false) ;;
         *) echo "BUILD_FUSED_KERNELS must be true or false" >&2; exit 1 ;;

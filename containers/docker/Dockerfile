@@ -106,7 +106,8 @@ COPY megatron/fused_kernels/ /megatron/fused_kernels
 WORKDIR /megatron/fused_kernels
 ARG BUILD_FUSED_KERNELS=true
 RUN case "$BUILD_FUSED_KERNELS" in \
-        true) uv pip install --system --no-build-isolation . ;; \
+        true) TORCH_CUDA_ARCH_LIST="7.0 8.0 8.6 8.9 9.0+PTX" \
+            uv pip install --system --no-build-isolation . ;; \
         false) ;; \
         *) echo "BUILD_FUSED_KERNELS must be true or false" >&2; exit 1 ;; \
     esac && \
