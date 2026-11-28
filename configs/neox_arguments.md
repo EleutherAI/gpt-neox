@@ -825,6 +825,15 @@ Model Arguments
 
     Parameter controlling whether the output layer is parallelized over the hidden dim (row) or the vocab dim (column)
 
+- **final_logit_softcapping**: float
+
+    Default = None
+
+    If set, soft-cap the output logits with ``cap * tanh(logits / cap)``, which
+    bounds them to (-cap, cap). The cap applies everywhere the model produces
+    logits (training loss, evaluation and generation), after any output
+    multiplier. The value must be positive. Gemma 2 uses 30.0.
+
 - **serve_model_weights**: bool
 
     Default = False

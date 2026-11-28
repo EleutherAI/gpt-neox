@@ -1634,6 +1634,24 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(error_message)
             return False
 
+        if self.final_logit_softcapping is not None:
+            if self.final_logit_softcapping <= 0:
+                error_message = (
+                    f"{FAIL}"
+                    + self.__class__.__name__
+                    + f".validate_values() final_logit_softcapping must be greater than 0, got {self.final_logit_softcapping}."
+                )
+                logging.error(error_message)
+                raise ValueError(error_message)
+            if self.train_impl == "rm":
+                error_message = (
+                    f"{FAIL}"
+                    + self.__class__.__name__
+                    + ".validate_values() final_logit_softcapping is not supported with train_impl='rm', whose output head produces a reward rather than vocabulary logits."
+                )
+                logging.error(error_message)
+                raise ValueError(error_message)
+
         # assert that if one of train/test/valid_data_path are provided, data_path should not be
         has_separate_path = [
             data_path is not None
