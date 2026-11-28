@@ -10,6 +10,16 @@ on:
 jobs:
   main:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - file: containers/docker/Dockerfile
+            suffix: ""
+          - file: containers/docker/Dockerfile.TE
+            suffix: "-te"
+          - file: containers/docker/Dockerfile.B200
+            suffix: "-b200"
     env:
       # every push builds the image, and only main and version tags push it
       PUSH: ${{ github.repository == 'EleutherAI/gpt-neox' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
@@ -27,6 +37,7 @@ jobs:
             type=semver,pattern={{version}}
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
+          flavor: suffix=${{ matrix.suffix }},onlatest=true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -42,7 +53,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: containers/docker/Dockerfile
+          file: ${{ matrix.file }}
           push: ${{ env.PUSH == 'true' }}
           tags: ${{ steps.docker_meta.outputs.tags }}
           labels: ${{ steps.docker_meta.outputs.labels }}
