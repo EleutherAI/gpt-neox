@@ -47,6 +47,7 @@
   "mlp_multiple_of": 256,
 
   "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "<eos>", # Gemma's end-of-document token; change it if you use a different tokenizer
   # "vocab-file": "/path/to/gemma-7b/tokenizer.json",
 
   "init_method_std": 0.02
