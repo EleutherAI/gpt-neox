@@ -1086,6 +1086,11 @@ class NeoXArgsTokenizer(NeoXArgsTemplate):
     Type of tokenizer to use - should be one of ["GPT2BPETokenizer", "HFTokenizer", "HFGPT2Tokenizer", "SPMTokenizer", "CharLevelTokenizer", "TiktokenTokenizer"]
     """
 
+    tokenizer_eod_token: str = None
+    """
+    End-of-document token for HFTokenizer and SPMTokenizer when the vocab has no "<|endoftext|>", e.g. "<|end_of_text|>" for Llama 3.
+    """
+
     padded_vocab_size: int = None
     """
     Total (padded) vocabulary size of tokenizer. Configured after launching of training,
