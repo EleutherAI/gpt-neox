@@ -40,7 +40,7 @@
   "mlp_multiple_of": 256,
 
   "tokenizer_type": "HFTokenizer",
-  "tokenizer_eod_token": "<|end_of_text|>", # adapt if you're using some other tokenizer
+  "tokenizer_eod_token": "<|end_of_text|>", # Llama 3's end-of-document token; change it if you use a different tokenizer
   # "vocab-file": "/path/to/Llama-3.1-405B/tokenizer.json",
 
   "init_method_std": 0.02
