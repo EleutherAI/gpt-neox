@@ -410,7 +410,8 @@ class NeoXArgsModel(NeoXArgsTemplate):
     fp16_lm_cross_entropy: bool = False
     """
     Compute per-token LM cross entropy in FP16. During training, a nonzero `z_loss`
-    promotes the combined loss to FP32. Validation and test skip Z-loss and use FP16 cross entropy.
+    upcasts LM logits to FP32 for the combined loss and triggers a warning at training startup.
+    Validation and test skip Z-loss and use FP16 cross entropy.
     """
 
     cross_entropy_fusion: bool = False
@@ -1350,6 +1351,7 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     loss even when this coefficient is nonzero.
     Training always logs `train/lm_loss`. A nonzero coefficient also enables `train/z_loss`
     (the raw penalty) and `train/lm_loss_with_z_loss` (base loss + coefficient * raw penalty).
+    Weights & Biases also logs `train/z_loss_scaled` (coefficient * raw penalty).
     https://arxiv.org/pdf/2204.02311
     https://arxiv.org/pdf/2309.10305
     """

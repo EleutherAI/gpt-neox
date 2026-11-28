@@ -179,6 +179,68 @@ def test_tensor_parallel_lm_loss_matches_dense_loss_and_gradients(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "train_impl,fp16_ce,coefficient,use_wandb,expect_warning",
+    [
+        ("normal", True, 0.0001, True, True),
+        ("normal", True, 0.0, True, False),
+        ("normal", False, 0.0001, True, False),
+        ("rm", True, 0.0001, True, False),
+        ("normal", True, 0.0001, False, True),
+    ],
+)
+def test_z_loss_wandb_logging_and_upcast_warning(
+    monkeypatch, recwarn, train_impl, fp16_ce, coefficient, use_wandb, expect_warning
+):
+    from megatron import logging, training
+    from megatron.neox_arguments import NeoXArgs
+    from tests.common import BASE_CONFIG
+
+    args = NeoXArgs.from_dict(
+        dict(
+            BASE_CONFIG,
+            global_num_gpus=1,
+            pipe_parallel_size=0,
+            rank=0,
+            train_impl=train_impl,
+            fp16_lm_cross_entropy=fp16_ce,
+            z_loss=coefficient,
+            use_wandb=use_wandb,
+            train_iters=2,
+            iteration=0,
+        )
+    )
+    # In FP16 the total rounds to the base loss; the scaled metric must still be nonzero.
+    losses = {"lm_loss": torch.tensor(1.0, dtype=torch.float16)}
+    if coefficient:
+        raw = torch.tensor(0.125, dtype=torch.float16)
+        losses.update(
+            z_loss=raw, lm_loss_with_z_loss=losses["lm_loss"] + coefficient * raw
+        )
+
+    wandb = Mock()
+    monkeypatch.setattr(logging, "wandb", wandb, raising=False)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(training, "train_step", lambda **kwargs: (losses, 0))
+    optimizer = SimpleNamespace(param_groups=[], overflow=False, cur_scale=1.0)
+    training.train(args, Mock(timers={}), Mock(), None, optimizer, None, None, None)
+
+    upcast_warnings = [w for w in recwarn if "upcasts logits to FP32" in str(w.message)]
+    assert len(upcast_warnings) == int(expect_warning)
+    logged = {
+        (event.kwargs["step"], name): float(value)
+        for event in wandb.log.call_args_list
+        for name, value in event.args[0].items()
+        if name.startswith("train/z_loss")
+    }
+    expected = {}
+    if use_wandb and coefficient:
+        for step in (1, 2):
+            expected[step, "train/z_loss"] = raw.item()
+            expected[step, "train/z_loss_scaled"] = coefficient * raw.item()
+    assert logged == pytest.approx(expected)
+
+
 def _check_training_and_eval_metrics(device, coefficient):
     args = SimpleNamespace(
         train_impl="normal",

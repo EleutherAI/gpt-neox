@@ -336,6 +336,13 @@ def training_log(
             tensorboard_writer=neox_args.tensorboard_writer,
             comet_experiment=neox_args.comet_experiment,
         )
+    if neox_args.use_wandb and "z_loss" in loss_dict:
+        tb_wandb_log(
+            "train/z_loss_scaled",
+            loss_dict["z_loss"].float() * neox_args.z_loss,
+            iteration,
+            use_wandb=True,
+        )
     if neox_args.fp16:
         tb_wandb_log(
             f"train/loss_scale",
