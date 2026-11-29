@@ -1,8 +1,5 @@
 # Based on https://huggingface.co/CohereLabs/aya-expanse-32b/blob/main/config.json
 #
-# Not supported by NeoX yet, so left out here:
-# - logit_scale (0.0625): HF multiplies the logits by it, and NeoX has no
-#   output logit scale yet.
 # Cohere hasn't published pretraining context lengths, so seq_length follows
 # the HF config's max_position_embeddings.
 
@@ -30,6 +27,8 @@
   "gpt_j_residual": true,
   "gpt_j_tied": true,
   "output_layer_parallelism": "column",
+  # HF's logit_scale: the output logits are multiplied by it
+  "output_logit_scale": 0.0625,
   "norm": "layernorm",
   "layernorm_epsilon": 1.0e-5,
   "attention_config": [[["flash"], 40]],

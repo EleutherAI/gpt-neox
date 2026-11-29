@@ -1,8 +1,6 @@
 # Based on https://huggingface.co/CohereLabs/c4ai-command-r-plus/blob/main/config.json
 #
 # Not supported by NeoX yet, so left out here:
-# - logit_scale (0.8333): HF multiplies the logits by it, and NeoX has no
-#   output logit scale yet.
 # - Per-head QK-norm weights: HF learns a separate Q and K LayerNorm weight
 #   for each head; NeoX's per_head QK norm shares one weight across heads.
 # Cohere hasn't published pretraining context lengths, so seq_length follows
@@ -32,6 +30,8 @@
   "gpt_j_residual": true,
   "gpt_j_tied": true,
   "output_layer_parallelism": "column",
+  # HF's logit_scale: the output logits are multiplied by it
+  "output_logit_scale": 0.8333,
   "norm": "layernorm",
   "layernorm_epsilon": 1.0e-5,
   # LayerNorm (no bias) over each head's dims, separate for Q and K
