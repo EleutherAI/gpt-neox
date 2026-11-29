@@ -1,6 +1,7 @@
 # Based on https://huggingface.co/microsoft/phi-1/blob/main/config.json
+# and the phi-1 paper (https://arxiv.org/abs/2306.11644)
 #
-# Phi-1.5 (https://huggingface.co/microsoft/phi-1_5) has the same architecture.
+# Phi-1.5 is in configs/phi1_5.
 # HF Phi also has a bias on the LM head, which NeoX's output layer doesn't
 # support, so this config leaves it out.
 
@@ -40,6 +41,12 @@
   "use_bias_in_mlp": true,
   "activation": "gelu",
   "mlp_multiple_of": 256,
+  # The paper pretrains with attention and residual dropout of 0.1. It gives no
+  # embedding dropout, so that is set to 0.0 explicitly, as it would otherwise
+  # inherit hidden_dropout (see #1557)
+  "attention_dropout": 0.1,
+  "hidden_dropout": 0.1,
+  "embedding_dropout": 0.0,
 
   "tokenizer_type": "HFTokenizer",
   # "vocab-file": "/path/to/phi-1/tokenizer.json",
