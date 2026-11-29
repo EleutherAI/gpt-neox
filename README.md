@@ -161,6 +161,36 @@ Using Slurm can be slightly more involved. Like with MPI, you must add the follo
 ```
 If you do not have ssh access to the compute nodes in your Slurm cluster you need to add `{"no_ssh_check": true}`
 
+#### torchrun
+
+Add `"launcher": "torchrun"` to your config and use the usual entry point:
+
+```bash
+python deepy.py train.py /path/to/config.yml
+```
+
+For a multi-node job without a hostfile, set `global_num_gpus` to the total
+worker count so NeoX calculates the batch size correctly before launching.
+For example, use the following settings for two nodes with four GPUs each:
+
+```json
+{"launcher": "torchrun", "num_nodes": 2, "num_gpus": 4, "global_num_gpus": 8}
+```
+
+Outside Slurm, run `deepy.py` once on each node. Set `MASTER_ADDR` to the
+hostname of node 0, `MASTER_PORT` to the same free port on both nodes, and
+`NODE_RANK` to 0 on the first node and 1 on the second.
+
+Inside a Slurm allocation, start one agent per node. DeeperSpeed can infer
+`num_nodes` and `num_gpus` from Slurm. Leave `deepspeed_slurm` at its
+default of `false`. Torchrun supplies the worker ranks.
+
+```bash
+export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
+export MASTER_PORT=29500
+srun --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 python deepy.py train.py /path/to/config.yml
+```
+
 #### (Advanced) Custom Launching
 
 There are many cases where the above default launching options are not sufficient
