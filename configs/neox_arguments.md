@@ -664,6 +664,17 @@ Model Arguments
 
     pct of hidden dims to apply rotary positional embedding to
 
+- **rotary_proportional**: bool
+
+    Default = False
+
+    Use the highest frequencies of a full attention head for partial RoPE.
+    For example, set `pos_emb: rotary`, `rotary_pct: 0.25`, and
+    `rotary_proportional: true` to rotate the first quarter of each head.
+    The rotated width must be positive and even. Converting a Hugging Face
+    proportional RoPE checkpoint to this layout requires reordering the Q/K
+    projection rows and any corresponding biases and Q/K norm weights per head.
+
 - **rotary_emb_base**: int
 
     Default = 10000
