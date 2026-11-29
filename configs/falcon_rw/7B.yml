@@ -1,0 +1,43 @@
+# Based on https://huggingface.co/tiiuae/falcon-rw-7b/blob/main/config.json
+#
+# HF Falcon adds the ALiBi bias before scaling the attention scores by
+# 1/sqrt(head_dim), which NeoX doesn't support yet, so this config uses the
+# standard ALiBi slopes.
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (64)
+  "model_parallel_size": 1,
+  # Pads the vocab to 65,024 rows, the HF embedding size (see #1396), for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 127,
+
+  # model settings
+  "num_layers": 36,
+  "hidden_size": 4096,
+  "intermediate_size": 16384,
+  "num_attention_heads": 64, # head_dim 64
+  "seq_length": 2048,
+  "max_position_embeddings": 2048,
+  "pos_emb": "alibi",
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 36]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": true,
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": true,
+  # Unfused GELU is exact, matching HF Falcon
+  "activation": "gelu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/falcon-rw-7b/tokenizer.json",
+
+  "init_method_std": 0.02
+}
