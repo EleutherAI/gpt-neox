@@ -28,7 +28,7 @@ from tests.common import BASE_CONFIG
 pytestmark = pytest.mark.cpu
 
 # Command R+'s logit_scale, which is not a power of two.
-SCALE = 0.8333
+SCALE = 0.8333333333333334
 HIDDEN_SIZE = 64
 MUP_BASE_HIDDEN_SIZE = 32
 MUP_OUTPUT_TEMP = 2.0
