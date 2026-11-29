@@ -39,5 +39,6 @@
   "tokenizer_eod_token": "<｜end▁of▁sentence｜>", # DeepSeek's end-of-document token; change it if you use a different tokenizer
   # "vocab-file": "/path/to/deepseek-llm-67b-base/tokenizer.json",
 
-  "init_method_std": 0.02
+  # DeepSeek LLM pretraining initialization (https://arxiv.org/abs/2401.02954, section 2.3).
+  "init_method_std": 0.006
 }

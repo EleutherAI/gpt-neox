@@ -14,6 +14,9 @@
   "hidden_size": 4096,
   "intermediate_size": 33024, # 11008*3 as 3x needed for swiglu with neox
   "num_attention_heads": 32, # head_dim 128
+  # Initial pretraining used a 4K window and plain RoPE with base 10,000.
+  # https://github.com/deepseek-ai/DeepSeek-Coder#model-training
+  # https://arxiv.org/abs/2401.14196 (section 3.6)
   "seq_length": 4096,
   "max_position_embeddings": 4096,
   "pos_emb": "rotary",
