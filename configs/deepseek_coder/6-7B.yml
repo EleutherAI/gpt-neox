@@ -1,0 +1,49 @@
+# Based on https://huggingface.co/deepseek-ai/deepseek-coder-6.7b-base/blob/main/config.json
+# and the DeepSeek-Coder paper (https://arxiv.org/abs/2401.14196)
+#
+# Pretraining config (plain RoPE, base 10,000). The paper's long-context
+# stage raises the RoPE base to 100,000 and adds linear RoPE scaling (factor 4)
+# for 1,000 steps at 16K, giving the released checkpoints. NeoX has no RoPE
+# scaling yet, so that stage isn't covered. The paper doesn't give the
+# pretraining sequence length; 4,096 assumes the x4 scaling took it to 16K.
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (32)
+  "model_parallel_size": 1,
+  # The DeepSeek Coder tokenizer has 32,000 tokens plus special tokens. Pads
+  # the vocab to 32,256 rows, the HF embedding size (see #1396), for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 504,
+
+  # model settings
+  "num_layers": 32,
+  "hidden_size": 4096,
+  "intermediate_size": 33024, # 11008*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 32, # head_dim 128
+  "seq_length": 4096,
+  "max_position_embeddings": 4096,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 10000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-6,
+  "attention_config": [[["flash"], 32]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "<｜end▁of▁sentence｜>", # DeepSeek's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/deepseek-coder-6.7b-base/tokenizer.json",
+
+  "init_method_std": 0.02
+}
