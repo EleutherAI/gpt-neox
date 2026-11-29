@@ -25,7 +25,7 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
     num_q_heads = hf_config.num_attention_heads
     head_dim = hf_config.hidden_size // num_q_heads
     # do layers...
-    for layer_num in tqdm.tqdm(range(model.model.config.num_hidden_layers)):
+    for layer_num in tqdm.tqdm(range(hf_config.num_hidden_layers)):
         # --- attention ---
         # Output first since it's a simple row parallel...
         for i, chunk in enumerate(
@@ -147,7 +147,7 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
             )
 
     # Get final ln/linear....
-    index = model.model.config.num_hidden_layers + 3
+    index = hf_config.num_hidden_layers + 3
     for i in range(tp_ranks):
         conv_state_dicts[i][f"sequential.{index}.norm.scale"] = (
             hf_state_dict["model.norm.weight"].clone().detach()
@@ -169,6 +169,21 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
         f"sequential.{index}.final_linear.weight",
         conv_state_dicts[0][f"sequential.{index}.final_linear.weight"].shape,
     )
+    # An LM head bias (load with use_bias_in_output_layer=True) is split over the
+    # vocab like the weight
+    if "lm_head.bias" in hf_state_dict:
+        for i, chunk in enumerate(
+            torch.chunk(hf_state_dict["lm_head.bias"], tp_ranks, dim=0)
+        ):
+            conv_state_dicts[i][
+                f"sequential.{index}.final_linear.bias"
+            ] = chunk.clone().detach()
+        print(
+            "lm_head.bias",
+            hf_state_dict["lm_head.bias"].shape,
+            f"sequential.{index}.final_linear.bias",
+            conv_state_dicts[0][f"sequential.{index}.final_linear.bias"].shape,
+        )
     return conv_state_dicts
 
 
