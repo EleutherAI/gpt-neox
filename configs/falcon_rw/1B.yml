@@ -1,8 +1,4 @@
 # Based on https://huggingface.co/tiiuae/falcon-rw-1b/blob/main/config.json
-#
-# HF Falcon adds the ALiBi bias before scaling the attention scores by
-# 1/sqrt(head_dim), which NeoX doesn't support yet, so this config uses the
-# standard ALiBi slopes.
 
 {
   "pipe_parallel_size": 1,
@@ -20,6 +16,7 @@
   "seq_length": 2048,
   "max_position_embeddings": 2048,
   "pos_emb": "alibi",
+  "alibi_slope_scale": 0.125, # 1/sqrt(head_dim) to match HF Falcon (see #1545)
   "no_weight_tying": false,
   "gpt_j_residual": false,
   "output_layer_parallelism": "column",
