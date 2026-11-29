@@ -1,7 +1,4 @@
 # Based on https://huggingface.co/microsoft/phi-2/blob/main/config.json
-#
-# HF Phi also has a bias on the LM head, which NeoX's output layer doesn't
-# support, so this config leaves it out.
 
 {
   "pipe_parallel_size": 1,
@@ -37,12 +34,11 @@
   "use_bias_in_norms": true,
   "use_bias_in_attn_linear": true,
   "use_bias_in_mlp": true,
+  "use_bias_in_output_layer": true,
   "activation": "gelu",
   "mlp_multiple_of": 256,
   "hidden_dropout": 0.1, # resid_pdrop in the HF config
-  # embd_pdrop in the HF config. Set explicitly, as it would otherwise inherit
-  # hidden_dropout (see #1557)
-  "embedding_dropout": 0.0,
+  "embedding_dropout": 0.0, # embd_pdrop in the HF config
 
   "tokenizer_type": "HFTokenizer",
   # "vocab-file": "/path/to/phi-2/tokenizer.json",

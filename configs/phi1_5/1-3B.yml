@@ -3,8 +3,6 @@
 #
 # Same architecture as Phi-1 (configs/phi1). Unlike the phi-1 paper, the phi-1.5
 # paper gives no dropout, so this config has none.
-# HF Phi also has a bias on the LM head, which NeoX's output layer doesn't
-# support, so this config leaves it out.
 
 {
   "pipe_parallel_size": 1,
@@ -40,6 +38,7 @@
   "use_bias_in_norms": true,
   "use_bias_in_attn_linear": true,
   "use_bias_in_mlp": true,
+  "use_bias_in_output_layer": true,
   "activation": "gelu",
   "mlp_multiple_of": 256,
 
