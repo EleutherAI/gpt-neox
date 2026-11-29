@@ -42,6 +42,7 @@ from megatron.model.transformer import (
     ParallelLinearPipe,
     parallel_lm_logits,
     ParallelLinear,
+    scale_output_logits,
 )
 from megatron.model.gmlp import GMLPBlock
 from megatron.model.rwkv.v6 import RWKVResidualLayerPipe
@@ -375,7 +376,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 self.parallel_output,
                 seq_parallel=self.neox_args.sequence_parallel,
             )
-            return logits
+            return scale_output_logits(logits, self.neox_args.output_logit_scale)
 
         if weight_tying:
             # The output stage needs only the token table. Unused position tables
