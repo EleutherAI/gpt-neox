@@ -1,10 +1,8 @@
 # Based on https://huggingface.co/deepseek-ai/deepseek-llm-7b-base/blob/main/config.json
 #
-# Pretraining config (4K context, plain RoPE).
-# DeepSeek Coder v1.5 7B continues pretraining from DeepSeek LLM 7B, and
-# DeepSeekMath 7B and DeepSeek-Prover-V1.5 build on it in turn; all keep this
-# architecture. DeepSeek-Prover-V2-7B adds YaRN RoPE scaling to 64K context,
-# which is not covered here.
+# DeepSeek Coder v1.5 7B continues pretraining from DeepSeek LLM 7B,
+# DeepSeekMath 7B from Coder v1.5, and DeepSeek-Prover-V1.5 from DeepSeekMath;
+# all keep this architecture.
 
 {
   "pipe_parallel_size": 1,

@@ -1,6 +1,4 @@
 # Based on https://huggingface.co/deepseek-ai/deepseek-llm-67b-base/blob/main/config.json
-#
-# Pretraining config (4K context, plain RoPE).
 
 {
   "pipe_parallel_size": 1,

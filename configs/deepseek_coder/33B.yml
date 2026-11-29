@@ -1,11 +1,8 @@
 # Based on https://huggingface.co/deepseek-ai/deepseek-coder-33b-base/blob/main/config.json
-# and the DeepSeek-Coder paper (https://arxiv.org/abs/2401.14196)
 #
-# Pretraining config (plain RoPE, base 10,000). The paper's long-context
-# stage raises the RoPE base to 100,000 and adds linear RoPE scaling (factor 4)
-# for 1,000 steps at 16K, giving the released checkpoints. NeoX has no RoPE
-# scaling yet, so that stage isn't covered. The paper doesn't give the
-# pretraining sequence length; 4,096 assumes the x4 scaling took it to 16K.
+# Pretraining uses plain RoPE with base 10,000 (DeepSeek-Coder paper,
+# https://arxiv.org/abs/2401.14196). The paper doesn't give the pretraining
+# sequence length, so 4,096 is an assumption.
 
 {
   "pipe_parallel_size": 1,
