@@ -31,7 +31,7 @@
   "gpt_j_tied": true,
   "output_layer_parallelism": "column",
   # HF's logit_scale: the output logits are multiplied by it
-  "output_logit_scale": 0.8333,
+  "output_logit_scale": 0.8333333333333334,
   "norm": "layernorm",
   "layernorm_epsilon": 1.0e-5,
   # LayerNorm (no bias) over each head's dims, separate for Q and K
