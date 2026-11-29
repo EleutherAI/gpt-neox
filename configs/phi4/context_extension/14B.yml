@@ -1,9 +1,8 @@
 # Based on https://huggingface.co/microsoft/phi-4/blob/main/config.json
 # and the Phi-4 technical report (https://arxiv.org/abs/2412.08905)
 #
-# Context-extension stage: midtraining continues from the pretraining
-# checkpoint at 16K context with RoPE base 250,000. Matches the released
-# checkpoint.
+# Context-extension stage: continues from the pretraining checkpoint at 16K
+# context with RoPE base 250,000.
 
 {
   "pipe_parallel_size": 1,
