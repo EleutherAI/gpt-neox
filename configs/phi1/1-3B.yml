@@ -1,7 +1,5 @@
 # Based on https://huggingface.co/microsoft/phi-1/blob/main/config.json
 # and the phi-1 paper (https://arxiv.org/abs/2306.11644)
-#
-# Phi-1.5 is in configs/phi1_5.
 
 {
   "pipe_parallel_size": 1,
