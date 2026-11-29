@@ -17,7 +17,6 @@
   "num_kv_heads": 10,
   "seq_length": 4096,
   "max_position_embeddings": 4096,
-  # sliding_window in the HF config; only supported with Flash Attention 2
   "sliding_window_width": 2047,
   "pos_emb": "rotary",
   "rotary_pct": 1,
