@@ -1,15 +1,12 @@
 # Based on https://huggingface.co/microsoft/Phi-4-mini-instruct/blob/main/config.json
 #
-# Pretraining config (4K context, plain RoPE). Microsoft only released
-# post-trained Phi-4-mini weights. The HF config adds LongRoPE scaling and 128K
-# max_position_embeddings from the long-context phase, which is not covered
-# here.
+# Pretraining context is 4K (original_max_position_embeddings in the HF config).
 
 {
   "pipe_parallel_size": 1,
   # model_parallel_size must evenly divide num_kv_heads (8)
   "model_parallel_size": 1,
-  # The Phi-4-mini tokenizer (tiktoken o200k plus chat tokens) has about 200K
+  # The Phi-4-mini tokenizer (tiktoken o200k plus special tokens) has about 200K
   # tokens, with gaps in its ids. Pads the vocab to 200,064 rows, the HF
   # embedding size (see #1396), for any valid model_parallel_size.
   "make_vocab_size_divisible_by": 1563,

@@ -1,9 +1,8 @@
 # Based on https://huggingface.co/microsoft/phi-4/blob/main/config.json
 # and the Phi-4 technical report (https://arxiv.org/abs/2412.08905)
 #
-# Pretraining stage (4K context). The report doesn't give the pretraining RoPE
-# base, only that midtraining raised it to 250K, so this uses the default
-# 10,000. Microsoft only released the post-trained Phi-4 checkpoint.
+# The report gives a 4K pretraining context but not the pretraining RoPE base,
+# so this uses the default 10,000.
 
 {
   "pipe_parallel_size": 1,
