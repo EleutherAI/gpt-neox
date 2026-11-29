@@ -1,8 +1,4 @@
 # Based on https://huggingface.co/deepseek-ai/deepseek-coder-6.7b-base/blob/main/config.json
-#
-# Pretraining uses plain RoPE with base 10,000 (DeepSeek-Coder paper,
-# https://arxiv.org/abs/2401.14196). The paper doesn't give the pretraining
-# sequence length, so 4,096 is an assumption.
 
 {
   "pipe_parallel_size": 1,
