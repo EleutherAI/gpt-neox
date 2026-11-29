@@ -1,0 +1,42 @@
+# Based on https://huggingface.co/ibm-granite/granite-34b-code-base-8k/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (1)
+  "model_parallel_size": 1,
+  # Pads the vocab to 49,152 rows, the HF embedding size (see #1396), for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 1536,
+
+  # model settings
+  "num_layers": 88,
+  "hidden_size": 6144,
+  "intermediate_size": 24576,
+  "num_attention_heads": 48, # head_dim 128
+  "num_kv_heads": 1, # multi-query attention
+  "seq_length": 8192,
+  "max_position_embeddings": 8192,
+  "pos_emb": "learned",
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 88]],
+  "attention_dropout": 0.1,
+  "hidden_dropout": 0.1,
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  # The fused bias GELU is the tanh approximation, matching HF's gelu_pytorch_tanh
+  "bias_gelu_fusion": true,
+  "use_bias_in_norms": true,
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": true,
+  "activation": "gelu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/granite-34b-code-base-8k/tokenizer.json",
+
+  "init_method_std": 0.02
+}

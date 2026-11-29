@@ -1,0 +1,48 @@
+# Based on https://huggingface.co/ibm-granite/granite-3.0-2b-base/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (8)
+  "model_parallel_size": 1,
+  # Pads the vocab to 49,152 rows, the HF embedding size (see #1396), for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 1536,
+
+  # model settings
+  "num_layers": 40,
+  "hidden_size": 2048,
+  "intermediate_size": 24576, # 8192*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 32, # head_dim 64
+  "num_kv_heads": 8,
+  "seq_length": 4096,
+  "max_position_embeddings": 4096,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 10000,
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 40]],
+  "attention_dropout": 0.1,
+  # Granite's multipliers: muP with base width 256 gives attention 1/head_dim,
+  # embeddings x12 and logits / (hidden_size / 256)
+  "parameterization": "mup",
+  "mup_base_hidden_size": 256,
+  "mup_embedding_mult": 12,
+  "residual_multiplier": 0.22,
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/granite-3.0-2b-base/tokenizer.json",
+
+  "init_method_std": 0.02
+}
