@@ -1,13 +1,10 @@
 # Based on https://huggingface.co/CohereLabs/aya-23-35B/blob/main/config.json
 #
-# Cohere only released post-trained weights. Not supported by NeoX yet, so left
-# out here:
+# Not supported by NeoX yet, so left out here:
 # - logit_scale (0.0625): HF multiplies the logits by it, and NeoX has no
 #   output logit scale yet.
-# HF Cohere applies RoPE to interleaved pairs of dims (GPT-J style). NeoX's RoPE
-# is the same up to a permutation of each head's Q/K dims, which import/export
-# has to apply. Cohere hasn't published pretraining context lengths, so
-# seq_length follows the HF config's max_position_embeddings.
+# Cohere hasn't published pretraining context lengths, so seq_length follows
+# the HF config's max_position_embeddings.
 
 {
   "pipe_parallel_size": 1,
@@ -45,9 +42,8 @@
   "mlp_multiple_of": 256,
 
   "tokenizer_type": "HFTokenizer",
-  # <EOS_TOKEN> is the Cohere tokenizer's end-of-sequence token (HF's eos_token,
-  # <|END_OF_TURN_TOKEN|>, ends chat turns); change it if you use a different
-  # tokenizer
+  # <EOS_TOKEN> is the Cohere tokenizer's end-of-sequence token; change it if you
+  # use a different tokenizer
   "tokenizer_eod_token": "<EOS_TOKEN>",
   # "vocab-file": "/path/to/aya-23-35B/tokenizer.json",
 
