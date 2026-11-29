@@ -12,29 +12,53 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import multiprocessing
 import os
 import socket
-from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
+from time import monotonic
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 
-from megatron.model.transformer import scale_output_logits
+from megatron.model.parameterization import output_multiplier, width_mult
 from megatron.neox_arguments import NeoXArgs
 from tests.common import BASE_CONFIG
 
 pytestmark = pytest.mark.cpu
 
+# Command R+'s logit_scale, which is not a power of two.
+SCALE = 0.8333
+HIDDEN_SIZE = 64
+MUP_BASE_HIDDEN_SIZE = 32
+MUP_OUTPUT_TEMP = 2.0
+_TP_TEST_TIMEOUT_SECONDS = 300
+
+
+def _config(**updates):
+    config = deepcopy(BASE_CONFIG)
+    config.update(
+        global_num_gpus=1,
+        use_cpu_initialization=True,
+        precision="fp32",
+        init_method="normal",
+        output_layer_init_method="normal",
+        optimizer={"type": "adam", "params": {"lr": 1e-3}},
+        hidden_size=HIDDEN_SIZE,
+        num_attention_heads=4,
+        mup_base_hidden_size=MUP_BASE_HIDDEN_SIZE,
+        mup_output_temp=MUP_OUTPUT_TEMP,
+    )
+    config.update(updates)
+    return config
+
 
 def _make_neox_args(**updates):
-    config = deepcopy(BASE_CONFIG)
-    config["global_num_gpus"] = 1
-    config["use_cpu_initialization"] = True
-    config["precision"] = "fp32"
-    config.update(updates)
-    return NeoXArgs.from_dict(config)
+    return NeoXArgs.from_dict(_config(**updates))
+
+
+def _mup_multiplier():
+    return 1.0 / (MUP_OUTPUT_TEMP * HIDDEN_SIZE / MUP_BASE_HIDDEN_SIZE)
 
 
 def test_output_logit_scale_defaults_to_one():
@@ -56,27 +80,26 @@ def test_reward_model_head_accepts_default_scale():
     assert _make_neox_args(train_impl="rm").output_logit_scale == 1.0
 
 
-@pytest.mark.parametrize("scale", [0.0625, 0.125, 2])
+@pytest.mark.parametrize("scale", [0.0625, 0.125, SCALE, 2])
 def test_positive_scale_is_accepted(scale):
     assert _make_neox_args(output_logit_scale=scale).output_logit_scale == scale
 
 
-def test_unit_scale_returns_logits_unchanged():
-    logits = torch.randn(2, 3, 5)
-    assert scale_output_logits(logits, 1.0) is logits
+def test_default_scale_leaves_output_multiplier_unchanged():
+    # Exactly 1.0, so the readout skips the multiply as it did before the scale existed.
+    assert output_multiplier(_make_neox_args()) == 1.0
+    mup = _make_neox_args(parameterization="mup")
+    assert output_multiplier(mup) == 1.0 / (MUP_OUTPUT_TEMP * width_mult(mup))
 
 
-def test_scale_multiplies_logits():
-    logits = torch.randn(2, 3, 5)
-    torch.testing.assert_close(scale_output_logits(logits, 0.0625), logits * 0.0625)
-    # Granite divides by logits_scaling, which a scale of 1 / logits_scaling matches.
-    torch.testing.assert_close(scale_output_logits(logits, 1 / 16), logits / 16)
-
-
-def test_scale_gradient():
-    logits = torch.randn(4, 7, requires_grad=True)
-    scale_output_logits(logits, 0.0625).sum().backward()
-    torch.testing.assert_close(logits.grad, torch.full_like(logits, 0.0625))
+def test_scale_is_folded_into_output_multiplier():
+    assert output_multiplier(_make_neox_args(output_logit_scale=SCALE)) == SCALE
+    mup = _make_neox_args(output_logit_scale=SCALE, parameterization="mup")
+    assert output_multiplier(mup) == pytest.approx(SCALE * _mup_multiplier())
+    completep = _make_neox_args(
+        output_logit_scale=SCALE, parameterization="completep", mup_base_num_layers=2
+    )
+    assert output_multiplier(completep) == pytest.approx(SCALE * _mup_multiplier())
 
 
 def test_hf_export_refuses_scaled_logits(tmp_path):
@@ -90,20 +113,17 @@ def test_hf_export_refuses_scaled_logits(tmp_path):
         )
 
 
-def _model_logits(topology, no_weight_tying, output_logit_scale):
+def _readout(topology, tp, no_weight_tying, parameterization, output_logit_scale):
+    """Returns this rank's final hidden states x, output weight shard W and logits shard."""
     from megatron.model import GPT2ModelPipe
 
-    config = deepcopy(BASE_CONFIG)
-    config.update(
-        global_num_gpus=1,
-        hidden_size=64,
+    config = _config(
+        global_num_gpus=tp,
+        model_parallel_size=tp,
+        pipe_parallel_size=0,
         num_layers=2,
-        num_attention_heads=4,
         seq_length=16,
         max_position_embeddings=16,
-        pipe_parallel_size=0,
-        use_cpu_initialization=True,
-        precision="fp32",
         checkpoint_activations=False,
         partition_activations=False,
         tokenizer_type="CharLevelTokenizer",
@@ -115,6 +135,7 @@ def _model_logits(topology, no_weight_tying, output_logit_scale):
         hidden_dropout=0.0,
         attention_dropout=0.0,
         no_weight_tying=no_weight_tying,
+        parameterization=parameterization,
         output_logit_scale=output_logit_scale,
     )
     args = NeoXArgs.from_dict(config)
@@ -129,45 +150,71 @@ def _model_logits(topology, no_weight_tying, output_logit_scale):
         torch.arange(16).expand(2, -1),
         torch.ones(1, 1, 16, 16).tril() < 0.5,
     )
+    layers = model.sequential
+    if no_weight_tying:
+        weight = layers[-1].final_linear.weight
+    else:
+        weight = layers[0].word_embeddings.weight
     with torch.no_grad():
-        return model(inputs)
+        x = layers[:-1](inputs)
+        logits = model(inputs)
+    assert logits.shape[-1] == args.padded_vocab_size // tp
+    return x, weight.detach(), logits
 
 
-def _run(runs):
+def _check_readout(rank, tp, port, no_weight_tying):
     import deepspeed
     from deepspeed.runtime.activation_checkpointing import checkpointing
     from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
     from megatron import mpu
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    torch.set_num_threads(1)
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
-        RANK="0",
-        LOCAL_RANK="0",
-        WORLD_SIZE="1",
+        RANK=str(rank),
+        LOCAL_RANK=str(rank),
+        WORLD_SIZE=str(tp),
     )
     deepspeed.init_distributed(dist_backend="gloo", auto_mpi_discovery=False)
-    topology = PipeModelDataParallelTopology(num_pp=1, num_mp=1, num_dp=1)
-    mpu.initialize_model_parallel(1, topology=topology)
+    topology = PipeModelDataParallelTopology(num_pp=1, num_mp=tp, num_dp=1)
+    mpu.initialize_model_parallel(tp, topology=topology)
     checkpointing.mpu = mpu
     mpu.model_parallel_cuda_manual_seed(1234)
-    return [_model_logits(topology, *run) for run in runs]
+
+    for parameterization, multiplier in (("sp", 1.0), ("mup", _mup_multiplier())):
+        x, weight, unscaled = _readout(
+            topology, tp, no_weight_tying, parameterization, 1.0
+        )
+        torch.testing.assert_close(unscaled, multiplier * x @ weight.T)
+
+        scaled_x, scaled_weight, scaled = _readout(
+            topology, tp, no_weight_tying, parameterization, SCALE
+        )
+        assert torch.equal(scaled_x, x) and torch.equal(scaled_weight, weight)
+        torch.testing.assert_close(scaled, SCALE * multiplier * x @ weight.T)
+        torch.testing.assert_close(scaled, SCALE * unscaled)
 
 
 @pytest.mark.parametrize(
     "no_weight_tying", [True, False], ids=["untied_output_layer", "tied_embeddings"]
 )
-def test_model_logits_are_scaled(no_weight_tying):
-    scale = 0.0625
-    context = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(1, mp_context=context) as pool:
-        unscaled, scaled = pool.submit(
-            _run, [(no_weight_tying, 1.0), (no_weight_tying, scale)]
-        ).result()
-
-    assert unscaled.shape == scaled.shape
-    assert unscaled.abs().max() > 0
-    torch.testing.assert_close(scaled, unscaled * scale)
+@pytest.mark.parametrize("tp", [1, 2], ids=["tp1", "tp2"])
+def test_logits_equal_scaled_readout(tp, no_weight_tying):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    deadline = monotonic() + _TP_TEST_TIMEOUT_SECONDS
+    context = mp.spawn(
+        _check_readout, args=(tp, port, no_weight_tying), nprocs=tp, join=False
+    )
+    try:
+        while not context.join(timeout=max(0, deadline - monotonic())):
+            if monotonic() >= deadline:
+                pytest.fail(f"timed out after {_TP_TEST_TIMEOUT_SECONDS}s")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.kill()
+        for process in context.processes:
+            process.join(timeout=5)

@@ -605,12 +605,14 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     output_logit_scale: float = 1.0
     """
-    Multiply the output logits by this value. The scale applies everywhere the
-    model produces logits (training loss, evaluation and generation), after the
-    output layer and any output multiplier. The value must be positive.
-    Cohere models (Command R, Aya) multiply by their HF config's logit_scale,
-    e.g. 0.0625. Granite models divide by their HF config's logits_scaling, so
-    set this to 1 / logits_scaling, e.g. 0.0625 for a logits_scaling of 16.
+    Multiply the output logits by this value, for both tied and untied output
+    layers, so the training loss, evaluation and generation all see the scaled
+    logits. It is applied to the output layer's input, which is the same as
+    scaling the logits because the output layer has no bias, and it composes
+    with the mup and completep output multiplier. The value must be positive.
+    Cohere models multiply by their HF config's logit_scale (0.0625 for
+    Command R). Granite models divide by their HF config's logits_scaling, so
+    set this to 1 / logits_scaling (0.0625 for Granite 3.3 8B).
     """
 
     # Output layer parallelism over the hidden dim is currently broken (https://github.com/EleutherAI/gpt-neox/issues/905)
