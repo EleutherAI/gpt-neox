@@ -603,6 +603,16 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Enable bias terms in mamba block up- and down- projections (in_proj and out_proj).
     """
 
+    output_logit_scale: float = 1.0
+    """
+    Multiply the output logits by this value. The scale applies everywhere the
+    model produces logits (training loss, evaluation and generation), after the
+    output layer and any output multiplier. The value must be positive.
+    Cohere models (Command R, Aya) multiply by their HF config's logit_scale,
+    e.g. 0.0625. Granite models divide by their HF config's logits_scaling, so
+    set this to 1 / logits_scaling, e.g. 0.0625 for a logits_scaling of 16.
+    """
+
     # Output layer parallelism over the hidden dim is currently broken (https://github.com/EleutherAI/gpt-neox/issues/905)
     output_layer_parallelism: Literal["column"] = "column"
 
