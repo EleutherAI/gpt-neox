@@ -40,6 +40,9 @@
   "activation": "gelu",
   "mlp_multiple_of": 256,
   "hidden_dropout": 0.1, # resid_pdrop in the HF config
+  # embd_pdrop in the HF config. Set explicitly, as it would otherwise inherit
+  # hidden_dropout (see #1557)
+  "embedding_dropout": 0.0,
 
   "tokenizer_type": "HFTokenizer",
   # "vocab-file": "/path/to/phi-2/tokenizer.json",
