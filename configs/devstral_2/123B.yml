@@ -14,6 +14,8 @@
   "intermediate_size": 86016, # 28672*3 as 3x needed for swiglu with neox
   "num_attention_heads": 96, # head_dim 128
   "num_kv_heads": 8,
+  # The 4K training length and plain RoPE are inferred from the original
+  # context length in Devstral's published YaRN settings.
   "seq_length": 4096,
   "max_position_embeddings": 4096,
   "pos_emb": "rotary",

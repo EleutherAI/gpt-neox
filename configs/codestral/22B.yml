@@ -14,6 +14,7 @@
   "intermediate_size": 49152, # 16384*3 as 3x needed for swiglu with neox
   "num_attention_heads": 48, # head_dim 128
   "num_kv_heads": 8,
+  # This preset uses Codestral's published 32K context as its training length.
   "seq_length": 32768,
   "max_position_embeddings": 32768,
   "pos_emb": "rotary",

@@ -1,4 +1,4 @@
-# Based on https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/blob/main/config.json
+# Based on https://docs.mistral.ai/models/mistral-7b-0-2
 
 {
   "pipe_parallel_size": 1,
@@ -14,6 +14,7 @@
   "intermediate_size": 43008, # 14336*3 as 3x needed for swiglu with neox
   "num_attention_heads": 32, # head_dim 128
   "num_kv_heads": 8,
+  # This preset uses the base model's published 32K context as its training length.
   "seq_length": 32768,
   "max_position_embeddings": 32768,
   "pos_emb": "rotary",

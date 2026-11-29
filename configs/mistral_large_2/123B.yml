@@ -14,6 +14,7 @@
   "intermediate_size": 86016, # 28672*3 as 3x needed for swiglu with neox
   "num_attention_heads": 96, # head_dim 128
   "num_kv_heads": 8,
+  # This preset uses 32K for training. Mistral publishes a 128K model window.
   "seq_length": 32768,
   "max_position_embeddings": 32768,
   "pos_emb": "rotary",

@@ -14,8 +14,9 @@
   "intermediate_size": 49152, # 16384*3 as 3x needed for swiglu with neox
   "num_attention_heads": 48, # head_dim 128
   "num_kv_heads": 8,
-  "seq_length": 131072,
-  "max_position_embeddings": 131072,
+  # This preset uses the published 32K model window as its training length.
+  "seq_length": 32768,
+  "max_position_embeddings": 32768,
   "pos_emb": "rotary",
   "rotary_pct": 1,
   "rotary_emb_base": 1000000,
