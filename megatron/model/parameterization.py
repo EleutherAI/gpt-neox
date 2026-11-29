@@ -50,13 +50,9 @@ def residual_multiplier(neox_args):
 
 
 def output_multiplier(neox_args):
-    """Multiplier on the readout input: output_logit_scale, divided by mup_output_temp * width_mult
-    under mup and completep. Scaling the readout input equals scaling the logits only while the
-    readout has no bias; a readout bias would need the scale applied after it to match HF."""
-    scale = neox_args.output_logit_scale
     if neox_args.parameterization == "sp":
-        return scale
-    return scale / (neox_args.mup_output_temp * width_mult(neox_args))
+        return 1.0
+    return 1.0 / (neox_args.mup_output_temp * width_mult(neox_args))
 
 
 def get_init_methods_for_parameterization(neox_args, layer_number=None):

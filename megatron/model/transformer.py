@@ -361,6 +361,7 @@ class ParallelLinear(nn.Module):
 
         self.is_rm = neox_args.train_impl == "rm"
         self.output_multiplier = output_multiplier(neox_args)
+        self.output_logit_scale = neox_args.output_logit_scale
         parallelism = neox_args.output_layer_parallelism if not self.is_rm else "row"
         if parallelism == "column":
             self.final_linear = ColumnParallelLinear(
@@ -405,7 +406,8 @@ class ParallelLinear(nn.Module):
         if self.output_multiplier != 1.0:
             hidden_states = hidden_states * self.output_multiplier
         if not self.is_rm:
-            return self.final_linear(hidden_states)
+            logits, bias = self.final_linear(hidden_states)
+            return scale_output_logits(logits, self.output_logit_scale), bias
         else:
             return self.rm_linear(hidden_states)
 
@@ -1612,6 +1614,18 @@ class NormPipe(nn.Module):
             args, tuple
         ), "NormPipe should only receive a single tensor as input"
         return self.norm(args)
+
+
+def scale_output_logits(logits, scale):
+    """Multiply the output layer's logits, including any output-layer bias, by ``scale``.
+
+    HF scales the final logits (Cohere multiplies by ``logit_scale``, Granite divides by
+    ``logits_scaling``), so the scale applies after the bias. The mup / completep
+    output_multiplier is different: it scales the output layer's input, before the bias.
+    """
+    if scale == 1.0:
+        return logits
+    return logits * scale
 
 
 def parallel_lm_logits(

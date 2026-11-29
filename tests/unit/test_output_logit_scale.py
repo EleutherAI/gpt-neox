@@ -21,7 +21,8 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from megatron.model.parameterization import output_multiplier, width_mult
+from megatron.model.parameterization import output_multiplier
+from megatron.model.transformer import scale_output_logits
 from megatron.neox_arguments import NeoXArgs
 from tests.common import BASE_CONFIG
 
@@ -85,21 +86,27 @@ def test_positive_scale_is_accepted(scale):
     assert _make_neox_args(output_logit_scale=scale).output_logit_scale == scale
 
 
-def test_default_scale_leaves_output_multiplier_unchanged():
-    # Exactly 1.0, so the readout skips the multiply as it did before the scale existed.
-    assert output_multiplier(_make_neox_args()) == 1.0
-    mup = _make_neox_args(parameterization="mup")
-    assert output_multiplier(mup) == 1.0 / (MUP_OUTPUT_TEMP * width_mult(mup))
+def test_unit_scale_returns_logits_unchanged():
+    logits = torch.randn(2, 3, 5)
+    assert scale_output_logits(logits, 1.0) is logits
 
 
-def test_scale_is_folded_into_output_multiplier():
-    assert output_multiplier(_make_neox_args(output_logit_scale=SCALE)) == SCALE
-    mup = _make_neox_args(output_logit_scale=SCALE, parameterization="mup")
-    assert output_multiplier(mup) == pytest.approx(SCALE * _mup_multiplier())
-    completep = _make_neox_args(
-        output_logit_scale=SCALE, parameterization="completep", mup_base_num_layers=2
+def test_scale_multiplies_logits():
+    logits = torch.randn(2, 3, 5)
+    torch.testing.assert_close(scale_output_logits(logits, SCALE), logits * SCALE)
+    # Granite divides by logits_scaling, which a scale of 1 / logits_scaling matches.
+    torch.testing.assert_close(scale_output_logits(logits, 1 / 16), logits / 16)
+
+
+@pytest.mark.parametrize("parameterization", ["sp", "mup"])
+def test_scale_stays_out_of_output_multiplier(parameterization):
+    # output_multiplier scales the output layer's input, which would leave an
+    # output-layer bias unscaled, so the logit scale must not be folded into it.
+    default = _make_neox_args(parameterization=parameterization)
+    scaled = _make_neox_args(
+        parameterization=parameterization, output_logit_scale=SCALE
     )
-    assert output_multiplier(completep) == pytest.approx(SCALE * _mup_multiplier())
+    assert output_multiplier(scaled) == output_multiplier(default)
 
 
 def test_hf_export_refuses_scaled_logits(tmp_path):
@@ -113,8 +120,12 @@ def test_hf_export_refuses_scaled_logits(tmp_path):
         )
 
 
-def _readout(topology, tp, no_weight_tying, parameterization, output_logit_scale):
-    """Returns this rank's final hidden states x, output weight shard W and logits shard."""
+def _readout(
+    topology, tp, no_weight_tying, parameterization, output_logit_scale, bias=False
+):
+    """Returns this rank's final hidden states x, output weight and bias shards W and b,
+    and logits shard. With bias=True, the untied output layer gets a random bias."""
+    from megatron import mpu
     from megatron.model import GPT2ModelPipe
 
     config = _config(
@@ -151,15 +162,24 @@ def _readout(topology, tp, no_weight_tying, parameterization, output_logit_scale
         torch.ones(1, 1, 16, 16).tril() < 0.5,
     )
     layers = model.sequential
+    vocab_shard = args.padded_vocab_size // tp
+    bias_shard = torch.zeros(vocab_shard)
     if no_weight_tying:
         weight = layers[-1].final_linear.weight
+        if bias:
+            full_bias = torch.randn(
+                args.padded_vocab_size, generator=torch.Generator().manual_seed(2)
+            )
+            bias_shard = full_bias.chunk(tp)[mpu.get_model_parallel_rank()].clone()
+            layers[-1].final_linear.bias = torch.nn.Parameter(bias_shard)
     else:
+        assert not bias, "the tied output layer has no bias"
         weight = layers[0].word_embeddings.weight
     with torch.no_grad():
         x = layers[:-1](inputs)
         logits = model(inputs)
-    assert logits.shape[-1] == args.padded_vocab_size // tp
-    return x, weight.detach(), logits
+    assert logits.shape[-1] == vocab_shard
+    return x, weight.detach(), bias_shard, logits
 
 
 def _check_readout(rank, tp, port, no_weight_tying):
@@ -182,18 +202,24 @@ def _check_readout(rank, tp, port, no_weight_tying):
     checkpointing.mpu = mpu
     mpu.model_parallel_cuda_manual_seed(1234)
 
+    biases = (False, True) if no_weight_tying else (False,)
     for parameterization, multiplier in (("sp", 1.0), ("mup", _mup_multiplier())):
-        x, weight, unscaled = _readout(
-            topology, tp, no_weight_tying, parameterization, 1.0
-        )
-        torch.testing.assert_close(unscaled, multiplier * x @ weight.T)
+        for bias in biases:
+            x, weight, b, unscaled = _readout(
+                topology, tp, no_weight_tying, parameterization, 1.0, bias
+            )
+            # The mup multiplier scales the output layer's input, before the bias.
+            readout = multiplier * x @ weight.T + b
+            torch.testing.assert_close(unscaled, readout)
 
-        scaled_x, scaled_weight, scaled = _readout(
-            topology, tp, no_weight_tying, parameterization, SCALE
-        )
-        assert torch.equal(scaled_x, x) and torch.equal(scaled_weight, weight)
-        torch.testing.assert_close(scaled, SCALE * multiplier * x @ weight.T)
-        torch.testing.assert_close(scaled, SCALE * unscaled)
+            scaled_x, scaled_weight, scaled_b, scaled = _readout(
+                topology, tp, no_weight_tying, parameterization, SCALE, bias
+            )
+            assert torch.equal(scaled_x, x) and torch.equal(scaled_weight, weight)
+            assert torch.equal(scaled_b, b)
+            # The logit scale applies to the whole result, bias included, as in HF.
+            torch.testing.assert_close(scaled, SCALE * readout)
+            torch.testing.assert_close(scaled, SCALE * unscaled)
 
 
 @pytest.mark.parametrize(
