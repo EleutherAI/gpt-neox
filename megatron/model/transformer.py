@@ -33,7 +33,7 @@ from .norms import get_norm
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
-from megatron.model.activations import get_activation
+from megatron.model.activations import gegelu, get_activation
 from megatron.model.utils import (
     exists,
     get_fusion_type,
@@ -270,12 +270,15 @@ class ParallelMLP(nn.Module):
         ffn_dim_in = ffn_dim
         if self.is_gated:
             # set activation function to be gated implementation
-            self.activation_func = Gated_Activation(
-                self.activation_func,
-                (swiglu is not None)
-                and (neox_args.activation == "swiglu")
-                and neox_args.use_flashattn_swiglu,
-            )
+            if neox_args.activation == "gegelu":
+                self.activation_func = GeGeLU_Activation(neox_args.gegelu_limit)
+            else:
+                self.activation_func = Gated_Activation(
+                    self.activation_func,
+                    (swiglu is not None)
+                    and (neox_args.activation == "swiglu")
+                    and neox_args.use_flashattn_swiglu,
+                )
             # auto scale so gated activations has equal parameters
             ffn_dim = int(ffn_dim * 2 / 3)
             ffn_dim_in = ffn_dim // 2
@@ -342,6 +345,27 @@ class Gated_Activation(torch.nn.Module):
             return intermediate_parallel * x
         else:
             return swiglu(gate, x)
+
+
+class GeGeLU_Activation(torch.nn.Module):
+    """Phi-3-small's gated activation (see ``activations.gegelu``).
+
+    Uses the same chunked [x, gate] layout as Gated_Activation. Phi-3-small's
+    own up_proj interleaves the halves instead (gate on even rows, x on odd
+    rows), so checkpoint converters must move those rows into this layout.
+    """
+
+    def __init__(self, limit=None):
+        super().__init__()
+        self.limit = limit
+
+    def forward(self, x, bias=None):
+        x, gate = x.chunk(2, dim=-1)
+        if bias is not None:
+            bias_1, bias_2 = bias.chunk(2, dim=-1)
+            x = x + bias_1
+            gate = gate + bias_2
+        return gegelu(x, gate, self.limit)
 
 
 class ParallelLinear(nn.Module):

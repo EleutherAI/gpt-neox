@@ -365,14 +365,22 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "swiglu",
         "bilinear",
         "glu",
+        "gegelu",
     ] = "gelu"
     """
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu"]
+    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu"]
+
+    "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
     """
 
     use_flashattn_swiglu: bool = False
     """
     Use flash attention's version of swiglu
+    """
+
+    gegelu_limit: float = None
+    """
+    Clamping bound for activation="gegelu" (Phi-3-small uses 20). The gate half is clamped to at most gegelu_limit and the linear half to [-gegelu_limit, gegelu_limit]; infinite values are left unclamped. None (the default) disables clamping. Must be positive, and can only be set with activation="gegelu".
     """
 
     scaled_upper_triang_masked_softmax_fusion: bool = False
