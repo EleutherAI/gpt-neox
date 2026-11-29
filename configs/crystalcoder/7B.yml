@@ -1,0 +1,47 @@
+# Based on https://huggingface.co/IFM/Crystal/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide the MLP width (10,922), so 1 or 2
+  "model_parallel_size": 1,
+  # The CrystalCoder tokenizer has 32,022 tokens. Pads the vocab to 32,032 rows,
+  # the HF embedding size (see #1396), for any valid model_parallel_size.
+  "make_vocab_size_divisible_by": 16016,
+
+  # model settings
+  "num_layers": 32,
+  "hidden_size": 4096,
+  "intermediate_size": 32766, # 10922*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 32, # head_dim 128
+  "seq_length": 2048,
+  "max_position_embeddings": 2048,
+  "pos_emb": "rotary",
+  "rotary_pct": 0.25, # RoPE on the first 32 of 128 head dims
+  "rotary_emb_base": 10000,
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 32]],
+  # CrystalCoder's multipliers: muP with base width 256 gives attention 1/head_dim,
+  # embeddings x14.6 and logits x2.22 / (hidden_size / 256)
+  "parameterization": "mup",
+  "mup_base_hidden_size": 256,
+  "mup_embedding_mult": 14.6,
+  "mup_output_temp": 0.45045045045045046, # 1/2.22
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": true,
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": true,
+  "activation": "swiglu",
+  "mlp_multiple_of": 1, # 10922 isn't a multiple of 256
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "</s>", # CrystalCoder's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/Crystal/tokenizer.json",
+
+  "init_method_std": 0.02
+}
