@@ -310,6 +310,8 @@ If you prefer to run the prebuilt container image from dockerhub, you can run th
 docker compose --project-directory . -f containers/docker/docker-compose-dockerhub.yml run gpt-neox bash
 ```
 
+Each push to main that changes the images publishes `eleutherai/gpt-neox:main`, `eleutherai/gpt-neox:main-te` (with Transformer Engine) and `eleutherai/gpt-neox:main-b200`.
+
 #### Apptainer
 
 We also support Apptainer (formerly Singularity) deployments. Some users find Apptainer useeful for systems that don't provide root-access, such as shared HPC systems at national labs and universities.
