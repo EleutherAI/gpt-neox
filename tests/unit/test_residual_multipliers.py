@@ -228,51 +228,14 @@ def test_multipliers_reject_layers_they_do_not_reach():
     _args(num_layers=2, attention_config=[[["global"], 1], [["gmlp"], 1]])
 
 
-# Granite 3.0 8B's multipliers: muP with base width 256 and a residual multiplier of 0.22
-GRANITE_3_8B = {
-    "num-layers": 40,
-    "hidden-size": 4096,
-    "num-attention-heads": 32,
-    "parameterization": "mup",
-    "mup-base-hidden-size": 256,
-    "mup-embedding-mult": 12,
-    "residual-branch-multiplier": 0.22,
-}
+# Granite 3.0 8B's HF multipliers: muP with base width 256 and a residual
+# multiplier of 0.22
 GRANITE_3_8B_HF = {
     "embedding_multiplier": 12.0,
     "attention_multiplier": 0.0078125,
     "residual_multiplier": 0.22,
     "logits_scaling": 16.0,
 }
-
-
-def test_export_maps_granite_multipliers():
-    assert convert_neox_to_hf.granite_multipliers(GRANITE_3_8B) == GRANITE_3_8B_HF
-
-    sp = {"num-layers": 2, "hidden-size": 64, "num-attention-heads": 4}
-    assert convert_neox_to_hf.granite_multipliers(
-        {**sp, "residual_branch_multiplier": 0.263}
-    ) == {
-        "embedding_multiplier": 1.0,
-        "attention_multiplier": 0.25,
-        "residual_multiplier": 0.263,
-        "logits_scaling": 1.0,
-    }
-
-    completep = {
-        **sp,
-        "parameterization": "completep",
-        "mup-base-hidden-size": 16,
-        "mup-base-num-layers": 1,
-        "completep-alpha": 0.5,
-        "mup-attn-temp": 2.0,
-        "mup-output-temp": 0.5,
-        "residual-branch-multiplier": 0.5,
-    }
-    multipliers = convert_neox_to_hf.granite_multipliers(completep)
-    assert multipliers["residual_multiplier"] == 0.5 * 2**-0.5
-    assert multipliers["attention_multiplier"] == 1 / 32
-    assert multipliers["logits_scaling"] == 2.0
 
 
 def test_import_reports_granite_multipliers_as_neox_args():
@@ -301,55 +264,28 @@ def test_import_reports_granite_multipliers_as_neox_args():
     }
 
 
-def test_import_export_round_trip():
-    hf_config = SimpleNamespace(
-        hidden_size=GRANITE_3_8B["hidden-size"],
-        num_attention_heads=GRANITE_3_8B["num-attention-heads"],
-        **convert_neox_to_hf.granite_multipliers(GRANITE_3_8B),
-    )
-    neox_args = convert_hf_llama_to_neox.granite_neox_args(hf_config)
-    neox_config = {**GRANITE_3_8B, **neox_args}
-    del neox_config["residual-branch-multiplier"]
-    assert convert_neox_to_hf.granite_multipliers(neox_config) == GRANITE_3_8B_HF
-
-
-def _export_config(**overrides):
-    return {
+@pytest.mark.parametrize(
+    "architecture,norm",
+    [("neox", "layernorm"), ("llama", "rmsnorm"), ("mistral", "rmsnorm")],
+)
+@pytest.mark.parametrize(
+    "name", ["residual_stream_multiplier", "residual_branch_multiplier"]
+)
+def test_export_rejects_residual_multipliers(tmp_path, architecture, norm, name):
+    config = {
         "num-layers": 2,
         "hidden-size": 64,
         "num-attention-heads": 4,
         "max-position-embeddings": 16,
         "model-parallel-size": 1,
         "tokenizer-type": "CharLevelTokenizer",
-        "norm": "rmsnorm",
-        "use-bias-in-attn-linear": False,
-        **overrides,
+        "norm": norm,
+        name.replace("_", "-"): 0.22,
     }
-
-
-@pytest.mark.parametrize("architecture", ["neox", "llama", "mistral"])
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"residual-branch-multiplier": 0.22},
-        {
-            "parameterization": "completep",
-            "mup-base-hidden-size": 16,
-            "mup-base-num-layers": 1,
-        },
-    ],
-    ids=["constant", "completep"],
-)
-def test_export_rejects_scaled_branches_without_granite(architecture, overrides):
-    with pytest.raises(NotImplementedError, match="--architecture granite"):
-        convert_neox_to_hf.create_config(_export_config(**overrides), architecture)
-
-
-@pytest.mark.parametrize("architecture", ["neox", "llama", "mistral", "granite"])
-def test_export_rejects_scaled_skip_connection(architecture):
-    config = _export_config(residual_stream_multiplier=0.5)
-    with pytest.raises(NotImplementedError, match="residual_stream_multiplier"):
-        convert_neox_to_hf.create_config(config, architecture)
+    with pytest.raises(NotImplementedError, match=f"sets {name} to 0.22"):
+        convert_neox_to_hf.convert(
+            str(tmp_path), config, str(tmp_path), architecture=architecture
+        )
 
 
 def _granite():
@@ -363,17 +299,6 @@ def _granite():
     return GraniteConfig, granite
 
 
-def test_export_granite_config():
-    GraniteConfig, _ = _granite()
-    hf_config = convert_neox_to_hf.create_config(
-        _export_config(**GRANITE_3_8B, **{"num-kv-heads": 8}), "granite"
-    )
-    assert isinstance(hf_config, GraniteConfig)
-    for key, value in GRANITE_3_8B_HF.items():
-        assert getattr(hf_config, key) == value, key
-    assert hf_config.num_key_value_heads == 8
-
-
 @pytest.mark.parametrize(
     "residual_multiplier,hidden_size", [(0.22, 64), (0.263, 32)], ids=["0.22", "0.263"]
 )
@@ -382,7 +307,8 @@ def test_layer_matches_hf_granite_decoder_layer(
     monkeypatch, residual_multiplier, hidden_size
 ):
     GraniteConfig, granite = _granite()
-    num_heads, num_kv_heads, base = 4, 2, 16
+    num_heads, num_kv_heads = 4, 2
+    head_dim = hidden_size // num_heads
     args = _args(
         hidden_size=hidden_size,
         intermediate_size=3 * hidden_size,
@@ -397,21 +323,11 @@ def test_layer_matches_hf_granite_decoder_layer(
         use_bias_in_attn_linear="none",
         use_bias_in_mlp=False,
         parameterization="mup",
-        mup_base_hidden_size=base,
-        mup_embedding_mult=12,
+        mup_base_hidden_size=16,
         residual_branch_multiplier=residual_multiplier,
     )
     layer = _layer(monkeypatch, args)
 
-    neox_config = {
-        "num-layers": 1,
-        "hidden-size": hidden_size,
-        "num-attention-heads": num_heads,
-        "parameterization": "mup",
-        "mup-base-hidden-size": base,
-        "mup-embedding-mult": 12,
-        "residual-branch-multiplier": residual_multiplier,
-    }
     ffn = layer.mlp.linear2.weight.shape[1]
     config = GraniteConfig(
         hidden_size=hidden_size,
@@ -422,14 +338,15 @@ def test_layer_matches_hf_granite_decoder_layer(
         max_position_embeddings=SEQ,
         rms_norm_eps=1e-5,
         rope_theta=args.rotary_emb_base,
-        **convert_neox_to_hf.granite_multipliers(neox_config),
+        # Granite's muP attention scale, 1 / head_dim, matches NeoX's mup
+        attention_multiplier=1.0 / head_dim,
+        residual_multiplier=residual_multiplier,
     )
     config._attn_implementation = "eager"
     hf_layer = granite.GraniteDecoderLayer(config, layer_idx=0).eval()
 
-    # The Llama mapping the exporter uses: Q, K and V are concatenated under GQA, and
-    # linear1 holds the up projection, then the gate projection
-    head_dim = hidden_size // num_heads
+    # The Llama weight mapping: Q, K and V are concatenated under GQA, and linear1 holds
+    # the up projection, then the gate projection
     q, k, v = layer.attention.query_key_value.weight.split(
         [hidden_size, num_kv_heads * head_dim, num_kv_heads * head_dim]
     )
@@ -462,76 +379,3 @@ def test_layer_matches_hf_granite_decoder_layer(
     )
     expected = out[0] if isinstance(out, tuple) else out
     torch.testing.assert_close(layer(x, mask).transpose(0, 1), expected)
-
-
-def test_export_granite_checkpoint(tmp_path):
-    _granite()
-    from transformers import GraniteForCausalLM
-
-    hidden, heads, kv_heads, ffn, vocab = 16, 4, 2, 32, 512  # CharLevelTokenizer vocab
-    kv = hidden // heads * kv_heads
-    shapes = {
-        "input_layernorm.scale": (hidden,),
-        "post_attention_layernorm.scale": (hidden,),
-        "attention.query_key_value.weight": (hidden + 2 * kv, hidden),
-        "attention.dense.weight": (hidden, hidden),
-        "mlp.linear1.weight": (2 * ffn, hidden),
-        "mlp.linear2.weight": (hidden, ffn),
-    }
-    ckpt = tmp_path / "ckpt"
-    ckpt.mkdir()
-
-    def save(layer_idx, state_dict):
-        torch.save(state_dict, ckpt / f"layer_{layer_idx:02}-model_00-model_states.pt")
-
-    embedding = torch.randn(vocab, hidden)
-    block = {key: torch.randn(shape) for key, shape in shapes.items()}
-    save(0, {"word_embeddings.weight": embedding})
-    save(2, block)
-    save(4, {"norm.scale": torch.randn(hidden)})
-
-    config = _export_config(
-        **{
-            "num-layers": 1,
-            "hidden-size": hidden,
-            "num-attention-heads": heads,
-            "num-kv-heads": kv_heads,
-            "intermediate-size": 3 * ffn,
-            "activation": "swiglu",
-            "pipe-parallel-size": 1,
-            "parameterization": "mup",
-            "mup-base-hidden-size": 4,
-            "mup-embedding-mult": 12,
-            "residual-branch-multiplier": 0.22,
-        }
-    )
-    convert_neox_to_hf.convert(
-        str(ckpt),
-        config,
-        str(tmp_path / "hf"),
-        sequential=False,
-        precision="fp32",
-        architecture="granite",
-    ).save_pretrained(tmp_path / "hf")
-    loaded, info = GraniteForCausalLM.from_pretrained(
-        tmp_path / "hf", output_loading_info=True
-    )
-    assert not any(info.values()), info
-
-    assert loaded.config.residual_multiplier == 0.22
-    assert loaded.config.embedding_multiplier == 12
-    assert loaded.config.attention_multiplier == 1 / 4
-    assert loaded.config.logits_scaling == 4
-    state = loaded.state_dict()
-    assert torch.equal(state["model.embed_tokens.weight"], embedding)
-    q, k, v = block["attention.query_key_value.weight"].split([hidden, kv, kv])
-    up, gate = block["mlp.linear1.weight"].chunk(2)
-    for hf_key, expected in {
-        "self_attn.q_proj.weight": q,
-        "self_attn.k_proj.weight": k,
-        "self_attn.v_proj.weight": v,
-        "mlp.up_proj.weight": up,
-        "mlp.gate_proj.weight": gate,
-        "mlp.down_proj.weight": block["mlp.linear2.weight"],
-    }.items():
-        assert torch.equal(state[f"model.layers.0.{hf_key}"], expected), hf_key

@@ -50,11 +50,7 @@ Please investigate carefully whether your model is compatible with all architect
 
 The norm used during training must also match the target HF architecture:
 "layernorm" (or "te_layernorm") for --architecture neox, and "rmsnorm" (or "te_rmsnorm")
-for --architecture llama / mistral / granite.
-
---architecture granite exports the Llama layout as GraniteForCausalLM (transformers>=4.45),
-whose config carries the embedding, attention, logit and residual multipliers. They are
-computed from the NeoX parameterization (sp, mup or completep) and residual_branch_multiplier.
+for --architecture llama / mistral.
 """
 
 
@@ -217,7 +213,6 @@ MODEL_KEYS = {
 }
 
 MODEL_KEYS["mistral"] = MODEL_KEYS["llama"]
-MODEL_KEYS["granite"] = MODEL_KEYS["llama"]
 
 
 ATTENTION_BIAS_KEYS = {
@@ -286,76 +281,10 @@ def get_key(loaded_config, key, default=None):
             return default
 
 
-def residual_multipliers(neox_config):
-    """The skip-connection and branch multipliers of a NeoX transformer layer: the constant
-    residual_stream_multiplier, and residual_branch_multiplier times CompleteP's depth multiplier
-    (see megatron/model/parameterization.py)."""
-    stream = get_key(neox_config, "residual-stream-multiplier", 1.0)
-    branch = get_key(neox_config, "residual-branch-multiplier", 1.0)
-    if get_key(neox_config, "parameterization", "sp") == "completep":
-        depth_mult = get_key(neox_config, "num-layers") / get_key(
-            neox_config, "mup-base-num-layers"
-        )
-        branch *= depth_mult ** -get_key(neox_config, "completep-alpha", 1.0)
-    return stream, branch
-
-
-def granite_multipliers(neox_config):
-    """HF GraniteConfig's multipliers for a NeoX config.
-
-    Granite multiplies the embeddings by embedding_multiplier, scales attention scores by
-    attention_multiplier, multiplies each attention and MLP output by residual_multiplier and
-    divides the logits by logits_scaling. NeoX's sp uses 1 / sqrt(head_dim) attention and no
-    embedding or logit multipliers. mup and completep multiply the embeddings by
-    mup_embedding_mult, scale attention by 1 / (head_dim * mup_attn_temp) and divide the
-    readout input by mup_output_temp * hidden_size / mup_base_hidden_size.
-    """
-    hidden_size = get_key(neox_config, "hidden-size")
-    head_dim = hidden_size // get_key(neox_config, "num-attention-heads")
-    _, residual_multiplier = residual_multipliers(neox_config)
-    if get_key(neox_config, "parameterization", "sp") == "sp":
-        embedding_multiplier = 1.0
-        attention_multiplier = head_dim**-0.5
-        logits_scaling = 1.0
-    else:
-        embedding_multiplier = get_key(neox_config, "mup-embedding-mult", 1.0)
-        attention_multiplier = 1.0 / (
-            head_dim * get_key(neox_config, "mup-attn-temp", 1.0)
-        )
-        logits_scaling = (
-            get_key(neox_config, "mup-output-temp", 1.0)
-            * hidden_size
-            / get_key(neox_config, "mup-base-hidden-size")
-        )
-    return {
-        "embedding_multiplier": embedding_multiplier,
-        "attention_multiplier": attention_multiplier,
-        "residual_multiplier": residual_multiplier,
-        "logits_scaling": logits_scaling,
-    }
-
-
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
     """take in a loaded yaml from NeoX and assign relevant values to HF config.
     Returns: GPTNeoXConfig() object
     """
-
-    residual_stream_multiplier, residual_branch_multiplier = residual_multipliers(
-        neox_config
-    )
-    if residual_stream_multiplier != 1.0:
-        raise NotImplementedError(
-            f"residual_stream_multiplier={residual_stream_multiplier} cannot be exported: "
-            "none of the Hugging Face architectures this script exports to scale the skip "
-            "connection."
-        )
-    if architecture != "granite" and residual_branch_multiplier != 1.0:
-        raise NotImplementedError(
-            f"The attention and MLP outputs are multiplied by {residual_branch_multiplier} "
-            "(residual_branch_multiplier times the completep depth multiplier), which the "
-            f"'{architecture}' export cannot represent. Use --architecture granite, whose "
-            "residual_multiplier does this."
-        )
 
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
@@ -432,7 +361,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         "tie_word_embeddings": (not get_key(neox_config, "no-weight-tying", False)),
         "use_cache": True,
     }
-    if architecture in ("mistral", "llama", "granite"):
+    if architecture == "mistral" or architecture == "llama":
         args.update(
             {
                 "intermediate_size": gated_ffn_size(neox_config),
@@ -460,19 +389,6 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             hf_config = MistralConfig(**args)
         elif architecture == "llama":
             hf_config = LlamaConfig(attention_bias=bias_mode == "all", **args)
-        elif architecture == "granite":
-            try:
-                from transformers import GraniteConfig
-            except ImportError as e:
-                raise ImportError(
-                    "--architecture granite needs transformers>=4.45, the first release "
-                    "with GraniteForCausalLM."
-                ) from e
-            hf_config = GraniteConfig(
-                attention_bias=bias_mode == "all",
-                **granite_multipliers(neox_config),
-                **args,
-            )
     else:
         # GPT-NeoX HF model class-specific options
         args.update(
@@ -586,7 +502,7 @@ def convert(
     output_checkpoint_path,
     sequential: bool = True,
     precision: Literal["auto", "fp16", "bf16", "fp32"] = "auto",
-    architecture: Literal["neox", "llama", "mistral", "granite"] = "neox",
+    architecture: Literal["neox", "llama", "mistral"] = "neox",
     is_rm: bool = False,
     pad_token_id: int = -1,
 ):
@@ -610,7 +526,7 @@ def convert(
             " exported as GPTNeoXForCausalLM. For llama-style models (rmsnorm + gated silu MLP),"
             " try '--architecture llama' instead."
         )
-    elif architecture in ("llama", "mistral", "granite") and norm_type not in (
+    elif architecture in ("llama", "mistral") and norm_type not in (
         "rmsnorm",
         "te_rmsnorm",
     ):
@@ -619,6 +535,15 @@ def convert(
             f" {architecture} architecture requires 'rmsnorm' / 'te_rmsnorm', the only norm"
             " supported by these Huggingface model classes."
         )
+
+    for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
+        value = get_key(loaded_config, name, 1.0)
+        if value != 1.0:
+            raise NotImplementedError(
+                f"ERROR: Provided config sets {name} to {value}, but none of the Huggingface"
+                " architectures this script exports to scale the skip connection or the"
+                " attention and MLP outputs, so the exported model would not match the NeoX model."
+            )
 
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
@@ -970,8 +895,7 @@ def main(input_args=None, overwrite_values=None):
         "neox",
         "llama",
         "mistral",
-        "granite",
-    ], f"expected --architecture to be one of 'neox', 'mistral', 'llama', 'granite', but got '{args.architecture}' !"
+    ], f"expected --architecture to be one of 'neox', 'mistral', 'llama', but got '{args.architecture}' !"
 
     with open(args.config_file) as f:
         loaded_config = yaml.full_load(f)
