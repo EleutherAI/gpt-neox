@@ -554,36 +554,21 @@ def convert(
         hf_transformer = hf_model.model
 
     if precision == "auto":
-        print("Auto-detecting precision to save model into...")
-        # save model in FP16 if Deepspeed fp16 was used in config, else 32 bit
-        fp16 = get_key(loaded_config, "fp16")
-
-        if fp16:
-            try:
-                # current behavior is to pass "fp16": {"enabled": true}, when using upstream Deepspeed
-                if fp16["enabled"]:
-                    hf_model.half()
-                    print("Saving weights in fp16 precision...")
-            except:
-                try:
-                    # attempt to access bf16 dict in yaml file, if fp16 not enabled
-                    bf16 = get_key(loaded_config, "bf16")
-                    if bf16:
-                        hf_model.to(dtype=torch.bfloat16)
-                        print("Saving weights in bf16 precision...")
-                except:
-                    hf_model.to(dtype=torch.float)
-                    print(
-                        "Model not trained in fp16 / bf16 mixed precision, saving weights in fp32..."
-                    )
-    else:
-        name_to_dtype = {
-            "bf16": torch.bfloat16,
-            "fp16": torch.float16,
-            "fp32": torch.float,
-        }
-        print(f"Saving model into specified {precision} precision...")
-        hf_model.to(dtype=name_to_dtype[precision])
+        fp16 = get_key(loaded_config, "fp16") or {}
+        bf16 = get_key(loaded_config, "bf16") or {}
+        neox_precision = get_key(loaded_config, "precision")
+        if fp16.get("enabled"):
+            neox_precision = "fp16"
+        elif bf16.get("enabled"):
+            neox_precision = "bfloat16"
+        precision = {"fp16": "fp16", "bfloat16": "bf16"}.get(neox_precision, "fp32")
+    name_to_dtype = {
+        "bf16": torch.bfloat16,
+        "fp16": torch.float16,
+        "fp32": torch.float,
+    }
+    print(f"Saving model into {precision} precision...")
+    hf_model.to(dtype=name_to_dtype[precision])
 
     mp_partitions = get_key(loaded_config, "model-parallel-size")
 
@@ -939,6 +924,7 @@ def main(input_args=None, overwrite_values=None):
         architecture=args.architecture,
         is_rm=is_rm,
         pad_token_id=args.pad_token_id,
+        precision=args.precision,
     )
 
     # Save to disk.

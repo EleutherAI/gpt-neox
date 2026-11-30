@@ -152,6 +152,9 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
         conv_state_dicts[i][f"sequential.{index}.norm.scale"] = (
             hf_state_dict["model.norm.weight"].clone().detach()
         )
+    # Tied models reuse the embedding as the output layer
+    if hf_config.tie_word_embeddings:
+        return conv_state_dicts
     index += 1
     # do output...
     for i, chunk in enumerate(
