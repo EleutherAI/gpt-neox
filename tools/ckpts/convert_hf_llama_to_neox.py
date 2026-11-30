@@ -1,8 +1,49 @@
 import torch
 import argparse
 from transformers import AutoTokenizer, AutoModelForCausalLM
+import math
 import os
 import tqdm
+
+
+def granite_neox_args(hf_config):
+    """NeoX config values that reproduce a Granite model's HF multipliers.
+
+    Granite (model_type "granite") uses the Llama weight layout, which this script converts,
+    plus four multipliers that live in the NeoX config rather than in the weights:
+    embedding_multiplier, attention_multiplier, residual_multiplier and logits_scaling.
+    residual_multiplier maps to residual_branch_multiplier. The other three map to mup
+    (mup_embedding_mult, mup_attn_temp, and mup_base_hidden_size with mup_output_temp), or to
+    sp when they are the standard 1, 1 / sqrt(head_dim) and 1.
+    """
+    hidden_size = hf_config.hidden_size
+    head_dim = hidden_size // hf_config.num_attention_heads
+    embedding_multiplier = hf_config.embedding_multiplier
+    attention_multiplier = hf_config.attention_multiplier
+    logits_scaling = hf_config.logits_scaling
+
+    args = {}
+    if not (
+        embedding_multiplier == 1.0
+        and math.isclose(attention_multiplier, head_dim**-0.5)
+        and logits_scaling == 1.0
+    ):
+        # Granite's muP: logits are divided by hidden_size / base width. Keep that base
+        # width when it is a whole number, otherwise put the whole scale in mup_output_temp.
+        base_hidden_size = hidden_size / logits_scaling
+        if base_hidden_size.is_integer():
+            base_hidden_size, output_temp = int(base_hidden_size), 1.0
+        else:
+            base_hidden_size, output_temp = hidden_size, logits_scaling
+        args.update(
+            parameterization="mup",
+            mup_base_hidden_size=base_hidden_size,
+            mup_embedding_mult=embedding_multiplier,
+            mup_attn_temp=1.0 / (attention_multiplier * head_dim),
+            mup_output_temp=output_temp,
+        )
+    args["residual_branch_multiplier"] = hf_config.residual_multiplier
+    return args
 
 
 def convert_model(hf_state_dict, hf_config, tp_ranks):
@@ -201,6 +242,13 @@ if __name__ == "__main__":
         f.write("0")
     # Convert the model...
     tp_state_dicts = convert_model(state_dict, model.model.config, args.tp)
+    if model.config.model_type == "granite":
+        print(
+            "Granite's multipliers are not weights. Set these in the NeoX config to match"
+            " the HF model:"
+        )
+        for key, value in granite_neox_args(model.config).items():
+            print(f'  "{key}": {value!r},')
     for i in range(args.tp):
         torch.save(
             {

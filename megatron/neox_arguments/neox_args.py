@@ -522,6 +522,25 @@ class NeoXArgsModel(NeoXArgsTemplate):
       x = x + attn(y) + mlp(y)
     """
 
+    residual_stream_multiplier: float = 1.0
+    """
+    Multiply the skip connection (the residual stream entering each add) by this value:
+      x = residual_stream_multiplier * x + residual_branch_multiplier * branch(x)
+    The sequential layout scales it before the attention add and before the MLP add.
+    The gpt_j_residual layout has one add per layer and scales it once. Must be greater
+    than zero. Applies to transformer layers only, not to gmlp, amlp, mamba or rwkv layers.
+    """
+
+    residual_branch_multiplier: float = 1.0
+    """
+    Multiply the attention and MLP outputs, including their biases, by this value before
+    they are added to the residual stream, in both the sequential and gpt_j_residual
+    layouts. It multiplies the completep depth multiplier, so it works under sp, mup and
+    completep. Must be greater than zero. Applies to transformer layers only, not to
+    gmlp, amlp, mamba or rwkv layers. Granite's HF residual_multiplier maps to this
+    (0.22 for its 40-layer models, 0.263 for Granite 4.0 350M).
+    """
+
     use_bias_in_norms: bool = True
     """
     If false, norms (e.g. LayerNorm) will not have bias terms

@@ -1583,6 +1583,25 @@ class NeoXArgs(*BASE_CLASSES):
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
+    def _validate_residual_multipliers(self):
+        names = ("residual_stream_multiplier", "residual_branch_multiplier")
+        for name in names:
+            if getattr(self, name) <= 0:
+                raise ValueError(
+                    f"{name} must be greater than zero, got {getattr(self, name)}"
+                )
+        # gmlp, amlp, mamba and rwkv layers have their own residual paths, which
+        # these multipliers do not reach
+        unsupported = sorted(
+            set(self.attention_config) & {"gmlp", "amlp", "mamba", "rwkv"}
+        )
+        changed = [name for name in names if getattr(self, name) != 1.0]
+        if changed and unsupported:
+            raise ValueError(
+                f"{' and '.join(changed)} only apply to transformer layers. "
+                "Unsupported layer types in attention_config: " + ", ".join(unsupported)
+            )
+
     def validate_values(self):
         # the current codebase assumes running with deepspeed only
         if not self.deepspeed:
@@ -1649,6 +1668,8 @@ class NeoXArgs(*BASE_CLASSES):
 
         if self.parameterization != "sp":
             self._validate_parameterization()
+
+        self._validate_residual_multipliers()
 
         # Checks.
         if self.hidden_size % self.num_attention_heads != 0 and not (
