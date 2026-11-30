@@ -105,6 +105,63 @@ class RMSNorm(torch.nn.Module):
         return (self.scale * x_normed).to(dtype)
 
 
+def get_per_head_norm(neox_args, norm_type=None):
+    """Norm class and eps for Q/K norms with a separate weight for each head."""
+    norm_type = norm_type or neox_args.norm
+    if norm_type == "layernorm":
+        norm = partial(PerHeadLayerNorm, bias=neox_args.use_bias_in_norms)
+        return norm, neox_args.layernorm_epsilon
+    if norm_type == "rmsnorm":
+        return PerHeadRMSNorm, neox_args.rms_norm_epsilon
+    raise ValueError(f"norm {norm_type} does not support per-head weights")
+
+
+class PerHeadLayerNorm(torch.nn.Module):
+    """LayerNorm over each head's dims, with a separate weight (and bias) per head.
+
+    Takes [..., num_heads, head_dim] and normalizes over head_dim, like
+    LayerNorm([head_dim]), but learns [num_heads, head_dim] weights, as HF's
+    CohereLayerNorm does for Command R+. Computes in fp32 like CohereLayerNorm.
+    """
+
+    def __init__(self, num_heads, head_dim, eps=1e-5, bias=True):
+        super().__init__()
+        self.head_dim = head_dim
+        self.eps = eps
+        self.weight = torch.nn.Parameter(torch.ones(num_heads, head_dim))
+        if bias:
+            self.bias = torch.nn.Parameter(torch.zeros(num_heads, head_dim))
+        else:
+            self.register_parameter("bias", None)
+
+    def forward(self, x):
+        dtype = x.dtype
+        x = torch.nn.functional.layer_norm(x.float(), (self.head_dim,), eps=self.eps)
+        x = x * self.weight.float()
+        if self.bias is not None:
+            x = x + self.bias.float()
+        return x.to(dtype)
+
+
+class PerHeadRMSNorm(torch.nn.Module):
+    """RMSNorm over each head's dims, with a separate scale per head.
+
+    Takes [..., num_heads, head_dim] and normalizes over head_dim, like
+    RMSNorm(head_dim), but learns a [num_heads, head_dim] scale.
+    """
+
+    def __init__(self, num_heads, head_dim, eps=1e-8):
+        super().__init__()
+        self.eps = eps
+        self.scale = torch.nn.Parameter(torch.ones(num_heads, head_dim))
+
+    def forward(self, x):
+        dtype = x.dtype
+        x = x.to(torch.float32)
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (self.scale * x).to(dtype)
+
+
 class ScaleNorm(torch.nn.Module):
     def __init__(self, dim, eps=1e-5):
         super().__init__()

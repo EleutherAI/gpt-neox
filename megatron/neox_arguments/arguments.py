@@ -210,6 +210,7 @@ def _validate_qk_norm_args(
     num_kv_heads,
     model_parallel_size,
     te_mha=False,
+    qk_norm_weight_per_head=False,
 ):
     """Validate QK normalization options before model construction."""
     if use_qk_norm and te_mha:
@@ -262,6 +263,30 @@ def _validate_qk_norm_args(
                 "computes its statistics internally. Set "
                 "`layernorm_fusion=False`, select a different native `qk_norm`, "
                 "or disable `qk_norm_across_tp`."
+            )
+
+    if qk_norm_weight_per_head:
+        if not use_qk_norm:
+            raise ValueError(
+                "`qk_norm_weight_per_head=True` requires `use_qk_norm=True`."
+            )
+        if qk_norm_type != "per_head" or not qk_norm_separate:
+            raise ValueError(
+                "`qk_norm_weight_per_head=True` requires `qk_norm_type='per_head'` "
+                "and `qk_norm_separate=True`: each head's weight applies to that "
+                "head's dims, and Q and K have their own heads."
+            )
+        if resolved_qk_norm not in ("layernorm", "rmsnorm"):
+            raise ValueError(
+                "`qk_norm_weight_per_head=True` supports `qk_norm` 'layernorm' or "
+                f"'rmsnorm', not {resolved_qk_norm!r}."
+            )
+        fusion_flag = {"layernorm": layernorm_fusion, "rmsnorm": rmsnorm_fusion}
+        if fusion_flag[resolved_qk_norm]:
+            raise ValueError(
+                "`qk_norm_weight_per_head=True` cannot be combined with "
+                f"`{resolved_qk_norm}_fusion=True` because the fused kernel takes "
+                f"one weight shared by every head. Set `{resolved_qk_norm}_fusion=False`."
             )
 
     effective_num_kv_heads = num_kv_heads or num_attention_heads
@@ -1614,6 +1639,7 @@ class NeoXArgs(*BASE_CLASSES):
             num_kv_heads=self.num_kv_heads,
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
+            qk_norm_weight_per_head=self.qk_norm_weight_per_head,
         )
 
         if self.seq_length is not None:
