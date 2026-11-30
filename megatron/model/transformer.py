@@ -1285,7 +1285,7 @@ class ParallelTransformerLayer(nn.Module):
         self.layer_number = layer_number
         self.neox_args = neox_args
 
-        norm, eps = get_norm(neox_args)
+        norm, eps = get_norm(neox_args, grouped=True)
 
         # Layernorm on the input data.
         self.input_layernorm = norm(neox_args.hidden_size, eps=eps)

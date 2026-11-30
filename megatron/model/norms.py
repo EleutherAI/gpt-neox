@@ -17,7 +17,14 @@ import torch
 from torch.nn import LayerNorm as LayerNorm
 
 
-def get_norm(neox_args, norm_type=None):
+def get_norm(neox_args, norm_type=None, grouped=False):
+    """
+    Return the norm class and its epsilon.
+
+    `grouped=True` applies `rmsnorm_num_groups`. Only the transformer layer's
+    input/post-attention norms and the final norm ask for it; Q/K, gMLP and
+    Mamba norms always normalize over their full width.
+    """
     norm_type = norm_type or neox_args.norm
     if norm_type == "rmsnorm":
         eps = neox_args.rms_norm_epsilon
@@ -25,6 +32,8 @@ def get_norm(neox_args, norm_type=None):
             from .fused_layer_norm import MixedFusedRMSNorm
 
             norm = MixedFusedRMSNorm
+        elif grouped and neox_args.rmsnorm_num_groups > 1:
+            norm = partial(RMSNorm, num_groups=neox_args.rmsnorm_num_groups)
         else:
             norm = RMSNorm
     elif norm_type == "layernorm":
@@ -66,7 +75,7 @@ def get_norm(neox_args, norm_type=None):
 
 
 class RMSNorm(torch.nn.Module):
-    def __init__(self, dim, p=-1.0, eps=1e-8, bias=False):
+    def __init__(self, dim, p=-1.0, eps=1e-8, bias=False, num_groups=1):
         """
             Root Mean Square Layer Normalization
         :param dim: model size
@@ -74,13 +83,24 @@ class RMSNorm(torch.nn.Module):
         :param eps:  epsilon value, default 1e-8
         :param bias: whether use bias term for RMSNorm, disabled by
             default because RMSNorm doesn't enforce re-centering invariance.
+        :param num_groups: split the last dimension into this many contiguous
+            groups and normalize each by its own RMS. The scale still has one
+            value per channel. Default 1 (normalize over the full dimension).
         """
         super(RMSNorm, self).__init__()
+
+        if num_groups != 1 and (num_groups < 1 or dim % num_groups != 0):
+            raise ValueError(
+                f"RMSNorm dim ({dim}) must be divisible by num_groups ({num_groups})"
+            )
+        if num_groups > 1 and 0.0 <= p <= 1.0:
+            raise ValueError("Partial RMSNorm (p) does not support num_groups > 1")
 
         self.eps = eps
         self.d = dim
         self.p = p
         self.bias = bias
+        self.num_groups = num_groups
 
         self.scale = torch.nn.Parameter(torch.ones(dim))
         self.register_parameter("scale", self.scale)
@@ -96,8 +116,12 @@ class RMSNorm(torch.nn.Module):
             x, _ = torch.split(x, [partial_size, self.d - partial_size], dim=-1)
 
         x = x.to(torch.float32)
+        if self.num_groups > 1:
+            x = x.reshape(*x.shape[:-1], self.num_groups, -1)
         variance = x.pow(2).mean(-1, keepdim=True)
         x_normed = x * torch.rsqrt(variance + self.eps)
+        if self.num_groups > 1:
+            x_normed = x_normed.reshape(*x_normed.shape[:-2], -1)
 
         if self.bias:
             return self.scale * x_normed + self.offset
