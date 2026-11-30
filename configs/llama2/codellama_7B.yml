@@ -6,6 +6,7 @@
   # model settings
   "num_layers": 32,
   "hidden_size": 4096,
+  "intermediate_size": 32768,
   "num_attention_heads": 32,
   # Codellama was uptrained on 16k token sequence lengths
   # with rotary_emb_base adjusted to 1_000_000.
@@ -26,6 +27,7 @@
   "bias_gelu_fusion": false,
   "use_bias_in_norms": false,
   "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
   "activation": "swiglu",
   "mlp_multiple_of": 256,
 }
