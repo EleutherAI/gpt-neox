@@ -558,8 +558,7 @@ def convert(
         bf16 = get_key(loaded_config, "bf16") or {}
         neox_precision = get_key(loaded_config, "precision")
         if fp16.get("enabled"):
-            # DeeperSpeed trains in bf16 when the fp16 type is bfloat16
-            neox_precision = "bfloat16" if fp16.get("type") == "bfloat16" else "fp16"
+            neox_precision = "fp16"
         elif bf16.get("enabled"):
             neox_precision = "bfloat16"
         precision = {"fp16": "fp16", "bfloat16": "bf16"}.get(neox_precision, "fp32")
