@@ -5,27 +5,7 @@ import os
 import tqdm
 
 
-def rotary_halves_order(head_dim):
-    """Indices that reorder a head's dims from HF Cohere's RoPE layout to NeoX's.
-
-    HF Cohere rotates interleaved pairs of dims (0, 1), (2, 3), ..., while NeoX
-    rotates dim i with dim i + head_dim / 2, so dims 0, 2, 4, ... go first.
-    """
-    return torch.arange(head_dim).view(head_dim // 2, 2).t().reshape(-1)
-
-
-def to_neox_rotary_order(weight, head_dim):
-    """Reorders each head's rows of a [heads * head_dim, ...] Q or K projection."""
-    order = rotary_halves_order(head_dim)
-    return weight.unflatten(0, (-1, head_dim))[:, order].flatten(0, 1)
-
-
 def convert_model(hf_state_dict, hf_config, tp_ranks):
-    is_cohere = hf_config.model_type == "cohere"
-    if is_cohere and getattr(hf_config, "attention_bias", False):
-        raise NotImplementedError(
-            "Cohere models with attention biases are not supported"
-        )
     conv_state_dicts = [{} for _ in range(tp_ranks)]
     # get embeddings...
     for i, chunk in enumerate(
@@ -45,7 +25,7 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
     num_q_heads = hf_config.num_attention_heads
     head_dim = hf_config.hidden_size // num_q_heads
     # do layers...
-    for layer_num in tqdm.tqdm(range(hf_config.num_hidden_layers)):
+    for layer_num in tqdm.tqdm(range(model.model.config.num_hidden_layers)):
         # --- attention ---
         # Output first since it's a simple row parallel...
         for i, chunk in enumerate(
@@ -71,9 +51,6 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
         q = hf_state_dict[f"model.layers.{layer_num}.self_attn.q_proj.weight"]
         k = hf_state_dict[f"model.layers.{layer_num}.self_attn.k_proj.weight"]
         v = hf_state_dict[f"model.layers.{layer_num}.self_attn.v_proj.weight"]
-        if is_cohere:
-            q = to_neox_rotary_order(q, head_dim)
-            k = to_neox_rotary_order(k, head_dim)
 
         # Chunk for tensor parallelism...
         for i, q_chunk, k_chunk, v_chunk in zip(
@@ -107,20 +84,6 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
                 f"sequential.{layer_num+2}.attention.query_key_value.weight"
             ].shape,
         )
-        if is_cohere and getattr(hf_config, "use_qk_norm", False):
-            # A [heads, head_dim] weight per norm: reorder each head's dims like
-            # q_proj and k_proj, then split by head like them.
-            for hf_name, neox_name in (
-                ("q_norm", "q_layernorm"),
-                ("k_norm", "k_layernorm"),
-            ):
-                weight = hf_state_dict[
-                    f"model.layers.{layer_num}.self_attn.{hf_name}.weight"
-                ][:, rotary_halves_order(head_dim)]
-                for i, chunk in enumerate(torch.chunk(weight, tp_ranks, dim=0)):
-                    conv_state_dicts[i][
-                        f"sequential.{layer_num+2}.attention.{neox_name}.weight"
-                    ] = chunk.clone().detach()
         # --- mlp ---
         # Do SwiGLU weights...
         # w1...
@@ -167,30 +130,26 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
             conv_state_dicts[0][f"sequential.{layer_num+2}.mlp.linear2.weight"].shape,
         )
         # --- norm ---
-        if is_cohere:
-            # One bias-free LayerNorm feeds attention and the MLP (gpt_j_tied).
-            # NeoX still builds and saves post_attention_layernorm, unused.
-            norm_keys = {
-                "input_layernorm.weight": "input_layernorm.weight",
-                "post_attention_layernorm.weight": "input_layernorm.weight",
-            }
-        else:
-            norm_keys = {
-                "input_layernorm.scale": "input_layernorm.weight",
-                "post_attention_layernorm.scale": "post_attention_layernorm.weight",
-            }
         for i in range(tp_ranks):
-            for neox_key, hf_key in norm_keys.items():
-                conv_state_dicts[i][f"sequential.{layer_num+2}.{neox_key}"] = (
-                    hf_state_dict[f"model.layers.{layer_num}.{hf_key}"].clone().detach()
-                )
+            conv_state_dicts[i][f"sequential.{layer_num+2}.input_layernorm.scale"] = (
+                hf_state_dict[f"model.layers.{layer_num}.input_layernorm.weight"]
+                .clone()
+                .detach()
+            )
+            conv_state_dicts[i][
+                f"sequential.{layer_num+2}.post_attention_layernorm.scale"
+            ] = (
+                hf_state_dict[
+                    f"model.layers.{layer_num}.post_attention_layernorm.weight"
+                ]
+                .clone()
+                .detach()
+            )
 
     # Get final ln/linear....
-    index = hf_config.num_hidden_layers + 3
-    # LayerNorm (Cohere) or RMSNorm weight
-    norm_key = "norm.weight" if is_cohere else "norm.scale"
+    index = model.model.config.num_hidden_layers + 3
     for i in range(tp_ranks):
-        conv_state_dicts[i][f"sequential.{index}.{norm_key}"] = (
+        conv_state_dicts[i][f"sequential.{index}.norm.scale"] = (
             hf_state_dict["model.norm.weight"].clone().detach()
         )
     # Tied models reuse the embedding as the output layer
