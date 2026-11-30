@@ -50,10 +50,11 @@ runs:
         docker compose -f .docker-compose.cpu-tests.yml run -d --build --name "$CONTAINER" gpt-neox tail -f /dev/null
       env:
         CONTAINER: gpt-neox-${{ inputs.target_test_ref }}
-    - name: Prepare data
+    # The CPU tests only read the GPT-2 vocab and merges
+    - name: Download the GPT-2 tokenizer files
       shell: bash
       run: |
-        docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp "$CONTAINER" sh -c "cd /workspace/gpt-neox && python prepare_data.py -d ./data"
+        docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp -w /workspace/gpt-neox "$CONTAINER" python -c "from tools.datasets.corpora import prepare_dataset; prepare_dataset('pass')"
       env:
         CONTAINER: gpt-neox-${{ inputs.target_test_ref }}
     - name: Install test requirements
