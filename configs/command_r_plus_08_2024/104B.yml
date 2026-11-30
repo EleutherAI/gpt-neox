@@ -1,8 +1,5 @@
 # Based on https://huggingface.co/CohereLabs/c4ai-command-r-plus-08-2024/blob/main/config.json
 #
-# Not supported by NeoX yet, so left out here:
-# - Per-head QK-norm weights: HF learns a separate Q and K LayerNorm weight
-#   for each head; NeoX's per_head QK norm shares one weight across heads.
 # Cohere hasn't published pretraining context lengths, so seq_length follows
 # the HF config's max_position_embeddings.
 
@@ -34,11 +31,13 @@
   "output_logit_scale": 0.8333333333333334,
   "norm": "layernorm",
   "layernorm_epsilon": 1.0e-5,
-  # LayerNorm (no bias) over each head's dims, separate for Q and K
+  # LayerNorm (no bias) over each head's dims, with its own weight for each
+  # Q and K head
   "use_qk_norm": true,
   "qk_norm": "layernorm",
   "qk_norm_type": "per_head",
   "qk_norm_separate": true,
+  "qk_norm_weight_per_head": true,
   "attention_config": [[["flash"], 64]],
 
   "scaled_upper_triang_masked_softmax_fusion": true,
