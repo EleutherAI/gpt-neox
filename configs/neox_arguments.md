@@ -402,6 +402,18 @@ Model Arguments
 
     Use the fused RMS norm kernel when `norm` or `qk_norm` is `rmsnorm`.
 
+- **rmsnorm_num_groups**: int
+
+    Default = 1
+
+    Number of groups for grouped RMSNorm (used by LLM360's K2-Horizon). The hidden
+    dimension is split into this many contiguous groups, each normalized by its own
+    RMS, and the per-channel scale is applied afterwards. Applies to the transformer
+    layers' input and post-attention norms and to the final norm; Q/K, gMLP and
+    Mamba norms are not grouped. 1 is ordinary RMSNorm. Values above 1 require
+    `norm: "rmsnorm"` and a `hidden_size` divisible by this value, and are not
+    supported with `rmsnorm_fusion` or `te_layernorm_mlp`.
+
 - **use_qk_norm**: bool
 
     Default = False

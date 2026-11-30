@@ -285,6 +285,39 @@ def _validate_qk_norm_args(
         )
 
 
+def _validate_rmsnorm_num_groups(
+    rmsnorm_num_groups, norm, rmsnorm_fusion, te_layernorm_mlp, hidden_size
+):
+    """Validate grouped RMSNorm options before model construction."""
+    if rmsnorm_num_groups < 1:
+        raise ValueError(
+            f"`rmsnorm_num_groups` must be at least 1, got {rmsnorm_num_groups}."
+        )
+    if rmsnorm_num_groups == 1:
+        return
+    if norm != "rmsnorm":
+        raise ValueError(
+            f"`rmsnorm_num_groups={rmsnorm_num_groups}` requires `norm='rmsnorm'`, "
+            f"got `norm={norm!r}`."
+        )
+    if hidden_size % rmsnorm_num_groups != 0:
+        raise ValueError(
+            f"`hidden_size` ({hidden_size}) must be divisible by "
+            f"`rmsnorm_num_groups` ({rmsnorm_num_groups})."
+        )
+    if rmsnorm_fusion:
+        raise ValueError(
+            "`rmsnorm_num_groups > 1` is not supported with `rmsnorm_fusion=True`: "
+            "the fused kernel normalizes over the full hidden dimension."
+        )
+    if te_layernorm_mlp:
+        raise ValueError(
+            "`rmsnorm_num_groups > 1` is not supported with `te_layernorm_mlp=True`: "
+            "Transformer Engine's LayerNormMLP normalizes over the full hidden "
+            "dimension."
+        )
+
+
 def _reject_renamed_args(config):
     if "use_qk_layernorm" in config:
         raise ValueError(
@@ -1614,6 +1647,14 @@ class NeoXArgs(*BASE_CLASSES):
             num_kv_heads=self.num_kv_heads,
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
+        )
+
+        _validate_rmsnorm_num_groups(
+            rmsnorm_num_groups=self.rmsnorm_num_groups,
+            norm=self.norm,
+            rmsnorm_fusion=self.rmsnorm_fusion,
+            te_layernorm_mlp=self.te_layernorm_mlp,
+            hidden_size=self.hidden_size,
         )
 
         if self.seq_length is not None:
