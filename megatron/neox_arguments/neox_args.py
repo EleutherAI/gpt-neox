@@ -1537,6 +1537,26 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Weight decay coefficient for L2 regularization.
     """
 
+    weight_decay_exclude: list = None
+    """
+    Parameter groups to exempt from weight decay, in addition to norms, biases and parameters
+    flagged in code (e.g. Mamba's A_log and D). Choose from:
+    "input_embeddings" (token and token-type embedding tables),
+    "position_embeddings" (learned position embeddings and relative-position-bias tables; requires pos_emb "learned" or "rpe"),
+    "output_layer" (the untied output projection),
+    "router" (mixture-of-experts router weights; requires moe_num_experts > 1),
+    "non_matrix" (every parameter with fewer than 2 dimensions).
+    With tied embeddings (no_weight_tying false) the input embedding and the output layer are one tensor,
+    so list both or neither. Has no effect, and is rejected, when weight_decay is 0.
+    OLMo 3 uses ["input_embeddings"].
+    """
+
+    weight_decay_norms_and_biases: bool = False
+    """
+    Also apply weight decay to norm parameters and biases, which are exempt by default.
+    Parameters flagged in code and groups listed in weight_decay_exclude stay exempt.
+    """
+
     checkpoint_activations: bool = False
     """
     Checkpoint activation to allow for training with larger models, sequences, and batch sizes.

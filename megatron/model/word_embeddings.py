@@ -19,6 +19,7 @@ from torch.nn.parameter import Parameter
 from megatron import mpu
 from megatron.model.positional_embeddings import SinusoidalPositionalEmbedding
 from megatron.model.init_functions import get_init_methods
+from megatron.model.utils import mark_weight_decay_group
 
 
 class Embedding(torch.nn.Module):
@@ -68,6 +69,15 @@ class Embedding(torch.nn.Module):
             init_method=self.init_method,
         )
         self._word_embeddings_key = "word_embeddings"
+        self.weight_decay_exclude = neox_args.weight_decay_exclude
+        # with tied embeddings the output layer reuses this tensor
+        mark_weight_decay_group(
+            [self.word_embeddings.weight],
+            "input_embeddings"
+            if neox_args.no_weight_tying
+            else ("input_embeddings", "output_layer"),
+            self.weight_decay_exclude,
+        )
 
         if neox_args.use_bnb_optimizer:
             try:
@@ -93,6 +103,11 @@ class Embedding(torch.nn.Module):
                 self._position_embeddings_key = "position_embeddings"
                 # Initialize the position embeddings.
                 self.init_method(self.position_embeddings.weight)
+                mark_weight_decay_group(
+                    [self.position_embeddings.weight],
+                    "position_embeddings",
+                    self.weight_decay_exclude,
+                )
             elif self.embedding_type == "sinusoidal":
                 self.position_embeddings = SinusoidalPositionalEmbedding(
                     self.hidden_size
@@ -109,6 +124,11 @@ class Embedding(torch.nn.Module):
             )
             # Initialize the token-type embeddings.
             self.init_method(self.tokentype_embeddings.weight)
+            mark_weight_decay_group(
+                [self.tokentype_embeddings.weight],
+                "input_embeddings",
+                self.weight_decay_exclude,
+            )
         else:
             self.tokentype_embeddings = None
 
@@ -136,6 +156,11 @@ class Embedding(torch.nn.Module):
         )
         # Initialize the token-type embeddings.
         self.init_method(self.tokentype_embeddings.weight)
+        mark_weight_decay_group(
+            [self.tokentype_embeddings.weight],
+            "input_embeddings",
+            self.weight_decay_exclude,
+        )
 
     def forward(self, input_ids, position_ids, tokentype_ids=None):
         # Embeddings.

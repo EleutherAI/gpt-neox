@@ -19,6 +19,7 @@ import torch
 
 from megatron.neox_arguments.arguments import NeoXArgs
 from megatron.mpu import get_model_parallel_group, get_model_parallel_rank
+from megatron.model.utils import mark_weight_decay_group
 
 
 class SinkhornRouter(torch.nn.Module):
@@ -57,6 +58,9 @@ class SinkhornRouter(torch.nn.Module):
             bias=False,
             dtype=neox_args.params_dtype,
             device=torch.cuda.current_device(),
+        )
+        mark_weight_decay_group(
+            self.layer.parameters(), "router", neox_args.weight_decay_exclude
         )
         init_method(self.layer.weight)
 
@@ -210,6 +214,9 @@ class TopKTokenChoiceRouter(torch.nn.Module):
             bias=False,
             dtype=neox_args.params_dtype,
             device=torch.cuda.current_device(),
+        )
+        mark_weight_decay_group(
+            self.layer.parameters(), "router", neox_args.weight_decay_exclude
         )
         init_method(self.layer.weight)
 
