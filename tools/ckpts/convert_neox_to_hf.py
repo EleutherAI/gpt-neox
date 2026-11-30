@@ -49,8 +49,8 @@ Please investigate carefully whether your model is compatible with all architect
 (e.g. position embeddings such as AliBi may not be supported by Huggingface's GPT-NeoX architecture).
 
 The norm used during training must also match the target HF architecture:
-"layernorm" (or "te_layernorm") for --architecture neox, and "rmsnorm" (or "te_rmsnorm")
-for --architecture llama / mistral.
+"layernorm" (or "te_layernorm") for --architecture neox, "rmsnorm" (or "te_rmsnorm")
+for --architecture llama / mistral, and "layernorm" for --architecture cohere.
 """
 
 
@@ -214,6 +214,34 @@ MODEL_KEYS = {
 
 MODEL_KEYS["mistral"] = MODEL_KEYS["llama"]
 
+MODEL_KEYS["cohere"] = {
+    "new": {
+        "COLUMN_PARALLEL_LINEAR_KEYS": {
+            "mlp.linear1.weight": ["mlp.up_proj.weight", "mlp.gate_proj.weight"]
+        },
+        "ROW_PARALLEL_LINEAR_KEYS": {
+            "attention.dense.weight": "self_attn.o_proj.weight",
+            "mlp.linear2.weight": "mlp.down_proj.weight",
+        },
+        "ROW_PARALLEL_BIAS_KEYS": {
+            "attention.dense.bias": "self_attn.o_proj.bias",
+        },
+        # One LayerNorm feeds attention and the MLP (gpt_j_tied)
+        "NORM_KEYS": {
+            "input_layernorm.weight": "input_layernorm.weight",
+        },
+        "FINAL_NORM_KEYS": {
+            "norm.weight": "weight",
+        },
+        "GQA_QKV_KEYS": MODEL_KEYS["llama"]["new"]["GQA_QKV_KEYS"],
+        # [heads, head_dim] per TP rank (qk_norm_weight_per_head)
+        "QK_NORM_KEYS": {
+            "attention.q_layernorm.weight": "self_attn.q_norm.weight",
+            "attention.k_layernorm.weight": "self_attn.k_norm.weight",
+        },
+    },
+}
+
 
 ATTENTION_BIAS_KEYS = {
     "attention.query_key_value.bias",
@@ -221,6 +249,54 @@ ATTENTION_BIAS_KEYS = {
     "attention.qkv.bias",
     "attention.proj.bias",
 }
+
+
+def rotary_interleaved_order(head_dim):
+    """Indices that reorder a head's dims from NeoX's RoPE layout to HF Cohere's.
+
+    NeoX rotates dim i with dim i + head_dim / 2, while HF Cohere rotates interleaved
+    pairs of dims (0, 1), (2, 3), ..., so NeoX dims i and i + head_dim / 2 become
+    dims 2i and 2i + 1.
+    """
+    return torch.arange(head_dim).view(2, head_dim // 2).t().reshape(-1)
+
+
+def to_hf_rotary_order(weight, head_dim):
+    """Reorders each head's entries of a [heads * head_dim, ...] Q or K projection."""
+    order = rotary_interleaved_order(head_dim)
+    return weight.unflatten(0, (-1, head_dim))[:, order].flatten(0, 1)
+
+
+def check_cohere_export(neox_config):
+    """Raise unless the NeoX model computes what HF's CohereForCausalLM does."""
+    # key: (NeoX default, value Cohere needs)
+    required = {
+        "norm": ("layernorm", "layernorm"),
+        "use-bias-in-norms": (True, False),
+        "gpt-j-residual": (False, True),
+        "gpt-j-tied": (False, True),
+        "activation": ("gelu", "swiglu"),
+        "use-bias-in-mlp": (True, False),
+        "pos-emb": ("learned", "rotary"),
+        "rotary-pct": (1.0, 1.0),
+    }
+    for key, (default, value) in required.items():
+        if get_key(neox_config, key, default) != value:
+            raise ValueError(
+                f"ERROR: --architecture cohere requires {key.replace('-', '_')}: {value!r},"
+                f" but the provided config has {get_key(neox_config, key, default)!r}."
+            )
+    if get_key(neox_config, "use-qk-norm", False) and not (
+        (get_key(neox_config, "qk-norm") or get_key(neox_config, "norm", "layernorm"))
+        == "layernorm"
+        and get_key(neox_config, "qk-norm-type", "per_head") == "per_head"
+        and get_key(neox_config, "qk-norm-weight-per-head", False)
+    ):
+        raise ValueError(
+            "ERROR: HF Cohere's QK norm is a LayerNorm over each head's dims with a weight"
+            " per head. Export with use_qk_norm requires qk_norm 'layernorm', qk_norm_type"
+            " 'per_head' and qk_norm_weight_per_head."
+        )
 
 
 def load_partitions(
@@ -341,7 +417,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     # TODO: change the default value here based on discussion regarding `gpt_j_tied` config parameter's default
     use_tied_lns = get_key(neox_config, "gpt-j-tied", False)
 
-    if use_tied_lns:
+    if use_tied_lns and architecture != "cohere":
         raise NotImplementedError(
             """ERROR: Huggingface Transformers does not yet support a single shared layernorm
                 per transformer block for GPT-NeoX models trained  w/ GPT-J parallel residuals.
@@ -392,6 +468,27 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             hf_config = MistralConfig(**args)
         elif architecture == "llama":
             hf_config = LlamaConfig(attention_bias=bias_mode == "all", **args)
+    elif architecture == "cohere":
+        # Cohere needs transformers >= 4.40, newer than requirements.txt pins
+        from transformers import CohereConfig
+
+        args.update(
+            {
+                "intermediate_size": gated_ffn_size(neox_config),
+                "num_key_value_heads": get_key(
+                    neox_config,
+                    "num-kv-heads",
+                    get_key(neox_config, "num-attention-heads"),
+                ),
+                "hidden_act": "silu",
+                "layer_norm_eps": get_key(neox_config, "layernorm-epsilon", 1e-5),
+                "rope_theta": get_key(neox_config, "rotary-emb-base", 10000.0),
+                "logit_scale": get_key(neox_config, "output-logit-scale", 1.0),
+                "use_qk_norm": get_key(neox_config, "use-qk-norm", False),
+                "eos_token_id": tokenizer.eod,
+            }
+        )
+        hf_config = CohereConfig(attention_bias=bias_mode == "all", **args)
     else:
         # GPT-NeoX HF model class-specific options
         args.update(
@@ -505,7 +602,7 @@ def convert(
     output_checkpoint_path,
     sequential: bool = True,
     precision: Literal["auto", "fp16", "bf16", "fp32"] = "auto",
-    architecture: Literal["neox", "llama", "mistral"] = "neox",
+    architecture: Literal["neox", "llama", "mistral", "cohere"] = "neox",
     is_rm: bool = False,
     pad_token_id: int = -1,
 ):
@@ -538,6 +635,8 @@ def convert(
             f" {architecture} architecture requires 'rmsnorm' / 'te_rmsnorm', the only norm"
             " supported by these Huggingface model classes."
         )
+    elif architecture == "cohere":
+        check_cohere_export(loaded_config)
 
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
@@ -731,6 +830,27 @@ def convert(
                     sequential=sequential,
                 )
             )
+        if architecture == "cohere":
+            head_dim = hf_config.hidden_size // hf_config.num_attention_heads
+            for proj in ("q_proj", "k_proj"):
+                for param in ("weight", "bias"):
+                    key = f"self_attn.{proj}.{param}"
+                    if key in state_dict:
+                        state_dict[key] = to_hf_rotary_order(state_dict[key], head_dim)
+            if hf_config.use_qk_norm:
+                for key, hf_key in ARCH["QK_NORM_KEYS"].items():
+                    # Each rank holds its own heads' rows; reorder each head's
+                    # dims like q_proj and k_proj.
+                    weight = torch.cat(
+                        get_state(
+                            loaded_tp_ranks,
+                            key,
+                            layer_idx=layer_i + 2,
+                            sequential=sequential,
+                        ),
+                        dim=0,
+                    )
+                    state_dict[hf_key] = weight[:, rotary_interleaved_order(head_dim)]
         # load state_dict into layer
         hf_layer.load_state_dict(state_dict)
 
@@ -888,7 +1008,8 @@ def main(input_args=None, overwrite_values=None):
         "neox",
         "llama",
         "mistral",
-    ], f"expected --architecture to be one of 'neox', 'mistral', 'llama', but got '{args.architecture}' !"
+        "cohere",
+    ], f"expected --architecture to be one of 'neox', 'mistral', 'llama', 'cohere', but got '{args.architecture}' !"
 
     with open(args.config_file) as f:
         loaded_config = yaml.full_load(f)
