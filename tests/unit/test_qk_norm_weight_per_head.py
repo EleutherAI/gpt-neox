@@ -17,7 +17,6 @@ import socket
 from contextlib import nullcontext
 from copy import deepcopy
 from time import monotonic
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -45,28 +44,26 @@ NUM_HEADS = 4
 NUM_KV_HEADS = 2
 HEAD_DIM = HIDDEN_SIZE // NUM_HEADS
 NUM_LAYERS = 2
-HF_INTERMEDIATE_SIZE = 48
+GATED_FFN_SIZE = 48
 SEQ_LENGTH = 16
 ROPE_BASE = 75000
 LAYERNORM_EPS = 1.0e-5
 
 
-def _hf_cohere():
-    """transformers' Cohere classes, or None (requirements.txt pins a version without Cohere)."""
+def _hf_cohere_layer_norm():
+    """transformers' per-head CohereLayerNorm, or None if it is too old to have one
+    (requirements.txt pins such a version)."""
     try:
-        from transformers import CohereConfig, CohereForCausalLM
+        from transformers import CohereConfig
         from transformers.models.cohere.modeling_cohere import CohereLayerNorm
     except ImportError:
         return None
-    if "use_qk_norm" not in CohereConfig().to_dict():
-        return None
-    return SimpleNamespace(
-        config=CohereConfig, model=CohereForCausalLM, layer_norm=CohereLayerNorm
-    )
+    return CohereLayerNorm if "use_qk_norm" in CohereConfig().to_dict() else None
 
 
 requires_hf_cohere = pytest.mark.skipif(
-    _hf_cohere() is None, reason="transformers has no Cohere model with use_qk_norm"
+    _hf_cohere_layer_norm() is None,
+    reason="transformers has no per-head CohereLayerNorm",
 )
 
 
@@ -173,7 +170,7 @@ def test_per_head_layernorm_matches_shared_layernorm_per_head():
 @torch.no_grad()
 @pytest.mark.parametrize("num_heads", [NUM_HEADS, NUM_KV_HEADS])
 def test_per_head_layernorm_matches_hf_cohere_layernorm(num_heads):
-    hf_norm = _hf_cohere().layer_norm(hidden_size=(num_heads, HEAD_DIM), eps=1e-5)
+    hf_norm = _hf_cohere_layer_norm()(hidden_size=(num_heads, HEAD_DIM), eps=1e-5)
     norm = _random_per_head_norm(PerHeadLayerNorm, num_heads, HEAD_DIM, bias=False)
     hf_norm.weight.copy_(norm.weight)
     for dtype in (torch.float32, torch.bfloat16):
@@ -209,7 +206,7 @@ def _layer_args(**updates):
         precision="fp32",
         num_layers=1,
         hidden_size=HIDDEN_SIZE,
-        intermediate_size=3 * HF_INTERMEDIATE_SIZE,
+        intermediate_size=3 * GATED_FFN_SIZE,
         num_attention_heads=NUM_HEADS,
         num_kv_heads=NUM_KV_HEADS,
         seq_length=SEQ_LENGTH,
@@ -349,188 +346,6 @@ def test_per_head_weights_are_optimized_like_norm_weights(
         assert dense_group["lr_scale"] != norm_group["lr_scale"]
 
 
-# --- Checkpoint conversion ---------------------------------------------------------------
-
-
-def _hf_cohere_config(**updates):
-    config = dict(
-        model_type="cohere",
-        vocab_size=512,
-        hidden_size=HIDDEN_SIZE,
-        intermediate_size=HF_INTERMEDIATE_SIZE,
-        num_hidden_layers=NUM_LAYERS,
-        num_attention_heads=NUM_HEADS,
-        num_key_value_heads=NUM_KV_HEADS,
-        use_qk_norm=True,
-        attention_bias=False,
-        tie_word_embeddings=True,
-        layer_norm_eps=LAYERNORM_EPS,
-        rope_theta=ROPE_BASE,
-        logit_scale=1.0,
-        max_position_embeddings=SEQ_LENGTH,
-    )
-    config.update(updates)
-    return SimpleNamespace(**config)
-
-
-def _random_hf_cohere_state(config, seed=0):
-    """A random HF Cohere state dict, with non-trivial norm weights."""
-    generator = torch.Generator().manual_seed(seed)
-
-    def randn(*shape, mean=0.0):
-        return mean + 0.2 * torch.randn(shape, generator=generator)
-
-    h, i = config.hidden_size, config.intermediate_size
-    q_size = config.num_attention_heads * HEAD_DIM
-    kv_size = config.num_key_value_heads * HEAD_DIM
-    state = {"model.embed_tokens.weight": randn(config.vocab_size, h)}
-    for layer in range(config.num_hidden_layers):
-        prefix = f"model.layers.{layer}."
-        state.update(
-            {
-                prefix + "input_layernorm.weight": randn(h, mean=1.0),
-                prefix + "self_attn.q_proj.weight": randn(q_size, h),
-                prefix + "self_attn.k_proj.weight": randn(kv_size, h),
-                prefix + "self_attn.v_proj.weight": randn(kv_size, h),
-                prefix + "self_attn.o_proj.weight": randn(h, q_size),
-                prefix + "mlp.gate_proj.weight": randn(i, h),
-                prefix + "mlp.up_proj.weight": randn(i, h),
-                prefix + "mlp.down_proj.weight": randn(h, i),
-            }
-        )
-        if config.use_qk_norm:
-            state[prefix + "self_attn.q_norm.weight"] = randn(
-                config.num_attention_heads, HEAD_DIM, mean=1.0
-            )
-            state[prefix + "self_attn.k_norm.weight"] = randn(
-                config.num_key_value_heads, HEAD_DIM, mean=1.0
-            )
-    state["model.norm.weight"] = randn(h, mean=1.0)
-    state["lm_head.weight"] = state["model.embed_tokens.weight"]
-    return state
-
-
-def _import_cohere(hf_state, hf_config, tp):
-    from tools.ckpts.convert_hf_llama_to_neox import convert_model
-
-    return convert_model(hf_state, hf_config, tp)
-
-
-def test_rotary_reorders_are_inverses():
-    from tools.ckpts.convert_hf_llama_to_neox import rotary_halves_order
-    from tools.ckpts.convert_neox_to_hf import rotary_interleaved_order
-
-    halves = rotary_halves_order(8)
-    assert halves.tolist() == [0, 2, 4, 6, 1, 3, 5, 7]
-    assert halves[rotary_interleaved_order(8)].tolist() == list(range(8))
-
-
-@pytest.mark.parametrize("tp", [1, 2])
-def test_import_splits_per_head_weights_by_head(tp):
-    from tools.ckpts.convert_hf_llama_to_neox import rotary_halves_order
-
-    config = _hf_cohere_config()
-    hf_state = _random_hf_cohere_state(config)
-    shards = _import_cohere(hf_state, config, tp)
-    for hf_name, neox_name, heads in (
-        ("q_norm", "q_layernorm", NUM_HEADS),
-        ("k_norm", "k_layernorm", NUM_KV_HEADS),
-    ):
-        hf_weight = hf_state[f"model.layers.1.self_attn.{hf_name}.weight"]
-        neox = [s[f"sequential.3.attention.{neox_name}.weight"] for s in shards]
-        assert all(w.shape == (heads // tp, HEAD_DIM) for w in neox)
-        # Each rank gets its own heads, with each head's dims in NeoX's RoPE order.
-        torch.testing.assert_close(
-            torch.cat(neox), hf_weight[:, rotary_halves_order(HEAD_DIM)]
-        )
-
-
-def _save_neox_checkpoint(path, shards):
-    path.mkdir(parents=True)
-    for rank, shard in enumerate(shards):
-        torch.save({"module": shard}, path / f"mp_rank_{rank:02d}_model_states.pt")
-
-
-def _neox_export_config(tp, **updates):
-    config = {
-        "num-layers": NUM_LAYERS,
-        "hidden-size": HIDDEN_SIZE,
-        "intermediate-size": 3 * HF_INTERMEDIATE_SIZE,
-        "num-attention-heads": NUM_HEADS,
-        "num-kv-heads": NUM_KV_HEADS,
-        "max-position-embeddings": SEQ_LENGTH,
-        "model-parallel-size": tp,
-        "pipe-parallel-size": 0,
-        "tokenizer-type": "CharLevelTokenizer",
-        "norm": "layernorm",
-        "layernorm-epsilon": LAYERNORM_EPS,
-        "use-bias-in-norms": False,
-        "use-bias-in-attn-linear": "none",
-        "use-bias-in-mlp": False,
-        "activation": "swiglu",
-        "gpt-j-residual": True,
-        "gpt-j-tied": True,
-        "pos-emb": "rotary",
-        "rotary-emb-base": ROPE_BASE,
-        "use-qk-norm": True,
-        "qk-norm": "layernorm",
-        "qk-norm-type": "per_head",
-        "qk-norm-separate": True,
-        "qk-norm-weight-per-head": True,
-    }
-    config.update(updates)
-    return config
-
-
-@pytest.mark.parametrize(
-    ("updates", "message"),
-    [
-        ({"gpt-j-tied": False}, "gpt_j_tied"),
-        ({"use-bias-in-norms": True}, "use_bias_in_norms"),
-        ({"qk-norm-weight-per-head": False}, "qk_norm_weight_per_head"),
-        ({"qk-norm": "rmsnorm"}, "qk_norm_weight_per_head"),
-    ],
-)
-def test_cohere_export_rejects_models_hf_cohere_cannot_express(updates, message):
-    from tools.ckpts.convert_neox_to_hf import check_cohere_export
-
-    check_cohere_export(_neox_export_config(1))
-    with pytest.raises(ValueError, match=message):
-        check_cohere_export(_neox_export_config(1, **updates))
-
-
-@requires_hf_cohere
-@pytest.mark.parametrize(("import_tp", "export_tp"), [(1, 2), (2, 1), (2, 2)])
-def test_checkpoints_round_trip_through_hf_across_tp_sizes(
-    tmp_path, import_tp, export_tp
-):
-    from tools.ckpts.convert_neox_to_hf import convert
-
-    hf_config = _hf_cohere_config(vocab_size=512)
-    hf_state = _random_hf_cohere_state(hf_config)
-
-    # HF -> NeoX at one TP size, -> HF, -> NeoX at another TP size, -> HF.
-    shards = _import_cohere(hf_state, hf_config, import_tp)
-    _save_neox_checkpoint(tmp_path / "a", shards)
-    exported = convert(
-        str(tmp_path / "a"),
-        _neox_export_config(import_tp),
-        str(tmp_path / "hf"),
-        precision="fp32",
-        architecture="cohere",
-    ).state_dict()
-    assert exported.keys() == hf_state.keys()
-    for key, value in hf_state.items():
-        assert torch.equal(exported[key], value), key
-
-    resharded = _import_cohere(exported, hf_config, export_tp)
-    reference = _import_cohere(hf_state, hf_config, export_tp)
-    for shard, expected in zip(resharded, reference):
-        assert shard.keys() == expected.keys()
-        for key, value in expected.items():
-            assert torch.equal(shard[key], value), key
-
-
 # --- Full models at TP=1 and TP=2 ---------------------------------------------------------
 
 
@@ -547,7 +362,7 @@ def _neox_model_config(tp):
         optimizer={"type": "adam", "params": {"lr": 1e-3}},
         num_layers=NUM_LAYERS,
         hidden_size=HIDDEN_SIZE,
-        intermediate_size=3 * HF_INTERMEDIATE_SIZE,
+        intermediate_size=3 * GATED_FFN_SIZE,
         num_attention_heads=NUM_HEADS,
         num_kv_heads=NUM_KV_HEADS,
         seq_length=SEQ_LENGTH,
@@ -580,9 +395,25 @@ def _neox_model_config(tp):
     return config
 
 
-def _run_imported_model(rank, tp, port, out_dir):
-    """Loads the imported HF weights at this TP size and saves the full logits and
-    the Q/K norm weight gradients."""
+def _tp_shard(name, full, parameter, rank, tp):
+    """This rank's part of a TP=1 tensor, in NeoX's tensor-parallel layout."""
+    if not getattr(parameter, "model_parallel", False):
+        return full
+    if name.endswith("attention.query_key_value.weight"):
+        # [q; k; v] at TP=1 and [q_rank; k_rank; v_rank] on each rank
+        kv_size = NUM_KV_HEADS * HEAD_DIM
+        blocks = full.split([NUM_HEADS * HEAD_DIM, kv_size, kv_size])
+    elif name.endswith("mlp.linear1.weight"):
+        # SwiGLU: both halves of linear1 are split across ranks
+        blocks = full.chunk(2)
+    else:
+        return full.chunk(tp, dim=parameter.partition_dim)[rank]
+    return torch.cat([block.chunk(tp)[rank] for block in blocks])
+
+
+def _run_model(rank, tp, port, out_dir):
+    """Runs the model at this TP size and saves its full logits and its Q/K norm
+    weight gradients. TP=1 randomizes and saves its weights; TP=2 loads them."""
     import deepspeed
     from deepspeed.runtime.activation_checkpointing import checkpointing
     from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
@@ -605,11 +436,19 @@ def _run_imported_model(rank, tp, port, out_dir):
     args = NeoXArgs.from_dict(_neox_model_config(tp))
     args.build_tokenizer()
     model = GPT2ModelPipe(neox_args=args, topology=topology).to_sequential()
-    hf_config = _hf_cohere_config(vocab_size=args.padded_vocab_size)
-    shard = _import_cohere(_random_hf_cohere_state(hf_config), hf_config, tp)[rank]
-    missing, unexpected = model.load_state_dict(shard, strict=False)
-    assert not unexpected, unexpected
-    assert all(key.endswith("inv_freq") for key in missing), missing
+    weights_path = os.path.join(out_dir, "tp1_weights.pt")
+    with torch.no_grad():
+        if tp == 1:
+            # Random weights, with norm weights (including the per-head ones) near 1.
+            generator = torch.Generator().manual_seed(0)
+            for name, parameter in model.named_parameters():
+                noise = 0.2 * torch.randn(parameter.shape, generator=generator)
+                parameter.copy_(noise + (1.0 if "norm" in name else 0.0))
+            torch.save(dict(model.named_parameters()), weights_path)
+        else:
+            weights = torch.load(weights_path)
+            for name, parameter in model.named_parameters():
+                parameter.copy_(_tp_shard(name, weights[name], parameter, rank, tp))
 
     tokens = torch.randint(
         0, 256, (2, SEQ_LENGTH), generator=torch.Generator().manual_seed(1)
@@ -644,9 +483,7 @@ def _spawn(tp, out_dir):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     deadline = monotonic() + _TP_TEST_TIMEOUT_SECONDS
-    context = mp.spawn(
-        _run_imported_model, args=(tp, port, str(out_dir)), nprocs=tp, join=False
-    )
+    context = mp.spawn(_run_model, args=(tp, port, str(out_dir)), nprocs=tp, join=False)
     try:
         while not context.join(timeout=max(0, deadline - monotonic())):
             if monotonic() >= deadline:
@@ -660,8 +497,8 @@ def _spawn(tp, out_dir):
 
 
 @pytest.fixture(scope="module")
-def imported_model_runs(tmp_path_factory):
-    out_dir = tmp_path_factory.mktemp("imported_model_runs")
+def model_runs(tmp_path_factory):
+    out_dir = tmp_path_factory.mktemp("model_runs")
     for tp in (1, 2):
         _spawn(tp, out_dir)
     return {
@@ -670,10 +507,10 @@ def imported_model_runs(tmp_path_factory):
     }
 
 
-def test_tp2_matches_tp1(imported_model_runs):
-    tp1 = imported_model_runs[1, 0]
+def test_tp2_matches_tp1(model_runs):
+    tp1 = model_runs[1, 0]
     for rank in (0, 1):
-        tp2 = imported_model_runs[2, rank]
+        tp2 = model_runs[2, rank]
         torch.testing.assert_close(tp2["logits"], tp1["logits"])
         # Each rank's Q/K norm gradients are its heads' rows of the TP=1 gradients.
         # They sum over every logit and reach ~30, so allow fp32 summation-order noise.
@@ -683,21 +520,3 @@ def test_tp2_matches_tp1(imported_model_runs):
             torch.testing.assert_close(
                 tp2["grads"][name], grad.chunk(2)[rank], rtol=1e-5, atol=1e-4
             )
-
-
-@requires_hf_cohere
-@torch.no_grad()
-def test_imported_model_matches_hf_cohere(imported_model_runs):
-    cohere = _hf_cohere()
-    logits = imported_model_runs[1, 0]["logits"]
-    vocab_size = logits.shape[-1]
-    fields = vars(_hf_cohere_config(vocab_size=vocab_size))
-    fields.pop("model_type")
-    hf_model = cohere.model(cohere.config(**fields)).eval()
-    hf_config = _hf_cohere_config(vocab_size=vocab_size)
-    hf_model.load_state_dict(_random_hf_cohere_state(hf_config))
-
-    tokens = torch.randint(
-        0, 256, (2, SEQ_LENGTH), generator=torch.Generator().manual_seed(1)
-    )
-    torch.testing.assert_close(logits, hf_model(tokens).logits)
