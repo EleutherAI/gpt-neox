@@ -127,7 +127,7 @@ def apply_rotary_pos_emb_torch(
 
 
 class AliBi(torch.nn.Module):
-    def __init__(self, num_heads, mp_size=1, mp_rank=1):
+    def __init__(self, num_heads, mp_size=1, mp_rank=1, slope_scale=1.0):
         super().__init__()
         # megatron splits across heads, so we need to make sure each
         # head receives the correct matrix
@@ -141,6 +141,11 @@ class AliBi(torch.nn.Module):
         slopes = torch.Tensor(self._get_slopes(num_heads))[
             mp_rank * self.slice_size : (mp_rank + 1) * self.slice_size
         ]
+        # Scale the slopes themselves so that every ALiBi path (the bias added to the
+        # attention scores, the alibi_slopes passed to flash-attn and bias() for Triton)
+        # uses the same effective slopes.
+        if slope_scale != 1.0:
+            slopes = slopes * slope_scale
         self.register_buffer("slopes", slopes)
 
     def _get_slopes(self, n):
