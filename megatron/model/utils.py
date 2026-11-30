@@ -50,6 +50,8 @@ def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
                 "TERMSNorm",
                 "MixedFusedLayerNorm",
                 "MixedFusedRMSNorm",
+                "PerHeadLayerNorm",
+                "PerHeadRMSNorm",
             ]
             or neox_args.weight_decay == 0.0
         )

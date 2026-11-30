@@ -85,12 +85,21 @@ def get_param_groups(model, neox_args):
     if neox_args.parameterization == "sp":
         return groups
 
+    from megatron.model.norms import PerHeadLayerNorm, PerHeadRMSNorm
     from megatron.model.transformer import ParallelTransformerLayer
 
     hidden = {
         id(p)
         for m in model.modules()
         if isinstance(m, ParallelTransformerLayer)
+        for p in m.parameters()
+    }
+    # Per-head norm weights are [heads, head_dim], but like other norm weights they
+    # are gains, so they get the vector learning rate.
+    norm_gains = {
+        id(p)
+        for m in model.modules()
+        if isinstance(m, (PerHeadLayerNorm, PerHeadRMSNorm))
         for p in m.parameters()
     }
     m, d, alpha = width_mult(neox_args), depth_mult(neox_args), depth_alpha(neox_args)
@@ -100,7 +109,7 @@ def get_param_groups(model, neox_args):
     def hyperparameters(p, weight_decay):
         if id(p) not in hidden:
             return 1.0, weight_decay, eps / m
-        if p.ndim < 2:
+        if p.ndim < 2 or id(p) in norm_gains:
             return d ** (alpha - 1), weight_decay, eps / m * d**-alpha
         return d ** (alpha - 1) / m, weight_decay * wd_mult, eps / m * d**-alpha
 
