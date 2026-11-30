@@ -50,7 +50,7 @@ Please investigate carefully whether your model is compatible with all architect
 
 The norm used during training must also match the target HF architecture:
 "layernorm" (or "te_layernorm") for --architecture neox, and "rmsnorm" (or "te_rmsnorm")
-for --architecture llama / mistral.
+for --architecture llama / mistral. Grouped RMSNorm (rmsnorm_num_groups > 1) cannot be exported.
 """
 
 
@@ -573,6 +573,17 @@ def convert(
             "activation='gegelu' (Phi-3-small's MLP activation) cannot be exported:"
             " none of the supported Huggingface architectures (neox, llama, mistral)"
             " implement it."
+        )
+
+    # Grouped RMSNorm keeps the per-channel weight shape, so the weights would load without
+    # error, but none of these HF classes normalize per group: the export would silently
+    # compute a different model.
+    rmsnorm_num_groups = get_key(loaded_config, "rmsnorm_num_groups", 1)
+    if rmsnorm_num_groups > 1:
+        raise ValueError(
+            f"ERROR: Provided config uses grouped RMSNorm (rmsnorm_num_groups={rmsnorm_num_groups}),"
+            f" which the Huggingface {architecture} architecture cannot express. Only"
+            " rmsnorm_num_groups: 1 can be exported."
         )
 
     hf_config = create_config(
