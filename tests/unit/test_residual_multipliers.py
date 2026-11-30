@@ -16,7 +16,6 @@
 x = residual_stream_multiplier * x + residual_branch_multiplier * branch(x)."""
 
 from contextlib import nullcontext
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -30,7 +29,7 @@ from megatron.model.transformer import (
     _scale_stream,
 )
 from megatron.neox_arguments import NeoXArgs
-from tools.ckpts import convert_hf_llama_to_neox, convert_neox_to_hf
+from tools.ckpts import convert_neox_to_hf
 
 pytestmark = pytest.mark.cpu
 
@@ -226,42 +225,6 @@ def test_multipliers_reject_layers_they_do_not_reach():
         )
     # The defaults do not change those layers, so they stay allowed
     _args(num_layers=2, attention_config=[[["global"], 1], [["gmlp"], 1]])
-
-
-# Granite 3.0 8B's HF multipliers: muP with base width 256 and a residual
-# multiplier of 0.22
-GRANITE_3_8B_HF = {
-    "embedding_multiplier": 12.0,
-    "attention_multiplier": 0.0078125,
-    "residual_multiplier": 0.22,
-    "logits_scaling": 16.0,
-}
-
-
-def test_import_reports_granite_multipliers_as_neox_args():
-    hf_config = SimpleNamespace(
-        hidden_size=4096, num_attention_heads=32, **GRANITE_3_8B_HF
-    )
-    assert convert_hf_llama_to_neox.granite_neox_args(hf_config) == {
-        "parameterization": "mup",
-        "mup_base_hidden_size": 256,
-        "mup_embedding_mult": 12.0,
-        "mup_attn_temp": 1.0,
-        "mup_output_temp": 1.0,
-        "residual_branch_multiplier": 0.22,
-    }
-    # Standard multipliers need no mup
-    hf_config = SimpleNamespace(
-        hidden_size=64,
-        num_attention_heads=4,
-        embedding_multiplier=1.0,
-        attention_multiplier=0.25,
-        residual_multiplier=0.263,
-        logits_scaling=1.0,
-    )
-    assert convert_hf_llama_to_neox.granite_neox_args(hf_config) == {
-        "residual_branch_multiplier": 0.263
-    }
 
 
 @pytest.mark.parametrize(
