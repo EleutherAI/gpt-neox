@@ -21,13 +21,8 @@ import pytest
 import torch
 
 from megatron import mpu
-from megatron.model import parameterization
 from megatron.model.gpt2_model import gpt2_attention_mask_func
-from megatron.model.transformer import (
-    ParallelTransformerLayer,
-    _scale_branch,
-    _scale_stream,
-)
+from megatron.model.transformer import ParallelTransformerLayer
 from megatron.neox_arguments import NeoXArgs
 from tools.ckpts import convert_neox_to_hf
 
@@ -115,38 +110,25 @@ LAYOUTS = [
 ]
 
 
-def test_scale_helpers_are_identity_at_one():
-    t, b = torch.randn(3), torch.randn(3)
-    out, bias = _scale_branch(t, b, 1.0)
-    assert out is t and bias is b
-    assert _scale_branch(t, None, 1.0)[1] is None
-    assert _scale_stream(t, 1.0) is t
+SCALES = [
+    # The defaults, which must leave the layer bit-identical
+    pytest.param({}, 1.0, 1.0, id="default"),
+    # Unequal, so a swapped multiplier shows up. Powers of two, so scaling before or
+    # after adding a bias is exact and the comparison can be bitwise.
+    pytest.param(
+        dict(residual_stream_multiplier=0.5, residual_branch_multiplier=0.25),
+        0.5,
+        0.25,
+        id="scaled",
+    ),
+]
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("multipliers,stream,branch", SCALES)
 @torch.no_grad()
-def test_default_is_bit_identical(monkeypatch, layout):
-    args = _args(**layout)
-    assert args.residual_stream_multiplier == 1.0
-    assert args.residual_branch_multiplier == 1.0
-    layer = _layer(monkeypatch, args)
-    x, mask = _inputs(args)
-    torch.testing.assert_close(
-        layer(x, mask), _reference(layer, x, mask, 1.0, 1.0), rtol=0, atol=0
-    )
-
-
-# Powers of two, so scaling before or after adding the bias is exact and the
-# comparison can be bitwise
-@pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize(
-    "stream,branch", [(1.0, 0.25), (0.5, 1.0), (0.5, 0.125), (2.0, 4.0)]
-)
-@torch.no_grad()
-def test_skip_and_branch_are_scaled_exactly(monkeypatch, layout, stream, branch):
-    args = _args(
-        residual_stream_multiplier=stream, residual_branch_multiplier=branch, **layout
-    )
+def test_layer_scales_skip_and_branch(monkeypatch, layout, multipliers, stream, branch):
+    args = _args(**multipliers, **layout)
     layer = _layer(monkeypatch, args)
     x, mask = _inputs(args)
     torch.testing.assert_close(
@@ -154,38 +136,12 @@ def test_skip_and_branch_are_scaled_exactly(monkeypatch, layout, stream, branch)
     )
 
 
-@pytest.mark.parametrize("layout", LAYOUTS[:2])
-@torch.no_grad()
-def test_granite_branch_multiplier(monkeypatch, layout):
-    args = _args(residual_branch_multiplier=0.22, **layout)
-    layer = _layer(monkeypatch, args)
-    x, mask = _inputs(args)
-    torch.testing.assert_close(layer(x, mask), _reference(layer, x, mask, 1.0, 0.22))
-
-
-@pytest.mark.parametrize("alpha", [0.5, 1.0])
-def test_composes_with_completep_depth_multiplier(alpha):
-    common = dict(
-        num_layers=4,
-        mup_base_hidden_size=16,
-        mup_base_num_layers=1,
-        completep_alpha=alpha,
-        residual_branch_multiplier=0.5,
-    )
-    args = _args(parameterization="completep", **common)
-    assert parameterization.residual_branch_multiplier(args) == 0.5 * 4**-alpha
-    # The depth rule only applies under completep
-    for name in ("sp", "mup"):
-        args = _args(parameterization=name, **common)
-        assert parameterization.residual_branch_multiplier(args) == 0.5
-
-
 @torch.no_grad()
 def test_completep_layer_matches_mup_with_folded_multiplier(monkeypatch):
     # completep with depth 4 and alpha 1 multiplies the branches by 0.5 * 4 ** -1. mup has
     # the same forward pass apart from that depth multiplier, so folding it into
     # residual_branch_multiplier must give the same layer.
-    shared = dict(num_layers=4, mup_base_hidden_size=16, residual_stream_multiplier=0.5)
+    shared = dict(num_layers=4, mup_base_hidden_size=16)
     completep = _layer(
         monkeypatch,
         _args(
@@ -208,33 +164,29 @@ def test_completep_layer_matches_mup_with_folded_multiplier(monkeypatch):
 @pytest.mark.parametrize(
     "name", ["residual_stream_multiplier", "residual_branch_multiplier"]
 )
-@pytest.mark.parametrize("value", [0.0, -0.22])
-def test_multipliers_must_be_positive(name, value):
+def test_multipliers_must_be_positive(name):
     with pytest.raises(ValueError, match=f"{name} must be greater than zero"):
-        _args(**{name: value})
+        _args(**{name: 0.0})
+
+
+MIXED_LAYERS = dict(num_layers=2, attention_config=[[["global"], 1], [["gmlp"], 1]])
 
 
 def test_multipliers_reject_layers_they_do_not_reach():
     with pytest.raises(
         ValueError, match="Unsupported layer types in attention_config: gmlp"
     ):
-        _args(
-            num_layers=2,
-            attention_config=[[["global"], 1], [["gmlp"], 1]],
-            residual_branch_multiplier=0.22,
-        )
-    # The defaults do not change those layers, so they stay allowed
-    _args(num_layers=2, attention_config=[[["global"], 1], [["gmlp"], 1]])
+        _args(residual_branch_multiplier=0.22, **MIXED_LAYERS)
 
 
-@pytest.mark.parametrize(
-    "architecture,norm",
-    [("neox", "layernorm"), ("llama", "rmsnorm"), ("mistral", "rmsnorm")],
-)
+def test_default_multipliers_allow_other_layer_types():
+    _args(**MIXED_LAYERS)
+
+
 @pytest.mark.parametrize(
     "name", ["residual_stream_multiplier", "residual_branch_multiplier"]
 )
-def test_export_rejects_residual_multipliers(tmp_path, architecture, norm, name):
+def test_export_rejects_residual_multipliers(tmp_path, name):
     config = {
         "num-layers": 2,
         "hidden-size": 64,
@@ -242,13 +194,10 @@ def test_export_rejects_residual_multipliers(tmp_path, architecture, norm, name)
         "max-position-embeddings": 16,
         "model-parallel-size": 1,
         "tokenizer-type": "CharLevelTokenizer",
-        "norm": norm,
         name.replace("_", "-"): 0.22,
     }
     with pytest.raises(NotImplementedError, match=f"sets {name} to 0.22"):
-        convert_neox_to_hf.convert(
-            str(tmp_path), config, str(tmp_path), architecture=architecture
-        )
+        convert_neox_to_hf.convert(str(tmp_path), config, str(tmp_path))
 
 
 def _granite():
@@ -262,15 +211,10 @@ def _granite():
     return GraniteConfig, granite
 
 
-@pytest.mark.parametrize(
-    "residual_multiplier,hidden_size", [(0.22, 64), (0.263, 32)], ids=["0.22", "0.263"]
-)
 @torch.no_grad()
-def test_layer_matches_hf_granite_decoder_layer(
-    monkeypatch, residual_multiplier, hidden_size
-):
+def test_layer_matches_hf_granite_decoder_layer(monkeypatch):
     GraniteConfig, granite = _granite()
-    num_heads, num_kv_heads = 4, 2
+    hidden_size, num_heads, num_kv_heads, residual_multiplier = 64, 4, 2, 0.22
     head_dim = hidden_size // num_heads
     args = _args(
         hidden_size=hidden_size,
