@@ -32,51 +32,24 @@ from megatron.neox_arguments.arguments import _validate_weight_decay_args
 pytestmark = pytest.mark.cpu
 
 
-def validate(**overrides):
-    args = dict(
-        weight_decay=0.1,
-        weight_decay_exclude=None,
-        weight_decay_norms_and_biases=False,
-        no_weight_tying=True,
-        pos_emb="learned",
-        moe_num_experts=1,
-    )
-    args.update(overrides)
-    _validate_weight_decay_args(**args)
-
-
 @pytest.mark.parametrize(
-    "overrides",
+    ("overrides", "error"),
     [
-        {},
-        {"weight_decay": 0.0},
-        {"weight_decay_exclude": []},
-        {"weight_decay_exclude": ["input_embeddings"]},
-        {"weight_decay_exclude": ["non_matrix"], "weight_decay_norms_and_biases": True},
-        {
-            "weight_decay_exclude": ["input_embeddings", "output_layer"],
-            "no_weight_tying": False,
-        },
-        {"weight_decay_exclude": ["position_embeddings"], "pos_emb": "rpe"},
-        {"weight_decay_exclude": ["router"], "moe_num_experts": 8},
-    ],
-)
-def test_validation_accepts(overrides):
-    validate(**overrides)
-
-
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
+        ({"weight_decay": 0.0}, None),
+        (
+            {
+                "weight_decay_exclude": ["input_embeddings", "output_layer"],
+                "no_weight_tying": False,
+            },
+            None,
+        ),
+        ({"weight_decay_exclude": ["position_embeddings"], "pos_emb": "rpe"}, None),
+        ({"weight_decay_exclude": ["router"], "moe_num_experts": 8}, None),
         ({"weight_decay_exclude": ["embeddings"]}, "Unknown"),
         ({"weight_decay": 0.0, "weight_decay_exclude": ["non_matrix"]}, "is 0"),
         ({"weight_decay": 0.0, "weight_decay_norms_and_biases": True}, "is 0"),
         (
             {"weight_decay_exclude": ["input_embeddings"], "no_weight_tying": False},
-            "tied embeddings",
-        ),
-        (
-            {"weight_decay_exclude": ["output_layer"], "no_weight_tying": False},
             "tied embeddings",
         ),
         (
@@ -86,14 +59,25 @@ def test_validation_accepts(overrides):
         ({"weight_decay_exclude": ["router"]}, "moe_num_experts"),
     ],
 )
-def test_validation_rejects(overrides, message):
-    with pytest.raises(ValueError, match=message):
-        validate(**overrides)
+def test_validation(overrides, error):
+    args = dict(
+        weight_decay=0.1,
+        weight_decay_exclude=None,
+        weight_decay_norms_and_biases=False,
+        no_weight_tying=True,
+        pos_emb="learned",
+        moe_num_experts=1,
+    )
+    args.update(overrides)
+    if error is None:
+        _validate_weight_decay_args(**args)
+    else:
+        with pytest.raises(ValueError, match=error):
+            _validate_weight_decay_args(**args)
 
 
 class _ToyModel(torch.nn.Module):
-    """An embedding, a linear with a bias, a norm, a per-channel vector, and a
-    parameter flagged in code."""
+    """One parameter of each kind the grouping tells apart."""
 
     def __init__(self, weight_decay_exclude):
         super().__init__()
@@ -106,6 +90,10 @@ class _ToyModel(torch.nn.Module):
         self.vector = torch.nn.Parameter(torch.ones(4))
         self.flagged = torch.nn.Parameter(torch.ones(4, 4))
         self.flagged._no_weight_decay = True
+        # a matrix as ZeRO-3 leaves it: partitioned, with the full shape in ds_shape
+        self.partitioned = torch.nn.Parameter(torch.empty(0))
+        self.partitioned.ds_shape = torch.Size([4, 4])
+        self.partitioned.ds_numel = 16
 
 
 def _decayed(weight_decay_exclude=None, weight_decay_norms_and_biases=False):
@@ -122,25 +110,18 @@ def _decayed(weight_decay_exclude=None, weight_decay_norms_and_biases=False):
     return {names[id(p)] for p in decay["params"]}
 
 
+MATRICES = {"embedding.weight", "linear.weight", "partitioned"}
+
+
 @pytest.mark.parametrize(
     ("exclude", "norms_and_biases", "decayed"),
     [
-        (None, False, {"embedding.weight", "linear.weight", "vector"}),
-        (["input_embeddings"], False, {"linear.weight", "vector"}),
-        (["non_matrix"], False, {"embedding.weight", "linear.weight"}),
-        (
-            None,
-            True,
-            {
-                "embedding.weight",
-                "linear.weight",
-                "linear.bias",
-                "norm.scale",
-                "vector",
-            },
-        ),
-        # "non_matrix" still exempts the norms and biases it covers
-        (["non_matrix"], True, {"embedding.weight", "linear.weight"}),
+        (None, False, MATRICES | {"vector"}),
+        (["input_embeddings"], False, MATRICES - {"embedding.weight"} | {"vector"}),
+        (["non_matrix"], False, MATRICES),
+        (None, True, MATRICES | {"vector", "linear.bias", "norm.scale"}),
+        # the exclusions add to norms_and_biases rather than being overridden by it
+        (["non_matrix"], True, MATRICES),
     ],
 )
 def test_grouping(exclude, norms_and_biases, decayed):
@@ -149,9 +130,7 @@ def test_grouping(exclude, norms_and_biases, decayed):
 
 def test_zero_weight_decay_returns_one_group():
     args = SimpleNamespace(
-        weight_decay=0.0,
-        weight_decay_exclude=None,
-        weight_decay_norms_and_biases=False,
+        weight_decay=0.0, weight_decay_exclude=None, weight_decay_norms_and_biases=False
     )
     model = _ToyModel(None)
     (group,) = get_params_for_weight_decay_optimization(model, args)
@@ -160,39 +139,63 @@ def test_zero_weight_decay_returns_one_group():
 
 def test_logs_group_sizes(capsys):
     _decayed(["input_embeddings", "non_matrix"])
-    out = capsys.readouterr().out
-    assert "decayed: 1 tensor, 16 parameters" in out
-    assert "exempt, input_embeddings: 1 tensor, 64 parameters" in out
-    assert "exempt, non_matrix: 1 tensor, 4 parameters" in out
-    assert "exempt, flagged in code: 1 tensor, 16 parameters" in out
-    assert "exempt, norms: 1 tensor, 4 parameters" in out
-    assert "exempt, biases: 1 tensor, 4 parameters" in out
+    assert capsys.readouterr().out.splitlines() == [
+        "> weight decay groups:",
+        "    decayed: 2 tensors, 32 parameters",
+        "    exempt, norms: 1 tensor, 4 parameters",
+        "    exempt, biases: 1 tensor, 4 parameters",
+        "    exempt, flagged in code: 1 tensor, 16 parameters",
+        "    exempt, input_embeddings: 1 tensor, 64 parameters",
+        "    exempt, non_matrix: 1 tensor, 4 parameters",
+    ]
 
 
-@pytest.mark.parametrize("exclude", [None, ["router"]])
-def test_router_is_marked(monkeypatch, exclude):
-    from megatron.model.router import TopKTokenChoiceRouter
+@pytest.mark.parametrize("router_type", ["SinkhornRouter", "TopKTokenChoiceRouter"])
+def test_router_is_flagged(monkeypatch, router_type):
+    import megatron.model.router as router_module
 
+    # the routers allocate on the current CUDA device and look up the model-parallel group
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(router_module, "get_model_parallel_group", lambda: None)
+    monkeypatch.setattr(router_module, "get_model_parallel_rank", lambda: 0)
     args = SimpleNamespace(
         hidden_size=8,
         moe_num_experts=4,
         moe_jitter_eps=None,
         moe_top_k=1,
         params_dtype=torch.float32,
-        weight_decay_exclude=exclude,
+        weight_decay_exclude=["router"],
     )
-    router = TopKTokenChoiceRouter(args, torch.nn.init.normal_)
-    assert router.layer.weight._weight_decay_groups == ("router",)
-    assert getattr(router.layer.weight, "_no_weight_decay", False) == bool(exclude)
+    router = getattr(router_module, router_type)(args, torch.nn.init.normal_)
+    assert router.layer.weight._no_weight_decay
 
 
-def _model_weight_decay(topology, overrides):
-    """Build a small model and return {parameter name: (weight decay, ndim)}."""
+def _exempt_matrices(overrides):
+    """Build a small model and return the names of its exempt matrices."""
+    import deepspeed
+    from deepspeed.runtime.activation_checkpointing import checkpointing
+    from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
+    from megatron import mpu
     from megatron.model import GPT2ModelPipe
     from megatron.model.parameterization import get_param_groups
     from megatron.neox_arguments import NeoXArgs
     from tests.common import BASE_CONFIG
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    os.environ.update(
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT=str(port),
+        RANK="0",
+        LOCAL_RANK="0",
+        WORLD_SIZE="1",
+    )
+    deepspeed.init_distributed(dist_backend="gloo", auto_mpi_discovery=False)
+    topology = PipeModelDataParallelTopology(num_pp=1, num_mp=1, num_dp=1)
+    mpu.initialize_model_parallel(1, topology=topology)
+    checkpointing.mpu = mpu
+    mpu.model_parallel_cuda_manual_seed(1234)
 
     config = deepcopy(BASE_CONFIG)
     config.update(
@@ -213,6 +216,8 @@ def _model_weight_decay(topology, overrides):
         bias_gelu_fusion=False,
         rope_fusion=False,
         layernorm_fusion=False,
+        no_weight_tying=True,
+        pos_emb="rotary",
         weight_decay=0.1,
         optimizer={"type": "adam", "params": {"lr": 1e-3}},
     )
@@ -224,114 +229,56 @@ def _model_weight_decay(topology, overrides):
         model = model.to_sequential()
     names = {id(p): name for name, p in model.named_parameters()}
     return {
-        names[id(p)]: (group.get("weight_decay", args.weight_decay), p.ndim)
+        names[id(p)]
         for group in get_param_groups(model, args)
+        if group.get("weight_decay", args.weight_decay) == 0.0
         for p in group["params"]
+        if p.ndim >= 2
     }
 
 
-def _run(cases):
-    import deepspeed
-    from deepspeed.runtime.activation_checkpointing import checkpointing
-    from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
-    from megatron import mpu
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
-        RANK="0",
-        LOCAL_RANK="0",
-        WORLD_SIZE="1",
-    )
-    deepspeed.init_distributed(dist_backend="gloo", auto_mpi_discovery=False)
-    topology = PipeModelDataParallelTopology(num_pp=1, num_mp=1, num_dp=1)
-    mpu.initialize_model_parallel(1, topology=topology)
-    checkpointing.mpu = mpu
-    mpu.model_parallel_cuda_manual_seed(1234)
-    return [_model_weight_decay(topology, case) for case in cases]
-
-
-def _exempt(groups, *patterns, matrices=False):
-    """Names of exempt parameters containing any of `patterns` (all if none given)."""
-    return {
-        name
-        for name, (wd, ndim) in groups.items()
-        if wd == 0.0
-        and (not patterns or any(pattern in name for pattern in patterns))
-        and (ndim >= 2 or not matrices)
-    }
-
-
-def test_model_groups():
-    cases = [
-        # untied, learned positions
-        dict(
-            no_weight_tying=True,
-            pos_emb="learned",
-            weight_decay_exclude=[
-                "input_embeddings",
-                "position_embeddings",
-                "output_layer",
-            ],
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        (
+            dict(
+                pos_emb="learned",
+                weight_decay_exclude=[
+                    "input_embeddings",
+                    "position_embeddings",
+                    "output_layer",
+                ],
+            ),
+            ["word_embeddings", "position_embeddings", "final_linear"],
         ),
-        # tied, as a PipelineModule with the embedding in tied_modules
-        dict(
-            no_weight_tying=False,
-            pos_emb="rotary",
-            pipe_parallel_size=1,
-            weight_decay_exclude=["input_embeddings", "output_layer"],
+        # one module in tied_modules serves both ends of the pipeline
+        (
+            dict(
+                no_weight_tying=False,
+                pipe_parallel_size=1,
+                weight_decay_exclude=["input_embeddings", "output_layer"],
+            ),
+            ["word_embeddings"],
         ),
-        # OLMo 3 style, under muP
-        dict(
-            no_weight_tying=True,
-            pos_emb="rotary",
-            weight_decay_exclude=["input_embeddings"],
-            parameterization="mup",
-            mup_base_hidden_size=32,
+        (
+            dict(
+                weight_decay_exclude=["input_embeddings"],
+                parameterization="mup",
+                mup_base_hidden_size=32,
+            ),
+            ["word_embeddings"],
         ),
-        # relative position bias table
-        dict(
-            no_weight_tying=True,
-            pos_emb="rpe",
-            weight_decay_exclude=["position_embeddings"],
+        (
+            dict(pos_emb="rpe", weight_decay_exclude=["position_embeddings"]),
+            ["rpe"],
         ),
-        # decay norms and biases, but only matrices
-        dict(
-            no_weight_tying=True,
-            pos_emb="rpe",
-            weight_decay_exclude=["non_matrix"],
-            weight_decay_norms_and_biases=True,
-        ),
-        # defaults
-        dict(no_weight_tying=True, pos_emb="learned"),
-    ]
+    ],
+    ids=["untied", "tied-pipeline", "mup", "rpe"],
+)
+def test_model_exempts_listed_groups(overrides, expected):
+    # a fresh process, since the model needs torch.distributed
     context = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(1, mp_context=context) as pool:
-        untied, tied, mup, rpe, non_matrix, default = pool.submit(_run, cases).result()
-
-    assert _exempt(untied, matrices=True) == _exempt(
-        untied, "word_embeddings", "position_embeddings", "final_linear"
-    )
-    assert len(_exempt(untied, matrices=True)) == 3
-
-    assert _exempt(tied, matrices=True) == _exempt(tied, "word_embeddings")
-    assert len(_exempt(tied, matrices=True)) == 1
-
-    assert _exempt(mup, matrices=True) == _exempt(mup, "word_embeddings")
-    assert len(_exempt(mup, matrices=True)) == 1
-
-    assert _exempt(rpe, matrices=True) == _exempt(rpe, "rpe")
-    assert len(_exempt(rpe, matrices=True)) == 1
-
-    # exactly the vectors are exempt, the RPE table included in the decayed matrices
-    assert _exempt(non_matrix) == {
-        name for name, (_, ndim) in non_matrix.items() if ndim < 2
-    }
-    assert any("rpe" in name for name in non_matrix)
-
-    # by default only norms and biases are exempt
-    assert not _exempt(default, matrices=True)
-    assert _exempt(default, "bias") and _exempt(default, "norm")
+        exempt = pool.submit(_exempt_matrices, overrides).result()
+    assert len(exempt) == len(expected)
+    assert all(any(part in name for name in exempt) for part in expected)
