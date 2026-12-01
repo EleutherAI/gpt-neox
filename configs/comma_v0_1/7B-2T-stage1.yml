@@ -1,9 +1,11 @@
-# Based on https://huggingface.co/common-pile/comma-v0.1-1t/blob/main/config.json
+# Based on https://huggingface.co/common-pile/comma-v0.1-2t/blob/main/config.json
 #
-# Comma v0.1-1T and v0.1-2T share this architecture and differ only in their
-# pretraining recipe. Training settings follow the Common Pile paper
-# (https://arxiv.org/abs/2506.05209, section 4.4) and lingua's Llama 7B setup,
-# which Comma was trained with.
+# Stage 1 of Comma v0.1-2T pretraining; 7B-2T-stage2.yml continues from its
+# final checkpoint. Comma v0.1-1T and v0.1-2T share this architecture and differ
+# only in their pretraining recipe. Training settings follow the Common Pile
+# paper (https://arxiv.org/abs/2506.05209, section 4.4) and the lingua config of
+# this stage:
+# https://huggingface.co/common-pile/comma-v0.1-2t-checkpoints/blob/main/config.yaml
 
 {
   "pipe_parallel_size": 1,
@@ -41,7 +43,7 @@
 
   "tokenizer_type": "HFTokenizer",
   "tokenizer_eod_token": "<|end_of_text|>", # Comma's end-of-document token; change it if you use a different tokenizer
-  # "vocab-file": "/path/to/comma-v0.1-1t/tokenizer.json",
+  # "vocab-file": "/path/to/comma-v0.1-2t/tokenizer.json",
 
   # lingua's initialization: normal with std = fan_in ** -0.5, truncated at
   # +/- 3 std, for every weight including the embeddings and the readout
@@ -49,29 +51,31 @@
   "output_layer_init_method": "fan_in",
   "init_truncation": 3,
 
-  # Stage 1 of pretraining: 460,000 steps of a cosine schedule with a
-  # 500,000-step period, from 1e-3 down to 1e-9
+  # Stage 1 of pretraining: 230,000 steps of a cosine schedule with a
+  # 250,000-step period, from 2e-3 down to 2e-9
   "optimizer": {
     "type": "Adam",
     "params": {
-      "lr": 0.001,
+      "lr": 0.002,
       "betas": [0.9, 0.95],
       "eps": 1.0e-8
     }
   },
-  "min_lr": 1.0e-9,
+  "min_lr": 2.0e-9,
   "weight_decay": 0.2,
+  # lingua decays every parameter, including the RMSNorm weights
+  "weight_decay_norms_and_biases": true,
   "gradient_clipping": 1.0,
 
-  "train_iters": 460000,
-  "lr_decay_iters": 500000,
+  "train_iters": 230000,
+  "lr_decay_iters": 250000,
   "lr_decay_style": "cosine",
-  "warmup": 0.004, # 2,000 steps
+  "warmup": 0.008, # 2,000 steps
 
-  # 512 sequences of 4,096 tokens (about 2.1M tokens) per step, split across
+  # 2,048 sequences of 4,096 tokens (about 8.4M tokens) per step, split across
   # data-parallel GPUs. Raise gradient_accumulation_steps to shrink the
   # per-GPU micro batch.
-  "train_batch_size": 512,
+  "train_batch_size": 2048,
 
   "precision": "bfloat16",
   "fp32_allreduce": true

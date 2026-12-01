@@ -1,0 +1,121 @@
+# Based on https://huggingface.co/common-pile/comma-v0.1-2t/blob/main/config.json
+#
+# Stage 2 of Comma v0.1-2T pretraining: a 9,000-step cool-down on a
+# high-quality subset of the Common Pile (75.5B tokens). It continues from
+# the final checkpoint of 7B-2T-stage1.yml and decays the LR linearly to 0.
+# Settings follow the Common Pile paper
+# (https://arxiv.org/abs/2506.05209, section 4.4 and table 8) and the lingua
+# config of the cool-down:
+# https://huggingface.co/common-pile/comma-v0.1-2t-checkpoints/blob/main/config.hq_cd.yaml
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (32)
+  "model_parallel_size": 1,
+  # The Comma tokenizer has 64,000 tokens. Pads the vocab to 64,256 rows, the
+  # HF embedding size (see #1396), for any valid model_parallel_size.
+  "make_vocab_size_divisible_by": 2008,
+
+  # model settings
+  "num_layers": 32,
+  "hidden_size": 4096,
+  "intermediate_size": 33024, # 11008*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 32, # head_dim 128
+  # Pretrained on 4,096-token sequences
+  "seq_length": 4096,
+  "max_position_embeddings": 16384,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 100000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 32]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "<|end_of_text|>", # Comma's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/comma-v0.1-2t/tokenizer.json",
+
+  # Continue from stage 1's final checkpoint (iteration 230,000), optimizer state
+  # included, with this config's LR schedule in place of the checkpointed one
+  # "load": "/path/to/comma-v0.1-2t-stage1/checkpoints",
+  "override_lr_scheduler": true,
+
+  # Cool-down mixture (table 8 of the paper) over the tokenized Comma v0.1
+  # training data
+  "train_data_paths": [
+    "/path/to/comma_v0.1/stackv2_edu_text_document",
+    "/path/to/comma_v0.1/doab_text_document",
+    "/path/to/comma_v0.1/wikimedia_text_document",
+    "/path/to/comma_v0.1/stackexchange_text_document",
+    "/path/to/comma_v0.1/peS2o_text_document",
+    "/path/to/comma_v0.1/cccc_text_document",
+    "/path/to/comma_v0.1/arxiv_papers_text_document",
+    "/path/to/comma_v0.1/data_provenance_initiative_text_document",
+    "/path/to/comma_v0.1/pressbooks_text_document",
+    "/path/to/comma_v0.1/libretexts_text_document",
+    "/path/to/comma_v0.1/news_text_document",
+    "/path/to/comma_v0.1/foodista_text_document",
+    "/path/to/comma_v0.1/oercommons_text_document",
+    "/path/to/comma_v0.1/python_enhancement_proposals_text_document",
+    "/path/to/comma_v0.1/public_domain_review_text_document"
+  ],
+  "train_data_weights": [
+    0.170363004622478,
+    0.160392905980941,
+    0.15321084473113,
+    0.149577338855193,
+    0.121808388328754,
+    0.116267077616518,
+    0.0649775722614287,
+    0.0455351865398593,
+    0.00768988231013495,
+    0.00481335361292812,
+    0.00331307394000609,
+    0.00111435553323384,
+    0.000692183554680895,
+    0.000151098755264962,
+    9.37333574480524e-05
+  ],
+  # Held-out data for evaluation
+  "valid_data_paths": ["/path/to/valid_text_document"],
+  "test_data_paths": ["/path/to/test_text_document"],
+
+  "optimizer": {
+    "type": "Adam",
+    "params": {
+      "lr": 3.19249e-5, # where stage 1's cosine schedule ends
+      "betas": [0.9, 0.95],
+      "eps": 1.0e-8
+    }
+  },
+  "weight_decay": 0.2,
+  # lingua decays every parameter, including the RMSNorm weights
+  "weight_decay_norms_and_biases": true,
+  "gradient_clipping": 1.0,
+
+  # Iterations 230,000 to 239,000: the LR decays linearly to 0. The warmup
+  # spans the stage 1 iterations, so the decay starts where stage 1 stopped.
+  "train_iters": 239000,
+  "lr_decay_iters": 239000,
+  "lr_decay_style": "linear",
+  "warmup": 0.9623430962343096, # 230,000 / 239,000
+
+  # 2,048 sequences of 4,096 tokens (about 8.4M tokens) per step, split across
+  # data-parallel GPUs. Raise gradient_accumulation_steps to shrink the
+  # per-GPU micro batch.
+  "train_batch_size": 2048,
+
+  "precision": "bfloat16",
+  "fp32_allreduce": true
+}
