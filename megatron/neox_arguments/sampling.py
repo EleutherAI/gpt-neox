@@ -21,29 +21,17 @@ from numbers import Integral, Real
 
 _COUNT = (lambda x: isinstance(x, Integral) and x >= 0, "a non-negative integer")
 _PROBABILITY = (lambda x: 0 <= x <= 1, "in [0, 1]")
-_CUTOFF = (lambda x: 0 <= x < 1, "in [0, 1)")
 SAMPLING_RANGES = {
-    "minimum_tokens": _COUNT,
     "maximum_tokens": _COUNT,
     "temperature": (lambda x: isfinite(x) and x >= 0, "finite and non-negative"),
     "top_k": _COUNT,
     "top_p": _PROBABILITY,
-    "min_p": _PROBABILITY,
-    "top_h": _PROBABILITY,
-    "typical_p": (lambda x: 0 < x <= 1, "in (0, 1]"),
-    "epsilon_cutoff": _CUTOFF,
-    "eta_cutoff": _CUTOFF,
 }
 
-# Active warpers only: neither token budgets nor the EOS mask is ignored by greedy.
+# Active filters only: greedy still honors the token budget.
 _NEUTRAL_FILTERS = {
-    "top_h": (0,),
     "top_k": (0,),
     "top_p": (0, 1),
-    "min_p": (0,),
-    "typical_p": (1,),
-    "epsilon_cutoff": (0,),
-    "eta_cutoff": (0,),
 }
 
 # Only these worker overrides can change which sampling filters greedy ignores.
@@ -67,11 +55,6 @@ def validate_sampling_options(options):
 def validate_generation_options(options):
     """Validate a complete set of options at config load or public request entry."""
     validate_sampling_options(options)
-    minimum, maximum = options["minimum_tokens"], options["maximum_tokens"]
-    if maximum is not None and minimum > maximum:
-        raise ValueError(
-            f"minimum_tokens ({minimum}) cannot exceed maximum_tokens ({maximum})"
-        )
     if options["temperature"] == 0:
         ignored = [
             f"{name}={options[name]}"

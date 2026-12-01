@@ -125,95 +125,31 @@ def _broadcast_tp_prompt_batch(context_tokens, pad_id, seq_length, device):
     return tokens, payload[:, 0].clone()
 
 
-def filter_logits(
-    logits,
-    top_k=0,
-    top_p=1.0,
-    filter_value=-float("Inf"),
-    min_p=0.0,
-    top_h=0.0,
-    typical_p=1.0,
-    epsilon_cutoff=0.0,
-    eta_cutoff=0.0,
-):
+def filter_logits(logits, top_k=0, top_p=1.0, filter_value=-float("Inf")):
     """Filter [batch, vocabulary] logits and return the tensor, modified in place.
 
-    Excluded scores are set to filter_value (default -inf). Each filter sees
-    the scores left by the preceding one. As in Hugging Face Transformers
-    v5.14.0, the order is temperature, top_h, top_k, top_p, min_p, typical_p,
-    epsilon_cutoff, eta_cutoff. stream_tokens applies temperature before
-    calling the filters; this standalone function does not apply it. See
-    https://github.com/huggingface/transformers/blob/v5.14.0/src/transformers/generation/utils.py#L1273
+    Excluded scores are set to filter_value (default -inf). As in Hugging Face
+    Transformers, top_k runs before top_p. stream_tokens applies temperature
+    before calling the filters; this standalone function does not apply it.
 
-    top_h: In (0, 1], keep a high-probability prefix of at most 100 tokens
-        within the entropy budget. Zero disables; one does not.
     top_k: Keep the k highest scores, including ties; zero disables. Values
         above the supplied vocabulary width are capped with a warning.
     top_p: Keep the shortest high-probability prefix reaching this mass.
         Both one and legacy zero disable nucleus filtering.
-    min_p: Keep probabilities at least min_p times the highest probability.
-        Valid range: [0, 1]; zero disables.
-    typical_p: Keep tokens closest to the expected surprisal up to the mass
-        threshold, including ties. Valid range: (0, 1]; one disables.
-    epsilon_cutoff: Keep probabilities at or above this cutoff.
-    eta_cutoff: For entropy H, use min(eta_cutoff, sqrt(eta_cutoff) * exp(-H))
-        as the inclusive probability cutoff. Both cutoffs accept [0, 1);
-        zero disables them, and a highest-probability token is always kept.
 
     The original top-k/top-p filtering code was adapted from Hugging Face:
     https://medium.com/huggingface/how-to-build-a-state-of-the-art-conversational-ai-with-transfer-learning-2d818ac26313
     """
 
-    filters = dict(
-        top_k=top_k,
-        top_p=top_p,
-        min_p=min_p,
-        top_h=top_h,
-        typical_p=typical_p,
-        epsilon_cutoff=epsilon_cutoff,
-        eta_cutoff=eta_cutoff,
+    validate_sampling_options(dict(top_k=top_k, top_p=top_p))
+    top_k = cap_top_k(top_k, logits.size(-1))
+    return _apply_logits_filters(
+        logits, top_k=top_k, top_p=top_p, filter_value=filter_value
     )
-    validate_sampling_options(filters)
-    filters["top_k"] = cap_top_k(top_k, logits.size(-1))
-    return _apply_logits_filters(logits, filter_value=filter_value, **filters)
 
 
-def _apply_logits_filters(
-    logits,
-    *,
-    top_k,
-    top_p,
-    min_p,
-    top_h,
-    typical_p,
-    epsilon_cutoff,
-    eta_cutoff,
-    filter_value=-float("Inf"),
-):
+def _apply_logits_filters(logits, *, top_k, top_p, filter_value=-float("Inf")):
     """Apply already-validated filters; called once per decode step."""
-
-    if top_h > 0.0:
-        batch_size, vocab_size = logits.shape
-        keep_mask = torch.zeros(
-            (batch_size, vocab_size), dtype=torch.bool, device=logits.device
-        )
-
-        # Match Hugging Face's TopHLogitsWarper, including its top-100 cap.
-        top_n = min(100, vocab_size)
-        top_logits, top_indices = torch.topk(
-            logits, top_n, dim=-1, largest=True, sorted=True
-        )
-        distribution = torch.distributions.Categorical(logits=top_logits)
-        probabilities = distribution.probs
-        log_probabilities = torch.log(probabilities)
-        entropy_threshold = (distribution.entropy() * top_h).unsqueeze(-1)
-        entropy_terms = -probabilities * log_probabilities
-        cumulative_entropy = torch.cumsum(entropy_terms, dim=-1)
-
-        selected_tokens = cumulative_entropy <= entropy_threshold
-        selected_tokens[:, 0] = True
-        keep_mask.scatter_(dim=1, index=top_indices, src=selected_tokens)
-        logits[~keep_mask] = filter_value
 
     if 0 < top_k < logits.size(-1):
         # Remove all tokens with a probability less than the
@@ -228,78 +164,6 @@ def _apply_logits_filters(
         remove[..., -1] = False  # Keep at least one token even at rounding limits.
         logits.masked_fill_(remove.scatter(-1, sorted_indices, remove), filter_value)
 
-    if min_p > 0.0:
-        probabilities = F.softmax(logits, dim=-1)
-        top_probabilities = probabilities.amax(dim=-1, keepdim=True)
-        scaled_min_p = min_p * top_probabilities
-        indices_to_remove = probabilities < scaled_min_p
-
-        # Match Hugging Face's MinPLogitsWarper guarantee that at least one
-        # token remains eligible for sampling.
-        top_token_indices = torch.topk(probabilities, 1, dim=-1).indices
-        indices_to_remove.scatter_(-1, top_token_indices, False)
-        logits[indices_to_remove] = filter_value
-
-    if typical_p < 1.0:
-        # Match Hugging Face's TypicalLogitsWarper with min_tokens_to_keep=1.
-        normalized = F.log_softmax(logits, dim=-1)
-        probabilities = torch.exp(normalized)
-        entropy = -(normalized * probabilities).nansum(-1, keepdim=True)
-
-        shifted_scores = torch.abs((-normalized) - entropy)
-        sorted_scores, sorted_indices = torch.sort(
-            shifted_scores, descending=False, dim=-1
-        )
-        sorted_logits = logits.gather(-1, sorted_indices)
-        cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
-
-        last_index = (cumulative_probs < typical_p).sum(dim=1)
-        last_index.clamp_(max=sorted_scores.shape[-1] - 1)
-        sorted_indices_to_remove = sorted_scores > sorted_scores.gather(
-            1, last_index.view(-1, 1)
-        )
-        sorted_indices_to_remove[..., :1] = False
-        indices_to_remove = sorted_indices_to_remove.scatter(
-            1, sorted_indices, sorted_indices_to_remove
-        )
-        logits[indices_to_remove] = filter_value
-
-    if epsilon_cutoff > 0.0:
-        # Match Hugging Face's EpsilonLogitsWarper with min_tokens_to_keep=1.
-        probabilities = F.softmax(logits, dim=-1)
-        indices_to_remove = probabilities < epsilon_cutoff
-        top_k_to_keep = min(1, logits.size(-1))
-        indices_to_remove = indices_to_remove & (
-            logits < torch.topk(logits, top_k_to_keep)[0][..., -1, None]
-        )
-        logits[indices_to_remove] = filter_value
-
-    if eta_cutoff > 0.0:
-        # Match Hugging Face's EtaLogitsWarper with min_tokens_to_keep=1.
-        probabilities = F.softmax(logits, dim=-1)
-        entropy = torch.distributions.Categorical(logits=logits).entropy()
-        epsilon = torch.tensor(
-            eta_cutoff, dtype=probabilities.dtype, device=logits.device
-        )
-        eta = torch.minimum(
-            epsilon, torch.sqrt(epsilon) * torch.exp(-entropy)
-        ).unsqueeze(-1)
-        indices_to_remove = probabilities < eta
-        top_k_to_keep = min(1, logits.size(-1))
-        indices_to_remove = indices_to_remove & (
-            logits < torch.topk(logits, top_k_to_keep)[0][..., -1, None]
-        )
-        logits[indices_to_remove] = filter_value
-
-    return logits
-
-
-def _mask_eos_before_minimum_tokens(
-    logits, eos_token_id, generated_token_counts, minimum_tokens
-):
-    """Mask EOS for batch items that have generated fewer than ``minimum_tokens``."""
-    if minimum_tokens > 0:
-        logits[generated_token_counts < minimum_tokens, eos_token_id] = -float("Inf")
     return logits
 
 
@@ -429,12 +293,6 @@ def stream_tokens(
     top_k: int = 0,
     top_p: float = 1.0,
     stop_tokens=None,
-    minimum_tokens: int = 0,
-    min_p: float = 0.0,
-    top_h: float = 0.0,
-    typical_p: float = 1.0,
-    epsilon_cutoff: float = 0.0,
-    eta_cutoff: float = 0.0,
 ):
     """Yield one decode step at a time for a batch of unpadded token-ID lists.
 
@@ -454,12 +312,11 @@ def stream_tokens(
 
     maximum_tokens limits forward steps from the shortest prompt, so longer
     rows can receive fewer tokens. None uses the space left by the longest
-    prompt. minimum_tokens counts new tokens separately for each row and masks
-    EOS (default: tokenizer.eod), not explicit stop sequences. stop_tokens may
-    be one list of IDs or a list of such lists; a match must be wholly generated.
+    prompt. stop_tokens may be one list of IDs or a list of such lists; a match
+    must be wholly generated.
     The native completion includes the full matched sequence, but excludes EOS.
     Temperature zero is greedy; a positive temperature samples. See filter_logits
-    for filter order, valid ranges and neutral values.
+    for the filters.
 
     Each yield is (tokens, start, end, scores, done). tokens is the padded
     prompt-and-completion buffer; start and end are per-row inclusive indices
@@ -470,8 +327,8 @@ def stream_tokens(
 
     If neox_args.return_logits is enabled, scores has shape [steps_so_far,
     padded_vocab_size] and describes batch row zero only, including terminal
-    decisions. EOS is -inf while suppressed; sampling scores also reflect
-    temperature and filtering. Otherwise scores is None.
+    decisions. Sampling scores also reflect temperature and filtering.
+    Otherwise scores is None.
     """
 
     stream = _prepare_token_stream(
@@ -481,15 +338,9 @@ def stream_tokens(
         recompute=recompute,
         stop_tokens=stop_tokens,
         maximum_tokens=maximum_tokens,
-        minimum_tokens=minimum_tokens,
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
-        min_p=min_p,
-        top_h=top_h,
-        typical_p=typical_p,
-        epsilon_cutoff=epsilon_cutoff,
-        eta_cutoff=eta_cutoff,
     )
     return stream(context_tokens)
 
@@ -515,7 +366,6 @@ def _bind_token_stream(
     *,
     recompute,
     maximum_tokens,
-    minimum_tokens,
     temperature,
     eos_token_id=None,
     stop_tokens=None,
@@ -532,7 +382,6 @@ def _bind_token_stream(
         recompute=recompute,
         stop_tokens=stop_tokens,
         maximum_tokens=maximum_tokens,
-        minimum_tokens=minimum_tokens,
         temperature=temperature,
         filters=filters,
     )
@@ -548,7 +397,6 @@ def _stream_tokens(
     recompute,
     stop_tokens,
     maximum_tokens,
-    minimum_tokens,
     temperature,
     filters,
 ):
@@ -591,11 +439,6 @@ def _stream_tokens(
         maximum_tokens = (
             neox_args.seq_length - token_generation_start_index.max().item()
         )
-        if minimum_tokens > maximum_tokens:
-            raise ValueError(
-                f"minimum_tokens ({minimum_tokens}) exceeds the inferred maximum_tokens "
-                f"({maximum_tokens}) available in the context window"
-            )
     batch_size = context_tokens.size(0)
 
     # PipelineEngine synchronizes the entire job at each forward. Share even
@@ -695,16 +538,6 @@ def _stream_tokens(
                         neox_args.padded_vocab_size,
                         decode_tp_size,
                     )
-                generated_token_counts = (
-                    token_index_to_generate - token_generation_start_index
-                )
-                generated_token_logits = _mask_eos_before_minimum_tokens(
-                    generated_token_logits,
-                    eos_token_id,
-                    generated_token_counts,
-                    minimum_tokens,
-                )
-
                 if not greedy:
                     generated_token_logits = _scale_sampling_logits(
                         generated_token_logits, temperature
@@ -776,12 +609,6 @@ def generate_samples_from_prompt(
     top_k: int = 0,
     top_p: float = 1.0,
     stop_tokens=None,
-    minimum_tokens: int = 0,
-    min_p: float = 0.0,
-    top_h: float = 0.0,
-    typical_p: float = 1.0,
-    epsilon_cutoff: float = 0.0,
-    eta_cutoff: float = 0.0,
 ):
     """Generate one completion per text prompt, sequentially and in input order.
 
@@ -803,15 +630,9 @@ def generate_samples_from_prompt(
         recompute=recompute,
         stop_tokens=stop_tokens,
         maximum_tokens=maximum_tokens,
-        minimum_tokens=minimum_tokens,
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
-        min_p=min_p,
-        top_h=top_h,
-        typical_p=typical_p,
-        epsilon_cutoff=epsilon_cutoff,
-        eta_cutoff=eta_cutoff,
     )
     return generate(text)
 
@@ -919,12 +740,6 @@ def generate_samples_input_from_file(
     temperature: float = 0.0,
     top_k: int = 0,
     top_p: float = 1.0,
-    minimum_tokens: int = 0,
-    min_p: float = 0.0,
-    top_h: float = 0.0,
-    typical_p: float = 1.0,
-    epsilon_cutoff: float = 0.0,
-    eta_cutoff: float = 0.0,
 ):
     """Generate one record per nonempty prompt in a UTF-8 file.
 
@@ -939,16 +754,10 @@ def generate_samples_input_from_file(
         model,
         eos_token_id=eos_token_id,
         maximum_tokens=maximum_tokens,
-        minimum_tokens=minimum_tokens,
         recompute=recompute,
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
-        min_p=min_p,
-        top_h=top_h,
-        typical_p=typical_p,
-        epsilon_cutoff=epsilon_cutoff,
-        eta_cutoff=eta_cutoff,
     )
     return _generate_from_file(generate, input_file, output_file, prompt_end)
 
@@ -996,12 +805,6 @@ def generate_samples_unconditional(
     temperature: float = 0.0,
     top_k: int = 0,
     top_p: float = 1.0,
-    minimum_tokens: int = 0,
-    min_p: float = 0.0,
-    top_h: float = 0.0,
-    typical_p: float = 1.0,
-    epsilon_cutoff: float = 0.0,
-    eta_cutoff: float = 0.0,
 ):
     """Generate number_of_samples completions from an EOS seed, sequentially.
 
@@ -1016,16 +819,10 @@ def generate_samples_unconditional(
         model,
         eos_token_id=eos_token_id,
         maximum_tokens=maximum_tokens,
-        minimum_tokens=minimum_tokens,
         recompute=recompute,
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
-        min_p=min_p,
-        top_h=top_h,
-        typical_p=typical_p,
-        epsilon_cutoff=epsilon_cutoff,
-        eta_cutoff=eta_cutoff,
     )
     return _generate_unconditional(generate, number_of_samples, output_file)
 
@@ -1052,12 +849,6 @@ def generate_samples_interactive(
     temperature: float = 0.0,
     top_k: int = 0,
     top_p: float = 1.0,
-    minimum_tokens: int = 0,
-    min_p: float = 0.0,
-    top_h: float = 0.0,
-    typical_p: float = 1.0,
-    epsilon_cutoff: float = 0.0,
-    eta_cutoff: float = 0.0,
 ):
     """Read terminal prompts on global rank zero and print the growing completion.
 
@@ -1072,15 +863,9 @@ def generate_samples_interactive(
         eos_token_id=eos_token_id,
         recompute=recompute,
         maximum_tokens=maximum_tokens,
-        minimum_tokens=minimum_tokens,
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
-        min_p=min_p,
-        top_h=top_h,
-        typical_p=typical_p,
-        epsilon_cutoff=epsilon_cutoff,
-        eta_cutoff=eta_cutoff,
     )
     return _generate_interactive(neox_args, stream, prompt_end)
 

@@ -40,12 +40,7 @@ PARAMS_TO_TEST = {
         [0, 2, 2],
         [2, 1, 2],
     ],
-    "top_p,temperature,top_k,min_p,top_h,typical_p,epsilon_cutoff,eta_cutoff": [
-        [0.0, 0.5, 0, 0.1, 0.0, 0.9, 0.0, 0.001],
-        # Greedy even with active filters. Only the positive-temperature rows sample.
-        [0.5, 0.0, 100, 0.0, 0.4, 1.0, 0.001, 0.0],
-        [0.5, 0.5, 0, 0.1, 0.4, 0.9, 0.001, 0.001],
-    ],
+    "top_p,temperature,top_k": [[0.0, 0.5, 0], [0.5, 0.0, 100], [0.5, 0.5, 0]],
     "prompt": ["", "hello world"],
     "precision": ["bfloat16", "fp16"],
     "fp32_allreduce": binary,
@@ -73,7 +68,6 @@ class run_generate_test_class(DistributedTest):
         fixed_params = {
             "num_samples": 3,
             "maximum_tokens": 50,
-            "minimum_tokens": 10,
             "make_vocab_size_divisible_by": 2,
             "sample_output_file": "test_sample_output.txt",
             "checkpoint_activations": False,
@@ -92,16 +86,10 @@ class run_generate_test_class(DistributedTest):
             model=model,
             text=prompts,
             maximum_tokens=args_loaded.maximum_tokens,
-            minimum_tokens=args_loaded.minimum_tokens,
             recompute=False,
             temperature=args_loaded.temperature,
             top_k=args_loaded.top_k,
             top_p=args_loaded.top_p,
-            min_p=args_loaded.min_p,
-            top_h=args_loaded.top_h,
-            typical_p=args_loaded.typical_p,
-            epsilon_cutoff=args_loaded.epsilon_cutoff,
-            eta_cutoff=args_loaded.eta_cutoff,
         )
 
         # Only the prompt owner returns records.
@@ -115,7 +103,6 @@ class run_generate_test_class(DistributedTest):
             for prompt, out in zip(prompts, output):
                 assert prompt == out["context"]
                 assert len(out["text"]) > 0
-                assert out["length"] >= args_loaded.minimum_tokens
         else:
             assert output == []
 
@@ -155,8 +142,8 @@ def _fixed_generation_model(tp_size, pp_size, tied, *, training=False):
     args.build_tokenizer()
     initialize_megatron(args)
     model, *_ = setup_model_and_optimizer(args, use_cache=not training)
-    # Identical global weights for all layouts. The winner is always 263 while
-    # EOS is masked, but its score reveals whether cached position IDs restart.
+    # Identical global weights for all layouts. The greedy winner is always 400,
+    # and the score of 263 reveals whether cached position IDs restart.
     with torch.no_grad():
         for param in model.parameters():
             param.zero_()
@@ -294,8 +281,7 @@ def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
                         args,
                         model,
                         [[81, 90], [65, 66]] if not pp_size or rank == 0 else [],
-                        eos_token_id=400,
-                        minimum_tokens=3,
+                        eos_token_id=5,
                         maximum_tokens=4,
                         recompute=recompute,
                         **options,
@@ -303,10 +289,9 @@ def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
                 )
                 tokens, _, _, logits, done = steps[-1]
                 ids = tokens[:, 2:6].tolist()
-                assert len(steps) == 4 and done.all()
-                assert all(row[-1] == 400 for row in ids)
+                assert len(steps) == 4 and not done.any()
                 if not sample:
-                    assert ids == [[263, 263, 263, 400]] * 2
+                    assert ids == [[400] * 4] * 2
                 if not sample or (not reference_layout and rank != sampler):
                     assert torch.equal(torch.cuda.get_rng_state(), rng_before)
                 key = (tied, recompute, sample, scores)
@@ -331,15 +316,14 @@ def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
                         args,
                         model,
                         [[81]] if not pp_size or rank == 0 else [],
-                        eos_token_id=400,
-                        minimum_tokens=3,
+                        eos_token_id=5,
                         maximum_tokens=3,
-                        stop_tokens=[[263, 263]],
+                        stop_tokens=[[400, 400]],
                     )
                 )
                 tokens, start, end, _, done = steps[-1]
                 assert len(steps) == 2 and done.item()
-                assert tokens[0, start.item() : end.item() + 1].tolist() == [263, 263]
+                assert tokens[0, start.item() : end.item() + 1].tolist() == [400, 400]
             if pp_size and not tied:
                 _check_pipeline_io(args, model, rank, tmpdir)
             mpu.destroy_model_parallel()
@@ -373,7 +357,7 @@ def _check_pipeline_generation_handoff(rank, tmpdir):
         model.eval()
         adapter = EvalHarnessAdapter(model, forward_step, args)
         adapter.generate_until(
-            [SimpleNamespace(args=("hi", {"minimum_tokens": 3, "max_gen_toks": 3}))]
+            [SimpleNamespace(args=("hi", {"max_gen_toks": 3}))]
         )
         model.train()
         assert model.train_batch(batch()).isfinite().all()
@@ -383,7 +367,7 @@ def _check_pipeline_generation_handoff(rank, tmpdir):
         # pipeline eval_batch with the same loss as before generation.
         expected_loss = model.eval_batch(batch()).detach().clone()
         model.module.inference_mode(use_cache=True)
-        stream = stream_tokens(args, model, [[81, 90]], minimum_tokens=3, maximum_tokens=3)
+        stream = stream_tokens(args, model, [[81, 90]], maximum_tokens=3)
         with closing(stream):
             next(stream)
             next(stream)
