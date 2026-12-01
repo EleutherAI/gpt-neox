@@ -6,14 +6,14 @@
   # model settings
   "num_layers": 32,
   "hidden_size": 4096,
-  "intermediate_size": 14336,
+  "intermediate_size": 43008, # 14336*3 as 3x needed for swiglu with neox
   "num_attention_heads": 32,
   "num_kv_heads": 8,
   # per Mistral, Mistral-7B-v0.1 was pretrained with 8192 seqlen
   # and instruction tuned to 16384 seqlen, all with 4096 sliding window
   "seq_length": 8192,
   "sliding_window_width": 4096,
-  "max_position_embeddings": 131072,
+  "max_position_embeddings": 32768,
   "pos_emb": "rotary",
   "rotary_pct": 1,
   "rotary_emb_base": 10000,
@@ -33,9 +33,12 @@
   "bias_gelu_fusion": false,
   "use_bias_in_norms": false,
   "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
   "activation": "swiglu",
+  "mlp_multiple_of": 256,
 
   "tokenizer_type": "SPMTokenizer",
+  "tokenizer_eod_token": "</s>", # Mistral's end-of-document token; change it if you use a different tokenizer
   #"vocab-file": ".../mistral-7B-v0.1/tokenizer.model", # use tokenizer.model from Mistral-7B-v0.1 direct download
 
 }
