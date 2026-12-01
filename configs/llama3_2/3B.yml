@@ -2,9 +2,11 @@
 #
 # Llama 3.2 differs from Llama 3 / 3.1 in tying the input and output embeddings.
 #
-# NeoX has no RoPE scaling, so this config uses plain RoPE and an 8K context.
-# The released weights use "llama3" RoPE scaling for 128K positions, so
-# loaded here their logits drift from HF's as the position grows.
+# This config uses plain RoPE and an 8K context. To use the released weights,
+# set the 128K context and HF's RoPE scaling:
+#   "max_position_embeddings": 131072,
+#   "rope_scaling": {"rope_type": "llama3", "factor": 32.0, "low_freq_factor": 1.0,
+#                    "high_freq_factor": 4.0, "original_max_position_embeddings": 8192},
 
 {
   "pipe_parallel_size": 1,
