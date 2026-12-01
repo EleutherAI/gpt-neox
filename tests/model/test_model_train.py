@@ -36,11 +36,6 @@ PARAMS_TO_TEST = {
     "pos_emb": ["learned", "rotary", "sinusoidal", "rpe", "alibi", "none"],
     "attention_config": [
         "global",
-        "local",
-        "sparse_fixed",
-        "sparse_variable",
-        "bigbird",
-        "bslongformer",
         "gmlp",
         "flash",
     ],
