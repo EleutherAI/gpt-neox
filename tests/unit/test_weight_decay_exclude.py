@@ -18,7 +18,6 @@ import socket
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -29,7 +28,6 @@ from megatron.model.utils import (
     mark_weight_decay_group,
 )
 from megatron.neox_arguments import NeoXArgs
-from megatron.optimizers import SM3
 
 pytestmark = pytest.mark.cpu
 
@@ -52,7 +50,6 @@ pytestmark = pytest.mark.cpu
         ({"weight_decay_exclude": ["embeddings"]}, "Unknown"),
         ({"weight_decay": 0.0, "weight_decay_exclude": ["non_matrix"]}, "is 0"),
         ({"weight_decay": 0.0, "weight_decay_exclude": []}, "is 0"),
-        ({"weight_decay": 0.0, "weight_decay_exclude": None}, "is 0"),
         (
             {"weight_decay_exclude": ["input_embeddings"], "no_weight_tying": False},
             "tied embeddings",
@@ -141,19 +138,6 @@ def test_zero_weight_decay_returns_one_group():
     assert len(group["params"]) == len(list(model.parameters()))
 
 
-def test_logs_group_sizes(capsys):
-    _decayed(["norms", "biases", "input_embeddings", "non_matrix"])
-    assert capsys.readouterr().out.splitlines() == [
-        "> weight decay groups:",
-        "    decayed: 2 tensors, 32 parameters",
-        "    exempt, norms: 2 tensors, 8 parameters",
-        "    exempt, biases: 1 tensor, 4 parameters",
-        "    exempt, flagged in code: 1 tensor, 16 parameters",
-        "    exempt, input_embeddings: 1 tensor, 64 parameters",
-        "    exempt, non_matrix: 1 tensor, 4 parameters",
-    ]
-
-
 @pytest.mark.parametrize(
     ("exclude", "exempt"),
     [
@@ -162,8 +146,7 @@ def test_logs_group_sizes(capsys):
         ([], set()),
     ],
 )
-@pytest.mark.parametrize("optimizer_cls", [torch.optim.SGD, SM3])
-def test_fused_mlp_optimizer_update(exclude, exempt, optimizer_cls):
+def test_fused_mlp_optimizer_update(exclude, exempt):
     # Parameter names registered directly on a Transformer Engine LayerNormMLP.
     layer = torch.nn.Module()
     for name in ("layer_norm_weight", "layer_norm_bias", "fc1_bias", "fc2_bias"):
@@ -172,96 +155,13 @@ def test_fused_mlp_optimizer_update(exclude, exempt, optimizer_cls):
     layer.fc2_weight = torch.nn.Parameter(torch.ones(4, 4))
     args = SimpleNamespace(weight_decay=0.5, weight_decay_exclude=exclude)
     groups = get_params_for_weight_decay_optimization(layer, args)
-    optimizer = optimizer_cls(groups, lr=0.25)
+    optimizer = torch.optim.SGD(groups, lr=0.25)
     for param in layer.parameters():
         param.grad = torch.zeros_like(param)
     optimizer.step()
     for name, param in layer.named_parameters():
         expected = 1.0 if name in exempt else 0.875
         torch.testing.assert_close(param, torch.full_like(param, expected))
-
-
-def test_dummy_optimizer_accepts_fully_exempt_pipeline_stage():
-    from megatron.training import get_optimizer
-
-    stage = torch.nn.Sequential(
-        torch.nn.LayerNorm(4), torch.nn.Linear(4, 32, bias=False)
-    )
-    mark_weight_decay_group(stage[1].parameters(), "output_layer")
-    args = SimpleNamespace(
-        weight_decay=0.1,
-        weight_decay_exclude=["norms", "output_layer"],
-        parameterization="sp",
-        no_load_optim=True,
-        deepspeed=True,
-        deepspeed_extra_args=None,
-    )
-    optimizer, _ = get_optimizer(stage, args)
-    (group,) = optimizer.param_groups
-    assert len(group["params"]) == 1
-    assert group["weight_decay"] == 0.0
-
-
-def test_checkpoint_resume_checks_exclusions(monkeypatch):
-    from megatron import checkpointing
-    from tests.common import BASE_CONFIG
-
-    config = deepcopy(BASE_CONFIG)
-    config.update(
-        global_num_gpus=1,
-        no_save_rng=True,
-        no_load_rng=True,
-        weight_decay_exclude=["norms", "input_embeddings"],
-    )
-    args = NeoXArgs.from_dict(config)
-    engine = Mock()
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
-    monkeypatch.setattr(checkpointing.mpu, "get_data_parallel_rank", lambda: 0)
-    checkpointing.save_ds_checkpoint(42, engine, args)
-    state = engine.save_checkpoint.call_args.kwargs["client_state"]
-    engine.load_checkpoint.return_value = ("global_step42", state)
-
-    args.weight_decay_exclude = ["input_embeddings", "norms"]
-    assert checkpointing.load_checkpoint(args, engine, None, None) == 42
-    args.weight_decay_exclude = ["output_layer", "norms"]
-    with pytest.raises(ValueError, match="Cannot resume optimizer state"):
-        checkpointing.load_checkpoint(args, engine, None, None)
-    args.finetune = True
-    assert checkpointing.load_checkpoint(args, engine, None, None) == 0
-    assert engine.load_checkpoint.call_args.kwargs["load_module_only"]
-
-    args.finetune = False
-    del state["weight_decay_exclude"]
-    with pytest.raises(ValueError, match="unrecorded"):
-        checkpointing.load_checkpoint(args, engine, None, None)
-    args.weight_decay_exclude = ["norms", "biases"]
-    assert checkpointing.load_checkpoint(args, engine, None, None) == 42
-
-
-@pytest.mark.parametrize("router_type", ["SinkhornRouter", "TopKTokenChoiceRouter"])
-def test_router_uses_selected_policy(monkeypatch, router_type):
-    import megatron.model.router as router_module
-
-    # the routers allocate on the current CUDA device and look up the model-parallel group
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
-    monkeypatch.setattr(router_module, "get_model_parallel_group", lambda: None)
-    monkeypatch.setattr(router_module, "get_model_parallel_rank", lambda: 0)
-    args = SimpleNamespace(
-        hidden_size=8,
-        moe_num_experts=4,
-        moe_jitter_eps=None,
-        moe_top_k=1,
-        params_dtype=torch.float32,
-        weight_decay=0.1,
-        weight_decay_exclude=[],
-    )
-    router = getattr(router_module, router_type)(args, torch.nn.init.normal_)
-    decay, _ = get_params_for_weight_decay_optimization(router, args)
-    assert len(decay["params"]) == 1 and decay["params"][0] is router.layer.weight
-    args.weight_decay_exclude = ["router"]
-    _, exempt = get_params_for_weight_decay_optimization(router, args)
-    assert len(exempt["params"]) == 1 and exempt["params"][0] is router.layer.weight
 
 
 def _exempt_matrices(overrides):

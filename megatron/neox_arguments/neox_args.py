@@ -1563,6 +1563,9 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     An empty list (`[]`) applies the configured decay to every eligible parameter.
     Parameters marked `_no_weight_decay` in code, such as Mamba's `A_log` and `D`,
     are always exempt.
+
+    Changing the list changes the optimizer's parameter groups, so a run that resumes
+    from a checkpoint saved with a different list needs `no_load_optim: true`.
     """
 
     checkpoint_activations: bool = False

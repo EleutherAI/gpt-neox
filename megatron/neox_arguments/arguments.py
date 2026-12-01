@@ -562,7 +562,13 @@ class NeoXArgs(*BASE_CLASSES):
             for k, v in overwrite_values.items():
                 config[k] = v
 
-        return cls.from_dict(config)
+        # Accept obsolete configuration keys so older configs continue to load.
+        config = cls._strip_deprecated_config_keys(config)
+
+        # instantiate class and return
+        # duplicate values and unrecognized keys are again checked upon instantiation
+        _reject_renamed_args(config)
+        return cls(**config)
 
     @classmethod
     def from_dict(cls, args_dict: Dict):
@@ -571,9 +577,6 @@ class NeoXArgs(*BASE_CLASSES):
         """
         config = cls._strip_deprecated_config_keys(args_dict)
         _reject_renamed_args(config)
-        # An explicit YAML null requests the default list and counts as setting the option.
-        if "weight_decay_exclude" in config and config["weight_decay_exclude"] is None:
-            config["weight_decay_exclude"] = list(DEFAULT_WEIGHT_DECAY_EXCLUSIONS)
         return cls(**config)
 
     ############################################################################################################################

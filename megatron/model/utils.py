@@ -24,7 +24,6 @@ from types import GeneratorType
 import torch.distributed as dist
 
 import importlib
-from collections import defaultdict
 from typing import Any, Dict, Iterable
 
 
@@ -51,66 +50,22 @@ def get_param_shape(param):
     return getattr(param, "ds_shape", param.shape)
 
 
-def _param_numel(param):
-    return getattr(param, "ds_numel", param.numel())
-
-
-def _weight_decay_exemption(module_, name, param, exclude):
-    """Return why `param` is exempt from weight decay, or None if it is decayed."""
+def _is_weight_decay_exempt(module_, name, param, exclude):
     if getattr(param, "_no_weight_decay", False):
-        return "flagged in code"
-    groups = [g for g in getattr(param, "_weight_decay_groups", ()) if g in exclude]
-    if groups:
-        return "/".join(groups)
+        return True
+    if any(g in exclude for g in getattr(param, "_weight_decay_groups", ())):
+        return True
     is_norm = type(module_).__name__ in NORM_MODULES
     # Transformer Engine's fused layers own their normalization and projection parameters.
     if "norms" in exclude and (
         is_norm or name in ("layer_norm_weight", "layer_norm_bias")
     ):
-        return "norms"
+        return True
     if "biases" in exclude and (
         name == "bias" or name.endswith("_bias") or (is_norm and name == "offset")
     ):
-        return "biases"
-    if "non_matrix" in exclude and len(get_param_shape(param)) < 2:
-        return "non_matrix"
-    return None
-
-
-_WEIGHT_DECAY_LOG_ORDER = (
-    "decayed",
-    "norms",
-    "biases",
-    "flagged in code",
-    "input_embeddings",
-    "input_embeddings/output_layer",
-    "position_embeddings",
-    "output_layer",
-    "router",
-    "non_matrix",
-)
-
-
-def _log_weight_decay_groups(counts):
-    """Print the tensors and elements in each weight decay group, once per pipeline stage."""
-    where = []
-    if dist.is_initialized() and mpu.model_parallel_is_initialized():
-        if mpu.get_data_parallel_rank() != 0 or mpu.get_model_parallel_rank() != 0:
-            return
-        if mpu.get_topology() is not None and mpu.get_pipe_parallel_world_size() > 1:
-            where.append(f"pipeline stage {mpu.get_pipe_parallel_rank()}")
-        if mpu.get_model_parallel_world_size() > 1:
-            where.append("tensor-parallel rank 0's shard")
-    order = {reason: i for i, reason in enumerate(_WEIGHT_DECAY_LOG_ORDER)}
-    lines = [f"> weight decay groups{' (' + ', '.join(where) + ')' if where else ''}:"]
-    for reason in sorted(counts, key=lambda r: order.get(r, len(order))):
-        tensors, elements = counts[reason]
-        label = reason if reason == "decayed" else f"exempt, {reason}"
-        lines.append(
-            f"    {label}: {tensors} tensor{'s' if tensors != 1 else ''}, "
-            f"{elements:,} parameters"
-        )
-    print("\n".join(lines), flush=True)
+        return True
+    return "non_matrix" in exclude and len(get_param_shape(param)) < 2
 
 
 def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
@@ -131,23 +86,13 @@ def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
         # Only return a single param group to minimize calls to compressed_allreduce with onebitadam
         return [no_weight_decay_params]
 
-    counts = defaultdict(lambda: [0, 0])  # reason -> [tensors, elements]
     exclude = set(neox_args.weight_decay_exclude)
     for full_name, param in module.named_parameters():
         owner, _, name = full_name.rpartition(".")
-        reason = _weight_decay_exemption(
-            module.get_submodule(owner), name, param, exclude
-        )
-        if reason is None:
-            weight_decay_params["params"].append(param)
-            reason = "decayed"
-        else:
+        if _is_weight_decay_exempt(module.get_submodule(owner), name, param, exclude):
             no_weight_decay_params["params"].append(param)
-        if param.requires_grad:
-            counts[reason][0] += 1
-            counts[reason][1] += _param_numel(param)
-
-    _log_weight_decay_groups(counts)
+        else:
+            weight_decay_params["params"].append(param)
     return weight_decay_params, no_weight_decay_params
 
 

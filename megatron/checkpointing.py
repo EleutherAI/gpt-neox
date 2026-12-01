@@ -43,7 +43,6 @@ from glob import glob
 
 from megatron import mpu
 from megatron import print_rank_0
-from megatron.neox_arguments.arguments import DEFAULT_WEIGHT_DECAY_EXCLUSIONS
 from megatron.utils import natural_sort
 from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
@@ -61,29 +60,6 @@ def check_checkpoint_args(neox_args, checkpoint_args):
             checkpoint_arg_name, checkpoint_arg_value, args_value
         )
         assert checkpoint_arg_value == args_value, error_message
-
-
-def _checkpoint_weight_decay_exclude(neox_args):
-    groups = neox_args.weight_decay_exclude
-    return sorted(set(groups)) if groups is not None else None
-
-
-def _check_optimizer_exclusions(neox_args, state_dict):
-    current = _checkpoint_weight_decay_exclude(neox_args)
-    if "weight_decay_exclude" not in state_dict:
-        # Older checkpoints have no record of custom parameter groups.
-        if current is None or current == sorted(DEFAULT_WEIGHT_DECAY_EXCLUSIONS):
-            return
-        saved = "unrecorded"
-    else:
-        saved = state_dict["weight_decay_exclude"]
-        if saved == current:
-            return
-    raise ValueError(
-        f"Cannot resume optimizer state with different weight decay exclusions "
-        f"(checkpoint: {saved}, current: {current}). Use the original grouping "
-        "or set finetune to start with a fresh optimizer."
-    )
 
 
 def do_forward_pass(neox_args, model, inference=False):
@@ -205,7 +181,6 @@ def save_ds_checkpoint(iteration, model, neox_args):
     """Save a model checkpoint."""
     sd = {
         "iteration": iteration,
-        "weight_decay_exclude": _checkpoint_weight_decay_exclude(neox_args),
         "args": {
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
@@ -437,9 +412,6 @@ def load_checkpoint(
                 print("Unable to load checkpoint.")
 
             return 0  # iteration 0, if not checkpoint loaded
-
-        if load_optim_and_scheduler:
-            _check_optimizer_exclusions(neox_args, state_dict)
     else:
         raise ValueError("Must be using deepspeed to use neox")
 
