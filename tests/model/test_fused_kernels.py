@@ -177,8 +177,8 @@ def test_fused_upper_triangle_mask_softmax():
 
     hidden_states = gpt.wte(tokens["input_ids"].cuda())
     q, k, v = attn.attn.c_attn(hidden_states).split(768, dim=-1)
-    q = attn.attn._split_heads(q, attn.attn.num_heads, attn.attn.head_dim)
-    k = attn.attn._split_heads(k, attn.attn.num_heads, attn.attn.head_dim)
+    q = q.view(*q.shape[:-1], -1, attn.attn.head_dim).transpose(1, 2)
+    k = k.view(*k.shape[:-1], -1, attn.attn.head_dim).transpose(1, 2)
     attn_weights = torch.matmul(q, k.transpose(-1, -2))
 
     sq, sk = q.size(-2), k.size(-2)

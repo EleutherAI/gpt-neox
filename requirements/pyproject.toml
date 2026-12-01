@@ -28,7 +28,7 @@ sentencepiece = "*"
 six = "*"
 tiktoken = "^0.1.2"
 tokenizers = "^0.12.1"
-transformers = "4.57.6"
+transformers = "4.51.3"
 typing_extensions = ">=4.13"
 toml = "*"
 
