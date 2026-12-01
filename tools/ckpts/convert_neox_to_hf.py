@@ -377,6 +377,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 "bos_token_id": tokenizer.eod,
                 "eos_token_id": tokenizer.eod,
                 "rope_theta": get_key(neox_config, "rotary-emb-base", 10000.0),
+                "rope_scaling": get_key(neox_config, "rope-scaling"),
             }
         )
 

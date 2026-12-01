@@ -4,6 +4,9 @@
 # Llama 3.1 8B and 70B use the configs in configs/llama3. The HF config's
 # "llama3" RoPE scaling and 128K max_position_embeddings come from the
 # long-context extension phase that follows pretraining and is not covered here.
+# To use the released weights, set "max_position_embeddings": 131072 and
+#   "rope_scaling": {"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+#                    "high_freq_factor": 4.0, "original_max_position_embeddings": 8192},
 
 {
   "pipe_parallel_size": 1,
