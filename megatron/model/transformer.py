@@ -588,6 +588,13 @@ class ParallelSelfAttention(nn.Module):
             mup=neox_args.parameterization != "sp",
             mup_attn_temp=neox_args.mup_attn_temp,
         )
+        # Flash Attention applies one score scale, which defaults to 1/sqrt(head_dim).
+        # μP and CompleteP use 1/(head_dim * mup_attn_temp) instead.
+        self.flash_softmax_scale = (
+            None
+            if neox_args.parameterization == "sp"
+            else (coeff if coeff is not None else 1.0) / self.norm_factor
+        )
 
         self.rpe = rpe
 
@@ -831,7 +838,7 @@ class ParallelSelfAttention(nn.Module):
             max_seqlen,
             max_seqlen,
             dropout_p=self.dropout_p if self.training else 0.0,
-            softmax_scale=None,
+            softmax_scale=self.flash_softmax_scale,
             causal=True,
             **self._flash_attention_kwargs(query_layer.device),
         )
@@ -922,7 +929,7 @@ class ParallelSelfAttention(nn.Module):
                     cu_seqlens_k,
                     max_seqlen_q,
                     max_seqlen_k,
-                    softmax_scale=None,
+                    softmax_scale=self.flash_softmax_scale,
                     causal=is_causal,
                     **extra_kwargs,
                 )
@@ -933,7 +940,7 @@ class ParallelSelfAttention(nn.Module):
                     key_layer,
                     value_layer,
                     self.dropout_p if self.training else 0.0,
-                    softmax_scale=None,
+                    softmax_scale=self.flash_softmax_scale,
                     causal=True,
                     **extra_kwargs,
                 )
@@ -958,7 +965,12 @@ class ParallelSelfAttention(nn.Module):
             bias = bias.unsqueeze(0).tile((b, 1, 1, 1))
 
             matmul_result = self.flash_triton_fn(
-                query_layer, key_layer, value_layer, bias=bias, causal=True
+                query_layer,
+                key_layer,
+                value_layer,
+                bias=bias,
+                causal=True,
+                softmax_scale=self.flash_softmax_scale,
             )
             matmul_result = matmul_result.transpose(1, 2)
 
