@@ -26,12 +26,13 @@ import torch.nn as nn
 from torch.distributed.nn.functional import (
     all_reduce as differentiable_all_reduce,
 )
-from pkg_resources import packaging
+import packaging.version
 from importlib.metadata import version
 
 from .norms import get_norm
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
+from megatron.model.parameterization import output_multiplier, residual_multiplier
 from megatron.model.activations import get_activation
 from megatron.model.utils import (
     exists,
@@ -315,9 +316,9 @@ class ParallelMLP(nn.Module):
                 intermediate_parallel, bias_parallel
             )
         else:
-            intermediate_parallel = self.activation_func(
-                intermediate_parallel + bias_parallel
-            )
+            if bias_parallel is not None:
+                intermediate_parallel = intermediate_parallel + bias_parallel
+            intermediate_parallel = self.activation_func(intermediate_parallel)
 
         # [s, b, h]
         output, output_bias = self.linear2(intermediate_parallel)
@@ -353,14 +354,13 @@ class ParallelLinear(nn.Module):
         neox_args,
         parallel_output=True,
         init_method=nn.init.xavier_normal_,
-        is_last_layer=False,
     ):
         super().__init__()
 
         ColumnParallelLinear, RowParallelLinear = get_parallel_linear(neox_args)
 
         self.is_rm = neox_args.train_impl == "rm"
-        self.mup_output_temp = neox_args.mup_output_temp if neox_args.use_mup else 1.0
+        self.output_multiplier = output_multiplier(neox_args)
         parallelism = neox_args.output_layer_parallelism if not self.is_rm else "row"
         if parallelism == "column":
             self.final_linear = ColumnParallelLinear(
@@ -371,7 +371,6 @@ class ParallelLinear(nn.Module):
                 init_method=init_method,
                 gather_output=not parallel_output,
                 skip_bias_add=False,
-                mup_rescale_parameters=is_last_layer,  # rescale params only called if neox_args.use_mup = True, despite it not being included here
                 seq_dim=1,  # important: must mark that this layer receives shape [b, s, h] not [s, b, h] and so Seq. Parallel comms must gather along dim=1 rather than dim=0
             )
         else:
@@ -389,7 +388,6 @@ class ParallelLinear(nn.Module):
                 #     init_method=init_method,
                 #     parallel_output=parallel_output,
                 #     skip_bias_add=False,
-                #     mup_rescale_parameters=is_last_layer,  # only called if neox_args.use_mup = True, despite it not being included here
                 # )
             else:  # Not using cross entropy loss for RMs
                 self.rm_linear = RowParallelLinear(
@@ -401,13 +399,12 @@ class ParallelLinear(nn.Module):
                     init_method=init_method,
                     parallel_output=False,
                     skip_bias_add=False,
-                    mup_rescale_parameters=is_last_layer,  # only called if neox_args.use_mup = True, despite it not being included here
                 )
 
     def forward(self, hidden_states):
+        if self.output_multiplier != 1.0:
+            hidden_states = hidden_states * self.output_multiplier
         if not self.is_rm:
-            if self.mup_output_temp != 1.0:
-                hidden_states = hidden_states / self.mup_output_temp
             return self.final_linear(hidden_states)
         else:
             return self.rm_linear(hidden_states)
@@ -417,7 +414,7 @@ def _get_attention_scaling(
     hidden_size_per_attention_head,
     layer_number,
     apply_query_key_layer_scaling,
-    use_mup,
+    mup,
     mup_attn_temp,
 ):
     coeff = None
@@ -427,7 +424,7 @@ def _get_attention_scaling(
         coeff = max(1, layer_number)
         norm_factor *= coeff
 
-    if use_mup:
+    if mup:
         # μP uses 1 / head_dim attention scaling.
         norm_factor = hidden_size_per_attention_head
         if coeff is not None:
@@ -469,7 +466,7 @@ class ParallelSelfAttention(nn.Module):
         self.attention_softmax_in_fp32 = neox_args.attention_softmax_in_fp32
         if self.apply_query_key_layer_scaling:
             self.attention_softmax_in_fp32 = True
-        if neox_args.use_mup and neox_args.mup_attn_temp != 1.0:
+        if neox_args.parameterization != "sp" and neox_args.mup_attn_temp != 1.0:
             # FusedScaleMaskSoftmax requires fp32 softmax when a scale is set.
             self.attention_softmax_in_fp32 = True
         self.layer_number = layer_number
@@ -556,6 +553,13 @@ class ParallelSelfAttention(nn.Module):
                 world_size,
             )
 
+        # (Q/K/V projection bias, output projection bias)
+        qkv_bias, dense_bias = {
+            "all": (True, True),
+            "none": (False, False),
+            "qkv": (True, False),
+        }[neox_args.use_bias_in_attn_linear]
+
         if not self.gqa:
             # Strided linear layer.
             self.query_key_value = ColumnParallelLinear(
@@ -564,7 +568,7 @@ class ParallelSelfAttention(nn.Module):
                 output_size=3 * neox_args.hidden_size,
                 gather_output=False,
                 init_method=init_method,
-                bias=neox_args.use_bias_in_attn_linear,
+                bias=qkv_bias,
             )
         else:
             # QKV proj is smaller if we are using GQA / MQA
@@ -574,14 +578,14 @@ class ParallelSelfAttention(nn.Module):
                 output_size=neox_args.hidden_size + 2 * self.kv_hidden_size,
                 gather_output=False,
                 init_method=init_method,
-                bias=neox_args.use_bias_in_attn_linear,
+                bias=qkv_bias,
             )
 
         self.norm_factor, coeff = _get_attention_scaling(
             hidden_size_per_attention_head=self.hidden_size_per_attention_head,
             layer_number=self.layer_number,
             apply_query_key_layer_scaling=self.apply_query_key_layer_scaling,
-            use_mup=neox_args.use_mup,
+            mup=neox_args.parameterization != "sp",
             mup_attn_temp=neox_args.mup_attn_temp,
         )
 
@@ -655,6 +659,11 @@ class ParallelSelfAttention(nn.Module):
                     flash_attn_func as flash_attn_unpadded_unpacked_func_triton,
                 )
 
+                if self.rotary_emb is not None:
+                    from flash_attn.layers.rotary import apply_rotary_emb
+
+                    self.flash_apply_rotary_fn = apply_rotary_emb
+
                 self.flash_triton_fn = flash_attn_unpadded_unpacked_func_triton
                 self.flash_qkv_fn = flash_attn_func
                 self.flash_varlen_qkv_fn = flash_attn_varlen_func
@@ -686,7 +695,7 @@ class ParallelSelfAttention(nn.Module):
             init_method=output_layer_init_method,
             skip_bias_add=True,
             parallel_output=parallel_output,
-            bias=neox_args.use_bias_in_attn_linear,
+            bias=dense_bias,
         )
 
     def attention(
@@ -714,7 +723,7 @@ class ParallelSelfAttention(nn.Module):
             output_size[2],
             output_size[3],
             dtype=query_layer.dtype,
-            device=torch.cuda.current_device(),
+            device=query_layer.device,
         )
 
         # Raw attention scores. [b * np, sq, sk]
@@ -789,7 +798,61 @@ class ParallelSelfAttention(nn.Module):
         context_layer = context_layer.view(*output_size)
         return context_layer
 
-    def flash_attention(self, query_layer, key_layer, value_layer):
+    def _flash_attention_kwargs(self, device):
+        extra_kwargs = (
+            {"window_size": (self.sliding_window_width, -1)}
+            if self.sliding_window_width is not None
+            else {}
+        )
+        if self.pos_emb == "alibi":
+            extra_kwargs["alibi_slopes"] = self.alibi_embed.slopes.to(
+                device=device, dtype=torch.float32
+            )
+        return extra_kwargs
+
+    def _flash_attention_packed(
+        self,
+        query_layer,
+        key_layer,
+        value_layer,
+        cu_seqlens,
+        max_seqlen,
+    ):
+        query_layer = query_layer.squeeze(1).contiguous()
+        key_layer = key_layer.squeeze(1).contiguous()
+        value_layer = value_layer.squeeze(1).contiguous()
+        output = self.flash_varlen_qkv_fn(
+            query_layer,
+            key_layer,
+            value_layer,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            dropout_p=self.dropout_p if self.training else 0.0,
+            softmax_scale=None,
+            causal=True,
+            **self._flash_attention_kwargs(query_layer.device),
+        )
+        return output.transpose(0, 1).unsqueeze(0)
+
+    def flash_attention(
+        self,
+        query_layer,
+        key_layer,
+        value_layer,
+        cu_seqlens=None,
+        max_seqlen=None,
+    ):
+        if cu_seqlens is not None:
+            return self._flash_attention_packed(
+                query_layer,
+                key_layer,
+                value_layer,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
+
         # [b, np, sq, sk]
         output_size = (
             query_layer.size(1),
@@ -817,15 +880,7 @@ class ParallelSelfAttention(nn.Module):
             # if we use Sliding Window Attention / AliBi.
             # Flash attn defaults to (-1,-1), or
             # does not have this kwarg prior to v2.3.0
-            extra_kwargs = (
-                {"window_size": (self.sliding_window_width, -1)}
-                if self.sliding_window_width is not None
-                else {}
-            )
-            if self.pos_emb == "alibi":
-                extra_kwargs["alibi_slopes"] = self.alibi_embed.slopes.to(
-                    query_layer.device
-                ).to(torch.float32)
+            extra_kwargs = self._flash_attention_kwargs(query_layer.device)
 
             if not self.training:
                 batch_size = output_size[0]
@@ -1045,7 +1100,21 @@ class ParallelSelfAttention(nn.Module):
 
         return query_layer, key_layer, value_layer
 
-    def forward(self, hidden_states, attention_mask, layer_past=None):
+    def forward(
+        self,
+        hidden_states,
+        attention_mask,
+        layer_past=None,
+        *,
+        cu_seqlens=None,
+        num_documents=None,
+        max_seqlen=None,
+    ):
+        is_packed = cu_seqlens is not None
+        if is_packed:
+            assert not self.use_cache, "packed sequences do not support use_cache"
+            cu_seqlens = cu_seqlens[: int(num_documents.item()) + 1]
+            max_seqlen = int(max_seqlen.item())
 
         # hidden_states: [sq, b, h]
 
@@ -1094,25 +1163,42 @@ class ParallelSelfAttention(nn.Module):
                 # full rotary
                 query_rot, key_rot = query_layer, key_layer
 
-            seq_len = key_layer.shape[0]
-            offset = 0
-            if exists(layer_past) and layer_past.numel() > 0:
-                offset = layer_past[0].shape[0]
-                seq_len += offset
-            cos, sin = self.rotary_emb(value_layer, seq_len=seq_len)
-            if self.rope_fusion:
+            if is_packed:
+                # Rotary positions restart at every document boundary in cu_seqlens.
+                cos, sin = self.rotary_emb(value_layer, seq_len=max_seqlen)
+                rotary_dim = cos.size(-1)
+                flash_cos = cos[:, 0, 0, : rotary_dim // 2].contiguous()
+                flash_sin = sin[:, 0, 0, : rotary_dim // 2].contiguous()
                 query_layer, key_layer = (
-                    fused_apply_rotary_pos_emb_cached(rot, cos, sin)
-                    for rot in [query_rot, key_rot]
+                    self.flash_apply_rotary_fn(
+                        rot.squeeze(1).contiguous(),
+                        flash_cos,
+                        flash_sin,
+                        cu_seqlens=cu_seqlens,
+                        max_seqlen=max_seqlen,
+                    ).unsqueeze(1)
+                    for rot in (query_rot, key_rot)
                 )
             else:
-                if self.bf16:
-                    apply_rotary_fn = apply_rotary_pos_emb_torch
+                seq_len = key_layer.shape[0]
+                offset = 0
+                if exists(layer_past) and layer_past.numel() > 0:
+                    offset = layer_past[0].shape[0]
+                    seq_len += offset
+                cos, sin = self.rotary_emb(value_layer, seq_len=seq_len)
+                if self.rope_fusion:
+                    query_layer, key_layer = (
+                        fused_apply_rotary_pos_emb_cached(rot, cos, sin)
+                        for rot in [query_rot, key_rot]
+                    )
                 else:
-                    apply_rotary_fn = apply_rotary_pos_emb
-                query_layer, key_layer = apply_rotary_fn(
-                    query_rot, key_rot, cos, sin, offset=offset
-                )
+                    if self.bf16:
+                        apply_rotary_fn = apply_rotary_pos_emb_torch
+                    else:
+                        apply_rotary_fn = apply_rotary_pos_emb
+                    query_layer, key_layer = apply_rotary_fn(
+                        query_rot, key_rot, cos, sin, offset=offset
+                    )
 
             if exists(self.rotary_ndims):
                 query_layer = torch.cat((query_layer, query_pass), dim=-1)
@@ -1133,7 +1219,13 @@ class ParallelSelfAttention(nn.Module):
             present = torch.stack((key_layer, value_layer))
 
         if self.use_flash_attention:
-            context_layer = self.flash_attention(query_layer, key_layer, value_layer)
+            context_layer = self.flash_attention(
+                query_layer,
+                key_layer,
+                value_layer,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
         elif not self.sparse:
             context_layer = self.attention(
                 query_layer, key_layer, value_layer, layer_past, attention_mask
@@ -1162,6 +1254,12 @@ class ParallelSelfAttention(nn.Module):
             output = [output, present]
 
         return output, bias
+
+
+def _scale_branch(output, bias, multiplier):
+    if multiplier == 1.0:
+        return output, bias
+    return output * multiplier, None if bias is None else bias * multiplier
 
 
 class ParallelTransformerLayer(nn.Module):
@@ -1197,6 +1295,7 @@ class ParallelTransformerLayer(nn.Module):
         self.bias_dropout_fusion = neox_args.bias_dropout_fusion
         self.gpt_j_residual = neox_args.gpt_j_residual
         self.gpt_j_tied = neox_args.gpt_j_tied
+        self.residual_multiplier = residual_multiplier(neox_args)
         self.activation = neox_args.activation
         self.num_experts = (
             neox_args.moe_num_experts
@@ -1301,7 +1400,16 @@ class ParallelTransformerLayer(nn.Module):
             fn = get_bias_dropout_add(self.training)
         return fn
 
-    def forward(self, x, attention_mask, layer_past=None):
+    def forward(
+        self,
+        x,
+        attention_mask,
+        layer_past=None,
+        *,
+        cu_seqlens=None,
+        num_documents=None,
+        max_seqlen=None,
+    ):
         layer_past = layer_past if layer_past is not None else self.layer_past
         bias_dropout_fn = self._get_bias_dropout()
 
@@ -1343,11 +1451,19 @@ class ParallelTransformerLayer(nn.Module):
 
                 # attention operator
                 attention_output, attention_bias = self.attention(
-                    x1, attention_mask, layer_past=layer_past
+                    x1,
+                    attention_mask,
+                    layer_past=layer_past,
+                    cu_seqlens=cu_seqlens,
+                    num_documents=num_documents,
+                    max_seqlen=max_seqlen,
                 )
                 if self.use_cache:
                     attention_output, presents = attention_output
                     self.layer_past = presents
+                attention_output, attention_bias = _scale_branch(
+                    attention_output, attention_bias, self.residual_multiplier
+                )
 
                 if attention_bias is not None:
                     with torch.enable_grad() if not self.eval else nullcontext():
@@ -1357,9 +1473,16 @@ class ParallelTransformerLayer(nn.Module):
                             residual=None,
                             prob=self.hidden_dropout,
                         )
+                else:
+                    attention_output = F.dropout(
+                        attention_output, p=self.hidden_dropout, training=self.training
+                    )
 
                 # mlp operator
                 mlp_output, mlp_bias = self.mlp(x2)
+                mlp_output, mlp_bias = _scale_branch(
+                    mlp_output, mlp_bias, self.residual_multiplier
+                )
                 if mlp_bias is not None:
                     with torch.enable_grad() if not self.eval else nullcontext():
                         output = bias_dropout_fn(
@@ -1369,7 +1492,9 @@ class ParallelTransformerLayer(nn.Module):
                             prob=self.hidden_dropout,
                         )
                 else:
-                    output = mlp_output
+                    output = attention_output + F.dropout(
+                        mlp_output, p=self.hidden_dropout, training=self.training
+                    )
 
                 # output = (x + attn(ln(x)) + mlp(ln(x))
                 output = residual + self.reduce(output)
@@ -1382,12 +1507,20 @@ class ParallelTransformerLayer(nn.Module):
 
                 # x = x + attn(ln1(x))
                 attention_output, attention_bias = self.attention(
-                    self.input_layernorm(x), attention_mask, layer_past=layer_past
+                    self.input_layernorm(x),
+                    attention_mask,
+                    layer_past=layer_past,
+                    cu_seqlens=cu_seqlens,
+                    num_documents=num_documents,
+                    max_seqlen=max_seqlen,
                 )
 
                 if self.use_cache:
                     attention_output, presents = attention_output
                     self.layer_past = presents
+                attention_output, attention_bias = _scale_branch(
+                    attention_output, attention_bias, self.residual_multiplier
+                )
                 with torch.enable_grad() if not self.eval else nullcontext():
                     if attention_bias is not None:
                         # Use special bias_dropout_fn if we have a bias term from the above attention layer
@@ -1419,6 +1552,9 @@ class ParallelTransformerLayer(nn.Module):
 
                 # call signatures of both dense and MoE are the same
                 mlp_output, mlp_bias = self.mlp(layernorm_output)
+                mlp_output, mlp_bias = _scale_branch(
+                    mlp_output, mlp_bias, self.residual_multiplier
+                )
 
                 with torch.enable_grad() if not self.eval else nullcontext():
                     if mlp_bias == None or (self.num_experts > 1):
@@ -1440,12 +1576,16 @@ class ParallelTransformerLayerPipe(ParallelTransformerLayer):
     """Extends ParallelTransformerLayer to forward attention_mask through the pipeline."""
 
     def forward(self, args):
-        assert (
-            len(args) == 2
-        ), "ParallelTransformerLayerPipe expects 2 arguments - hidden_states and attention_mask"
-        hidden_states, attention_mask = args
-        # we are returning just [hidden_states, mask]
-        return super().forward(hidden_states, attention_mask), attention_mask
+        hidden_states, *packed_metadata, attention_mask = args
+        cu_seqlens, num_documents, max_seqlen = packed_metadata or (None, None, None)
+        output = super().forward(
+            hidden_states,
+            attention_mask,
+            cu_seqlens=cu_seqlens,
+            num_documents=num_documents,
+            max_seqlen=max_seqlen,
+        )
+        return (output, *packed_metadata, attention_mask)
 
 
 class ParallelLinearPipe(ParallelLinear):

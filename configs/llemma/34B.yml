@@ -6,8 +6,8 @@
   # model settings
   "num_layers": 48,
   "hidden_size": 8192,
+  "intermediate_size": 65536,
   "num_attention_heads": 64,
-  "attention_type": "groupedquery",
   "num_kv_heads": 8,
   # NB: These rotary embedding and sequence length parameters
   # May differ from CodeLlama configs. They match what we used for
@@ -30,6 +30,7 @@
   "bias_gelu_fusion": false,
   "use_bias_in_norms": false,
   "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
   "activation": "swiglu",
   "mlp_multiple_of": 256,
 
@@ -92,6 +93,7 @@
   "wall_clock_breakdown": true,
 
   "tokenizer_type": "SPMTokenizer",
+  "tokenizer_eod_token": "</s>",
   #"vocab-file": # use 'tokenizer.model' from Meta CodeLlama download
 
   # "load": "" # set to same as "save" to resume from intermediate finetuning step

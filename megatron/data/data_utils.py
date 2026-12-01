@@ -28,6 +28,39 @@ from megatron.data.online_dataset import OnlineDataset
 from megatron.data.samplers import DistributedBatchSampler
 
 
+def is_eval_iter(neox_args, iteration):
+    """Return whether validation is scheduled at ``iteration``."""
+    extra_eval_iters = neox_args.extra_eval_iters
+    if extra_eval_iters and iteration in extra_eval_iters:
+        return True
+
+    eval_interval = neox_args.eval_interval
+    return bool(
+        iteration > 0
+        and eval_interval
+        and eval_interval > 0
+        and iteration % eval_interval == 0
+    )
+
+
+def get_num_eval_events(neox_args, max_iteration):
+    """Count unique scheduled validation events through ``max_iteration``."""
+    eval_iterations = set()
+    eval_interval = neox_args.eval_interval
+    if eval_interval and eval_interval > 0:
+        eval_iterations.update(range(eval_interval, max_iteration + 1, eval_interval))
+
+    extra_eval_iters = neox_args.extra_eval_iters
+    if extra_eval_iters:
+        eval_iterations.update(
+            iteration
+            for iteration in extra_eval_iters
+            if 0 <= iteration <= max_iteration
+        )
+
+    return len(eval_iterations)
+
+
 def make_data_loader(dataset, neox_args):
     """Build dataloader given an input dataset."""
     if dataset is None:
@@ -73,6 +106,7 @@ def build_the_dataset(
     neg_label_prefix=None,
     precompute_model_name=None,
     reward_prefix=None,
+    inter_document_attention_masking=False,
     preserve_data_order=False,
 ):
     """Build train/valid/test datasets."""
@@ -153,6 +187,7 @@ def build_the_dataset(
             label_dataset=label_dataset,
             reward_dataset=reward_dataset,
             ref_dataset=precompute_indexed_dataset,
+            inter_document_attention_masking=inter_document_attention_masking,
             preserve_data_order=preserve_data_order,
         )
     elif dataset_impl == "pairwise":
@@ -188,6 +223,7 @@ def build_train_valid_test_datasets(
     seq_length,
     seed,
     skip_warmup,
+    inter_document_attention_masking=False,
     preserve_data_order=False,
 ):
     """Build train, valid, and test datasets."""
@@ -232,6 +268,7 @@ def build_train_valid_test_datasets(
                 pack_impl=pack_impl,
                 allow_chopped=allow_chopped,
                 use_shared_fs=use_shared_fs,
+                inter_document_attention_masking=inter_document_attention_masking,
                 preserve_data_order=preserve_data_order and index == 0,
             )
         return dataset
@@ -417,6 +454,9 @@ def build_weighted_datasets(
                     neg_label_prefix=neg_train_label_path,
                     precompute_model_name=neox_args.precompute_model_name,
                     reward_prefix=train_reward_path,
+                    inter_document_attention_masking=(
+                        neox_args.inter_document_attention_masking
+                    ),
                     preserve_data_order=neox_args.preserve_data_order,
                 )
             )
@@ -443,6 +483,9 @@ def build_weighted_datasets(
                     neg_label_prefix=neg_valid_label_path,
                     precompute_model_name=neox_args.precompute_model_name,
                     reward_prefix=valid_reward_path,
+                    inter_document_attention_masking=(
+                        neox_args.inter_document_attention_masking
+                    ),
                 )
             )
 
@@ -468,6 +511,9 @@ def build_weighted_datasets(
                     neg_label_prefix=neg_test_label_path,
                     precompute_model_name=neox_args.precompute_model_name,
                     reward_prefix=test_reward_path,
+                    inter_document_attention_masking=(
+                        neox_args.inter_document_attention_masking
+                    ),
                 )
             )
     return train_datasets, valid_datasets, test_datasets
@@ -592,7 +638,9 @@ def build_train_valid_test_data_loaders(neox_args):
     ):
         # Can skip most of the work...
         train_iters = neox_args.train_iters
-        eval_iters = (train_iters // neox_args.eval_interval + 1) * neox_args.eval_iters
+        eval_iters = (
+            get_num_eval_events(neox_args, train_iters) + 1
+        ) * neox_args.eval_iters
         test_iters = neox_args.eval_iters
         # Build datasets...
         print(
@@ -639,7 +687,7 @@ def build_train_valid_test_data_loaders(neox_args):
         if neox_args.train_iters is not None:
             train_iters = neox_args.train_iters
             eval_iters = (
-                train_iters // neox_args.eval_interval + 1
+                get_num_eval_events(neox_args, train_iters) + 1
             ) * neox_args.eval_iters
             test_iters = neox_args.eval_iters
             train_val_test_num_samples = [
@@ -762,6 +810,9 @@ def build_train_valid_test_data_loaders(neox_args):
                 skip_warmup=(not neox_args.mmap_warmup),
                 pack_impl=neox_args.pack_impl,
                 allow_chopped=neox_args.allow_chopped,
+                inter_document_attention_masking=(
+                    neox_args.inter_document_attention_masking
+                ),
                 preserve_data_order=neox_args.preserve_data_order,
             )
 
@@ -857,11 +908,17 @@ def shift_and_wrap_data_loaders(neox_args, data_loaders, loop=True):
                 train_dataloader.batch_sampler.start_iter
             )
         )
+    completed_eval_events = (
+        get_num_eval_events(neox_args, neox_args.iteration)
+        if neox_args.iteration > 0
+        else 0
+    )
+    start_iter_val = (
+        completed_eval_events
+        * neox_args.eval_iters
+        * neox_args.gradient_accumulation_steps
+    )
     if valid_dataloader is not None:
-        start_iter_val = (
-            (neox_args.iteration * neox_args.gradient_accumulation_steps)
-            // neox_args.eval_interval
-        ) * neox_args.eval_iters
         valid_dataloader.batch_sampler.start_iter = start_iter_val % len(
             valid_dataloader
         )
@@ -873,10 +930,6 @@ def shift_and_wrap_data_loaders(neox_args, data_loaders, loop=True):
     for name, dataloader in valid_separate_dataloaders.items():
         if dataloader is None:
             continue
-        start_iter_val = (
-            (neox_args.iteration * neox_args.gradient_accumulation_steps)
-            // neox_args.eval_interval
-        ) * neox_args.eval_iters
         dataloader.batch_sampler.start_iter = start_iter_val % len(dataloader)
         print_rank_0(
             "setting validation data start iteration for {} to {}".format(

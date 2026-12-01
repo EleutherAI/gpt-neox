@@ -22,7 +22,7 @@ import copy
 import torch
 import argparse
 import warnings
-from pkg_resources import packaging
+import packaging.version
 from importlib.metadata import version
 
 from dataclasses import dataclass
@@ -34,6 +34,7 @@ try:
 except ImportError:
     from typing_extensions import Literal, Union, get_origin
 from deepspeed.launcher.runner import DLTS_HOSTFILE
+from deepspeed.utils import logger as ds_logger
 from megatron.logging import Tee
 from megatron.tokenizer import build_tokenizer
 from megatron.utils import obtain_resource_pool, expand_attention_types
@@ -56,6 +57,7 @@ from .neox_args import (
     NeoXArgsOptimizer,
     NeoXArgsLRScheduler,
     ATTENTION_TYPE_CHOICES,
+    normalize_attention_bias,
 )
 
 ### ANSI escape codes ###
@@ -86,6 +88,82 @@ ZERO_DEFAULTS = {
     "contiguous_gradients": False,
 }
 
+# Deep(er)Speed mixed-precision defaults. Supplying the complete FP16 set is
+# intentional: DeepSpeed only materializes its dynamic-loss-scaling dictionary
+# when at least one of these options is present, and its optimizer wrappers have
+# inconsistent fallback values when that dictionary is absent.
+FP16_DEFAULTS = {
+    "enabled": True,
+    "auto_cast": False,
+    "loss_scale": 0,
+    "initial_scale_power": 16,
+    "loss_scale_window": 1000,
+    "hysteresis": 2,
+    "consecutive_hysteresis": False,
+    "min_loss_scale": 1,
+    "fp16_master_weights_and_grads": False,
+}
+BF16_DEFAULTS = {
+    "enabled": True,
+    "immediate_grad_update": False,
+}
+
+
+def _resolve_precision(precision, config):
+    """Validate DeepSpeed precision options and enable the selected mode."""
+    if isinstance(precision, str):
+        precision = precision.lower()
+    if precision not in (None, "fp16", "bfloat16", "fp32"):
+        raise ValueError(
+            f"Unsupported precision {precision!r}. Use fp16, bfloat16 or fp32."
+        )
+
+    # DeeperSpeed also accepts the older spelling inside its config.
+    if "bfloat16" in config:
+        if "bf16" in config:
+            raise ValueError(
+                "Specify BF16 options only once using 'bf16' or 'bfloat16'."
+            )
+        config["bf16"] = config.pop("bfloat16")
+
+    for key, mode, defaults in (
+        ("fp16", "fp16", FP16_DEFAULTS),
+        ("bf16", "bfloat16", BF16_DEFAULTS),
+    ):
+        if key not in config:
+            continue
+        options = config[key]
+        if not isinstance(options, dict):
+            raise TypeError(f"{key} must be a dictionary")
+        unsupported = sorted(
+            f"{key}.{name}" for name in options if name not in defaults
+        )
+        if unsupported:
+            if key == "fp16" and ("type" in options or "fp16" in options):
+                raise ValueError(
+                    f"Unsupported legacy FP16 configuration: {', '.join(unsupported)}. "
+                    "Remove the legacy keys for FP16. For BF16 replace the fp16 "
+                    "section with top-level 'precision: bfloat16'."
+                )
+            raise ValueError(
+                f"Unsupported {key.upper()} configuration option(s): {', '.join(unsupported)}. "
+                f"Select {mode} with top-level 'precision' or '{key}.enabled'."
+            )
+        if "enabled" in options and not isinstance(options["enabled"], bool):
+            raise TypeError(f"{key}.enabled must be a boolean")
+        if options.get("enabled"):
+            if precision is not None and precision != mode:
+                raise ValueError(
+                    f"{key}.enabled conflicts with precision {precision!r}"
+                )
+            precision = mode
+
+    if precision in ("fp16", "bfloat16"):
+        key = "fp16" if precision == "fp16" else "bf16"
+        config[key] = {**config.get(key, {}), "enabled": True}
+    return precision or "fp32"
+
+
 # NeoX optimizer defaults
 OPT_DEFAULT = "Adam"
 OPT_PARAMS_DEFAULTS = {
@@ -108,7 +186,21 @@ AUTOTUNING_ARGS = (
 )
 
 # deprecated config key -> its replacement (None if it has none)
-DEPRECATED_ARGS = {"clip_grad": "gradient_clipping", "sparse_attention": None}
+DEPRECATED_ARGS = {
+    "clip_grad": "gradient_clipping",
+    "sparse_attention": None,
+    "deepscale": None,
+    "use_mup": None,
+    "save_base_shapes": None,
+    "base_shapes_file": None,
+    "mup_width_scale": None,
+    "mup_init_scale": None,
+}
+
+MUP_ARGS_REMOVED = (
+    "μP no longer uses the mup package or base shapes files. "
+    "Set parameterization: mup and mup_base_hidden_size instead."
+)
 
 
 def _validate_qk_norm_args(
@@ -337,9 +429,13 @@ class NeoXArgs(*BASE_CLASSES):
                 continue
             value = config.pop(old)
             if new is None:
+                hint = (
+                    MUP_ARGS_REMOVED
+                    if "mup" in old or "base_shapes" in old
+                    else "delete it from your config."
+                )
                 raise ValueError(
-                    f"Configuration option '{old}' has been removed; "
-                    f"delete it from your config."
+                    f"Configuration option '{old}' has been removed; {hint}"
                 )
             if new in config:
                 raise ValueError(
@@ -592,7 +688,8 @@ class NeoXArgs(*BASE_CLASSES):
 
             neox_args.wandb_group += "_" + wandb.util.generate_id()
 
-        neox_args.print()
+        if not neox_args.quiet:
+            neox_args.print()
 
         return neox_args
 
@@ -675,7 +772,7 @@ class NeoXArgs(*BASE_CLASSES):
             # Check to make sure the key is not already changed from defaults, and raise an exception if it is
             # This is to prevent users from accidentally writing arguments both in deepspeed_extra_args and in the base level
             # of the configuration file
-            if hasattr(neox_args, key):
+            if key in neox_args:
                 raise ValueError(
                     f"Key {key} is already specified elsewhere. Reading in a different value from the 'deepspeed_extra_args' option in the configuration file will cause undefined behavior."
                 )
@@ -793,6 +890,11 @@ class NeoXArgs(*BASE_CLASSES):
         config = self.get_parent_class_value_dict_extra_ds(
             NeoXArgsDeepspeedConfig, only_non_defaults=True
         )
+        precision = _resolve_precision(self.precision, config)
+        if precision == "fp16":
+            config["fp16"] = {**FP16_DEFAULTS, **config["fp16"]}
+        elif precision == "bfloat16":
+            config["bf16"] = {**BF16_DEFAULTS, **config["bf16"]}
         return config
 
     @property
@@ -892,6 +994,8 @@ class NeoXArgs(*BASE_CLASSES):
         """
         enable Tee logs based on the configured logdir
         """
+        if self.quiet:
+            ds_logger.setLevel(logging.WARNING)
         if self.log_dir:
             os.makedirs(self.log_dir, exist_ok=True)
             hostname = gethostname()
@@ -1106,40 +1210,23 @@ class NeoXArgs(*BASE_CLASSES):
             }
         )
 
-        # derive precision
-        if self.fp16 and self.fp16.get("enabled", False):
-            if self.precision is None:
-                self.update_value("precision", "fp16")
-            else:
-                fp16_conflict = "DeepSpeed fp16 field was set but precision conflicts"
-                assert self.precision == "fp16", fp16_conflict
+        # Keep one copy of each precision section when serializing to workers.
+        # Both NeoX and DeepSpeed must select the same model dtype.
+        config = self.get_parent_class_value_dict_extra_ds(
+            NeoXArgsDeepspeedConfig, only_non_defaults=True
+        )
+        self.precision = _resolve_precision(self.precision, config)
+        self.fp16 = config.get("fp16")
+        self.bf16 = config.get("bf16")
+        if self.deepspeed_extra_args is not None:
+            self.deepspeed_extra_args = {
+                key: value
+                for key, value in self.deepspeed_extra_args.items()
+                if key not in ("fp16", "bf16", "bfloat16")
+            }
 
-        if self.bf16 and self.bf16.get("enabled", False):
-            if self.precision is None:
-                self.update_value("precision", "bfloat16")
-            else:
-                bf16_conflict = "DeepSpeed bf16 field was set but precision conflicts"
-                assert self.precision == "bfloat16", bf16_conflict
-
-        if self.precision == "fp16":
-            if isinstance(self.fp16, dict) and len(self.fp16) > 0:
-                fp16_args = copy.deepcopy(self.fp16)
-                fp16_args["enabled"] = True
-            else:
-                fp16_args = {"type": "fp16", "enabled": True}
-            self.update_value("fp16", fp16_args)
-        elif self.precision == "bfloat16":
-            if not self.bf16:
-                bf_config = {"bf16": {"enabled": True}}
-                # dt_config = {"grad_accum_dtype": "fp32"}
-                if self.deepspeed_extra_args is None:
-                    self.update_value("deepspeed_extra_args", bf_config)
-                else:
-                    extra_args = copy.deepcopy(self.deepspeed_extra_args)
-                    extra_args.update(bf_config)
-                    self.update_value("deepspeed_extra_args", extra_args)
-
-            zero_stage = self.zero_optimization["stage"]
+        if self.precision == "bfloat16":
+            zero_stage = (self.zero_optimization or ZERO_DEFAULTS)["stage"]
             if self.data_types is None:
                 fp32_grad_accum = False
             else:
@@ -1150,8 +1237,6 @@ class NeoXArgs(*BASE_CLASSES):
                 logging.warn(
                     "Outstanding DeepSpeed issue means that pp>0, zero1, and bf16 will break without fp32 grads"
                 )
-        else:
-            self.update_value("precision", "fp32")
 
         # zero optimization
         if self.zero_optimization is None:
@@ -1205,9 +1290,6 @@ class NeoXArgs(*BASE_CLASSES):
                 },
             }
 
-        # Fp16 loss scaling.
-        self.update_value("dynamic_loss_scale", self.loss_scale is None)
-
         # Update 'is pipe parallel' flag
         # if we set pipe_parallel_size to 0, GPT2ModelPipe.to_sequential() is called, and we run training with
         # the sequential model without the PipelineModule wrapper to avoid the overhead it incurs
@@ -1218,6 +1300,21 @@ class NeoXArgs(*BASE_CLASSES):
             assert (
                 self.zero_optimization["stage"] < 2
             ), "MoE is not compatible with zero stages 2 and 3"
+
+            if self.moe_router_type == "topk":
+                logging.warning(
+                    self.__class__.__name__
+                    + ".calculate_derived() "
+                    + "moe_router_type 'topk' does not apply a load balancing loss "
+                    "and is only intended for inference/eval. Training with it can "
+                    "silently produce a poorly balanced (misconfigured) MoE model. "
+                    "Use moe_router_type 'sinkhorn' for training."
+                )
+
+        self.update_value(
+            "use_bias_in_attn_linear",
+            normalize_attention_bias(self.use_bias_in_attn_linear),
+        )
 
         # Attention config
         if self.attention_config is None:
@@ -1252,6 +1349,48 @@ class NeoXArgs(*BASE_CLASSES):
             assert (
                 self.hidden_dropout == 0.0
             ), "RWKV does not yet have dropout implemented"
+
+        if self.te_mha or self.te_fp8_mha:
+            assert self.pos_emb in (
+                "rotary",
+                "learned",
+                "sinusoidal",
+                "none",
+            ), f"te_mha does not support pos_emb {self.pos_emb}"
+
+        if self.inter_document_attention_masking:
+            assert (
+                self.dataset_impl == "gpt2" and self.train_impl == "normal"
+            ), "inter_document_attention_masking requires dataset_impl gpt2 and train_impl normal"
+            assert not (self.soft_prompt_tuning or {}).get(
+                "enabled", False
+            ), "inter_document_attention_masking does not support soft_prompt_tuning"
+            assert (
+                not self.curriculum_learning
+            ), "inter_document_attention_masking does not support curriculum_learning"
+            assert (
+                not self.sequence_parallel
+            ), "inter_document_attention_masking does not support sequence_parallel"
+            assert (
+                not self.te_fp8_mha
+            ), "inter_document_attention_masking does not support te_fp8_mha"
+            assert self.pos_emb in (
+                "learned",
+                "rotary",
+                "alibi",
+                "none",
+            ), f"inter_document_attention_masking does not support pos_emb {self.pos_emb}"
+            if self.te_mha:
+                assert set(self.attention_config) <= {"global", "flash"}
+                assert packaging.version.Version(
+                    version("transformer-engine")
+                ) >= packaging.version.Version(
+                    "1.12.0"
+                ), "inter_document_attention_masking requires Transformer Engine >= 1.12.0"
+            else:
+                assert set(self.attention_config) == {
+                    "flash"
+                }, "inter_document_attention_masking requires flash attention in every layer"
 
         # Sparsity config
         if self.sparsity_config is None:
@@ -1338,6 +1477,51 @@ class NeoXArgs(*BASE_CLASSES):
                     defined_properties[item] = source_class.__name__
         return True
 
+    def _validate_parameterization(self):
+        name = self.parameterization
+        if self.mup_base_hidden_size is None:
+            raise ValueError(f"parameterization: {name} requires mup_base_hidden_size")
+        if name == "completep" and self.mup_base_num_layers is None:
+            raise ValueError("parameterization: completep requires mup_base_num_layers")
+        if not 0.5 <= self.completep_alpha <= 1.0:
+            raise ValueError("completep_alpha must be between 0.5 and 1")
+        for temp in ("mup_attn_temp", "mup_output_temp"):
+            if getattr(self, temp) <= 0:
+                raise ValueError(f"{temp} must be greater than zero")
+        if self.optimizer_type.lower() not in ("adam", "lion"):
+            raise ValueError(
+                f"parameterization: {name} supports the adam and lion optimizers"
+            )
+        unsupported_inits = {
+            "orthogonal",
+            "scaled_orthogonal",
+            "xavier_uniform",
+            "xavier_normal",
+            "fan_in",
+        }
+        for init in (self.init_method, self.output_layer_init_method):
+            if init in unsupported_inits:
+                raise ValueError(
+                    f"parameterization: {name} does not support {init} init"
+                )
+        if (
+            name == "completep"
+            and self.output_layer_init_method == "layer_scaled_normal"
+        ):
+            raise ValueError("completep does not support layer_scaled_normal init")
+        if self.moe_num_experts > 1:
+            raise ValueError(f"parameterization: {name} does not support MoE")
+        if self.te_mha or self.te_fp8_mha:
+            raise ValueError(
+                f"parameterization: {name} does not support Transformer Engine attention"
+            )
+        unsupported_attention = sorted(set(self.attention_config) - {"global"})
+        if unsupported_attention:
+            raise ValueError(
+                f"parameterization: {name} supports global attention only. "
+                "Unsupported attention types: " + ", ".join(unsupported_attention)
+            )
+
     def validate_values(self):
         # the current codebase assumes running with deepspeed only
         if not self.deepspeed:
@@ -1407,37 +1591,8 @@ class NeoXArgs(*BASE_CLASSES):
                 raise ValueError(error_message)
                 return False
 
-        if self.use_mup:
-            for name in ("mup_attn_temp", "mup_output_temp"):
-                if getattr(self, name) <= 0:
-                    raise ValueError(
-                        f"{name} must be greater than zero when use_mup is enabled"
-                    )
-
-            if self.te_mha or self.te_fp8_mha:
-                raise ValueError(
-                    "μP attention scaling does not support Transformer Engine "
-                    "attention"
-                )
-
-            attention_types = set(self.attention_config)
-            unsupported_attention_types = sorted(
-                attention_types
-                & {
-                    "local",
-                    "sparse_fixed",
-                    "sparse_variable",
-                    "bigbird",
-                    "bslongformer",
-                    "flash",
-                }
-            )
-            if unsupported_attention_types:
-                raise ValueError(
-                    "μP attention scaling supports global attention only. "
-                    "Unsupported attention types: "
-                    + ", ".join(unsupported_attention_types)
-                )
+        if self.parameterization != "sp":
+            self._validate_parameterization()
 
         # Checks.
         if self.hidden_size % self.num_attention_heads != 0 and not (
@@ -1452,9 +1607,12 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(error_message)
             return False
 
-        # mup scaling is implemented for ParallelSelfAttention only.
-        if self.use_mup and {"gmlp", "amlp"} & set(self.attention_config):
-            raise ValueError("use_mup does not support gmlp or amlp attention.")
+        if self.use_bias_in_attn_linear == "qkv" and (self.te_mha or self.te_fp8_mha):
+            raise ValueError(
+                "`use_bias_in_attn_linear='qkv'` is not supported with `te_mha`/"
+                "`te_fp8_mha`: Transformer Engine's MultiheadAttention has a single "
+                "`bias` flag for both the Q/K/V and output projections."
+            )
 
         _validate_qk_norm_args(
             use_qk_norm=self.use_qk_norm,
@@ -1625,6 +1783,26 @@ class NeoXArgs(*BASE_CLASSES):
                     "explicit validation dataset paths."
                 )
 
+        if (
+            self.activation == "gelu"
+            and self.bias_gelu_fusion
+            and not self.use_bias_in_mlp
+        ):
+            raise ValueError(
+                "bias_gelu_fusion=True requires use_bias_in_mlp=True for GELU. "
+                "Set bias_gelu_fusion=False to use GELU without an MLP bias."
+            )
+
+        norms = {self.norm}
+        if self.use_qk_norm:
+            norms.add(self.qk_norm or self.norm)
+        if not self.use_bias_in_norms and (
+            "te_layernorm" in norms or ("layernorm" in norms and self.layernorm_fusion)
+        ):
+            raise ValueError(
+                "use_bias_in_norms=False requires layernorm with layernorm_fusion=False"
+            )
+
         return True
 
     def validate_types(self):
@@ -1724,7 +1902,7 @@ class NeoXArgs(*BASE_CLASSES):
                     )
                     return False
 
-        for field_name in ["fp16", "amp", "flops_profiler"]:
+        for field_name in ["fp16", "bf16", "amp", "flops_profiler"]:
             value = getattr(self, field_name)
             if isinstance(value, dict):
                 if not "enabled" in value:

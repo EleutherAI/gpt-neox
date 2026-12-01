@@ -840,7 +840,7 @@ def _generate_prompts(neox_args, model, eos_token_id, stream, text):
     # generate completions
     generated_texts = []
     while True:
-
+        model.module.clear_cache()  # clear kv cache between prompts
         start_time = time.time()
         # Tokenize text, and check whether we should terminate process
         terminate_runs = 0

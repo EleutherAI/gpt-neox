@@ -30,7 +30,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from tests.common import DistributedTest, model_setup, parametrize
+from tests.common import DistributedTest, binary, model_setup, parametrize
 
 PARAMS_TO_TEST = {
     "pipe_parallel_size,model_parallel_size,world_size": [
@@ -47,29 +47,8 @@ PARAMS_TO_TEST = {
         [0.5, 0.5, 0, 0.1, 0.4, 0.9, 0.001, 0.001],
     ],
     "prompt": ["", "hello world"],
-    "fp16,fp32_allreduce": [
-        [
-            {
-                "enabled": True,
-                "type": "bfloat16",
-                "loss_scale": 0,
-                "loss_scale_window": 1000,
-                "hysteresis": 2,
-                "min_loss_scale": 1,
-            },
-            True,
-        ],
-        [
-            {
-                "enabled": True,
-                "loss_scale": 0,
-                "loss_scale_window": 1000,
-                "hysteresis": 2,
-                "min_loss_scale": 1,
-            },
-            False,
-        ],
-    ],
+    "precision": ["bfloat16", "fp16"],
+    "fp32_allreduce": binary,
 }
 
 parameters, names = parametrize(

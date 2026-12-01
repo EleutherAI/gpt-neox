@@ -36,6 +36,7 @@ sys.path.append(
         os.path.join(os.path.dirname(__file__), os.path.pardir, os.path.pardir)
     )
 )
+from megatron.neox_arguments.neox_args import normalize_attention_bias
 from megatron.tokenizer import build_tokenizer
 
 
@@ -46,6 +47,10 @@ Note that this script does not support all NeoX features.
 Please investigate carefully whether your model is compatible with all architectures supported by the GPTNeoXForCausalLM class in HF.
 
 (e.g. position embeddings such as AliBi may not be supported by Huggingface's GPT-NeoX architecture).
+
+The norm used during training must also match the target HF architecture:
+"layernorm" (or "te_layernorm") for --architecture neox, and "rmsnorm" (or "te_rmsnorm")
+for --architecture llama / mistral.
 """
 
 
@@ -149,7 +154,9 @@ MODEL_KEYS = {
                 "attention.dense.weight": "self_attn.o_proj.weight",
                 "mlp.linear2.weight": "mlp.down_proj.weight",
             },
-            "ROW_PARALLEL_BIAS_KEYS": {},  # No biases in RowParallelLinear layers
+            "ROW_PARALLEL_BIAS_KEYS": {
+                "attention.dense.bias": "self_attn.o_proj.bias",
+            },
             "NORM_KEYS": {
                 "input_layernorm.scale": "input_layernorm.weight",
                 "post_attention_layernorm.scale": "post_attention_layernorm.weight",
@@ -162,6 +169,11 @@ MODEL_KEYS = {
                     "self_attn.q_proj.weight",
                     "self_attn.k_proj.weight",
                     "self_attn.v_proj.weight",
+                ],
+                "attention.query_key_value.bias": [
+                    "self_attn.q_proj.bias",
+                    "self_attn.k_proj.bias",
+                    "self_attn.v_proj.bias",
                 ],
             },
         },
@@ -174,7 +186,9 @@ MODEL_KEYS = {
                 "attention.dense.weight": "self_attn.o_proj.weight",
                 "mlp.w2.weight": "mlp.down_proj.weight",
             },
-            "ROW_PARALLEL_BIAS_KEYS": {},  # No biases in RowParallelLinear layers
+            "ROW_PARALLEL_BIAS_KEYS": {
+                "attention.dense.bias": "self_attn.o_proj.bias",
+            },
             "NORM_KEYS": {
                 "input_layernorm.scale": "input_layernorm.weight",
                 "post_attention_layernorm.scale": "post_attention_layernorm.weight",
@@ -188,12 +202,25 @@ MODEL_KEYS = {
                     "self_attn.k_proj.weight",
                     "self_attn.v_proj.weight",
                 ],
+                "attention.query_key_value.bias": [
+                    "self_attn.q_proj.bias",
+                    "self_attn.k_proj.bias",
+                    "self_attn.v_proj.bias",
+                ],
             },
         },
     },
 }
 
 MODEL_KEYS["mistral"] = MODEL_KEYS["llama"]
+
+
+ATTENTION_BIAS_KEYS = {
+    "attention.query_key_value.bias",
+    "attention.dense.bias",
+    "attention.qkv.bias",
+    "attention.proj.bias",
+}
 
 
 def load_partitions(
@@ -213,6 +240,7 @@ def load_partitions(
                 filename_format.format(i=i),
             ),
             map_location=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+            weights_only=False,
         )
         for i in range(mp_partitions)
     ]
@@ -258,13 +286,30 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
-    def gated_size(hidden_dim):
-        # takes in a hidden dim and calculates intermediate dim of a LLaMAParallelMLP.
-        # (only used if intermediate_size not specified in config)
-        # hidden-size * 8 / 3 , rounded up to nearest multiple of 256
-        ff_dim = int(2 * hidden_dim * 4 / 3)
-        ff_dim = 256 * ((ff_dim + 256 - 1) // 256)
-        return ff_dim
+    bias_mode = normalize_attention_bias(
+        get_key(neox_config, "use_bias_in_attn_linear", "all")
+    )
+    if architecture == "mistral" and bias_mode != "none":
+        raise NotImplementedError(
+            f"use_bias_in_attn_linear={bias_mode!r} cannot be exported to Mistral: "
+            "its Hugging Face attention projections have no biases."
+        )
+    if bias_mode == "qkv":
+        raise NotImplementedError(
+            "use_bias_in_attn_linear='qkv' is not supported by the "
+            f"'{architecture}' export: its HF model class uses the same bias "
+            "setting for the Q/K/V and attention output projections."
+        )
+
+    def gated_ffn_size(neox_config):
+        # The width of the gated MLP that NeoX builds (see ParallelMLP)
+        ffn_dim = get_key(neox_config, "intermediate-size") or int(
+            (get_key(neox_config, "expansion-factor") or 4)
+            * get_key(neox_config, "hidden-size")
+        )
+        multiple_of = get_key(neox_config, "mlp-multiple-of", 1)
+        ffn_dim = int(ffn_dim * 2 / 3) // 2
+        return multiple_of * ((ffn_dim + multiple_of - 1) // multiple_of)
 
     class TokenizerArgs:
         # kinda hacky.
@@ -277,7 +322,10 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             self.model_parallel_size = get_key(neox_config, "model-parallel-size")
             self.vocab_file = get_key(neox_config, "vocab-file")
             self.merge_file = get_key(neox_config, "merge-file")
-            self.tokenizer_type = get_key(neox_config, "tokenizer-type")
+            self.tokenizer_type = get_key(
+                neox_config, "tokenizer-type", default="GPT2BPETokenizer"
+            )
+            self.tokenizer_eod_token = get_key(neox_config, "tokenizer-eod-token")
 
             self.rank = 0
 
@@ -316,11 +364,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     if architecture == "mistral" or architecture == "llama":
         args.update(
             {
-                "intermediate_size": get_key(
-                    neox_config,
-                    "intermediate-size",
-                    gated_size(get_key(neox_config, "hidden-size")),
-                ),
+                "intermediate_size": gated_ffn_size(neox_config),
                 "num_key_value_heads": get_key(
                     neox_config,
                     "num-kv-heads",
@@ -347,16 +391,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             )
             hf_config = MistralConfig(**args)
         elif architecture == "llama":
-            # llama-specific options
-            args.update(
-                {
-                    # NeoX library defaults to using bias in attention
-                    "attention_bias": get_key(
-                        neox_config, "use_bias_in_attn_linear", True
-                    ),
-                }
-            )
-            hf_config = LlamaConfig(**args)
+            hf_config = LlamaConfig(attention_bias=bias_mode == "all", **args)
     else:
         # GPT-NeoX HF model class-specific options
         args.update(
@@ -374,7 +409,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 ),
             }
         )
-        hf_config = GPTNeoXConfig(**args)
+        hf_config = GPTNeoXConfig(attention_bias=bias_mode == "all", **args)
     if is_rm:
         hf_config.num_labels = 1
         hf_config.pad_token_id = pad_token_id
@@ -398,6 +433,7 @@ def reshard_and_split_qkv(
             isinstance(hf_keys, list) and len(hf_keys) == 3
         ), "Must map QKV to precisely 3 resulting weight matrices."
 
+    state_dict = {}
     for key, hf_keys in param_mapping.items():
         # We first merge the QKV proj. across TP ranks
         tp_sharded_qkv = torch.stack(
@@ -415,31 +451,29 @@ def reshard_and_split_qkv(
         )
         tensor_parallel_size = len(loaded_tp_ranks)
 
-        q, k, v = torch.split(
-            tp_sharded_qkv,
-            [
-                hf_config.hidden_size // tensor_parallel_size,
-                kv_hidden_size // tensor_parallel_size,
-                kv_hidden_size // tensor_parallel_size,
-            ],
-            dim=1,
-        )  # New shapes:
-        # q-->[TP_SIZE, hidden_size/TP_SIZE, hidden_size]
-        # k-->[TP_SIZE, kv_hidden_size/TP_SIZE, hidden_size]
-        # v-->[TP_SIZE, kv_hidden_size/TP_SIZE, hidden_size]
+        if hf_config.num_key_value_heads == hf_config.num_attention_heads:
+            # Without GQA, NeoX interleaves Q, K and V per attention head
+            qkv = tp_sharded_qkv.reshape(
+                -1, 3, hidden_size_per_attention_head, *tp_sharded_qkv.shape[2:]
+            )
+            q, k, v = (t.flatten(0, 1) for t in qkv.unbind(1))
+        else:
+            q, k, v = (
+                t.flatten(0, 1)
+                for t in torch.split(
+                    tp_sharded_qkv,
+                    [
+                        hf_config.hidden_size // tensor_parallel_size,
+                        kv_hidden_size // tensor_parallel_size,
+                        kv_hidden_size // tensor_parallel_size,
+                    ],
+                    dim=1,
+                )
+            )
 
-        # Finally, we flatten the first two dimensions merging the TP partitions
-        q, k, v = (
-            q.reshape(-1, q.shape[2]),
-            k.reshape(-1, k.shape[2]),
-            v.reshape(-1, k.shape[2]),
-        )
-
-        # return these
-        state_dict = {}
         for hf_key, proj in zip(hf_keys, [q, k, v]):
             state_dict[hf_key] = proj.clone()
-        return state_dict
+    return state_dict
 
 
 def get_mlp_naming_convention(loaded_tp_ranks, layer_idx, sequential):
@@ -457,7 +491,9 @@ def get_mlp_naming_convention(loaded_tp_ranks, layer_idx, sequential):
         return "transformer_engine"
     elif any(["mlp.linear1.weight" in key for key in key_list]):
         return "new"
-    elif any(["mlp.dense_h_to_4h.weight" in key for key in key_list]):
+    elif any(
+        "mlp.dense_h_to_4h.weight" in key or "mlp.w1.weight" in key for key in key_list
+    ):
         return "legacy"
     else:
         raise ValueError("Unable to determine MLP naming convention in checkpoint")
@@ -480,6 +516,29 @@ def convert(
 
     ARCH = MODEL_KEYS[architecture]
 
+    # Each target HF architecture hardcodes one norm type (GPTNeoXForCausalLM uses LayerNorm,
+    # Llama/Mistral use RMSNorm), and the NORM_KEYS mappings above assume the matching NeoX
+    # parameter names ("weight"/"bias" for layernorm vs. "scale" for rmsnorm). Fail fast with
+    # an actionable error instead of a mid-conversion KeyError on a norm parameter.
+    # See https://github.com/EleutherAI/gpt-neox/issues/1323 for further details.
+    norm_type = get_key(loaded_config, "norm", "layernorm")
+    if architecture == "neox" and norm_type not in ("layernorm", "te_layernorm"):
+        raise ValueError(
+            f"ERROR: Provided config uses norm '{norm_type}', but Huggingface's GPT-NeoX architecture"
+            " only supports 'layernorm' / 'te_layernorm'. Models trained with other norms cannot be"
+            " exported as GPTNeoXForCausalLM. For llama-style models (rmsnorm + gated silu MLP),"
+            " try '--architecture llama' instead."
+        )
+    elif architecture in ("llama", "mistral") and norm_type not in (
+        "rmsnorm",
+        "te_rmsnorm",
+    ):
+        raise ValueError(
+            f"ERROR: Provided config uses norm '{norm_type}', but conversion to the Huggingface"
+            f" {architecture} architecture requires 'rmsnorm' / 'te_rmsnorm', the only norm"
+            " supported by these Huggingface model classes."
+        )
+
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
@@ -495,36 +554,21 @@ def convert(
         hf_transformer = hf_model.model
 
     if precision == "auto":
-        print("Auto-detecting precision to save model into...")
-        # save model in FP16 if Deepspeed fp16 was used in config, else 32 bit
-        fp16 = get_key(loaded_config, "fp16")
-
-        if fp16:
-            try:
-                # current behavior is to pass "fp16": {"enabled": true}, when using upstream Deepspeed
-                if fp16["enabled"]:
-                    hf_model.half()
-                    print("Saving weights in fp16 precision...")
-            except:
-                try:
-                    # attempt to access bf16 dict in yaml file, if fp16 not enabled
-                    bf16 = get_key(loaded_config, "bf16")
-                    if bf16:
-                        hf_model.to(dtype=torch.bfloat16)
-                        print("Saving weights in bf16 precision...")
-                except:
-                    hf_model.to(dtype=torch.float)
-                    print(
-                        "Model not trained in fp16 / bf16 mixed precision, saving weights in fp32..."
-                    )
-    else:
-        name_to_dtype = {
-            "bf16": torch.bfloat16,
-            "fp16": torch.float16,
-            "fp32": torch.float,
-        }
-        print(f"Saving model into specified {precision} precision...")
-        hf_model.to(dtype=name_to_dtype[precision])
+        fp16 = get_key(loaded_config, "fp16") or {}
+        bf16 = get_key(loaded_config, "bf16") or {}
+        neox_precision = get_key(loaded_config, "precision")
+        if fp16.get("enabled"):
+            neox_precision = "fp16"
+        elif bf16.get("enabled"):
+            neox_precision = "bfloat16"
+        precision = {"fp16": "fp16", "bfloat16": "bf16"}.get(neox_precision, "fp32")
+    name_to_dtype = {
+        "bf16": torch.bfloat16,
+        "fp16": torch.float16,
+        "fp32": torch.float,
+    }
+    print(f"Saving model into {precision} precision...")
+    hf_model.to(dtype=name_to_dtype[precision])
 
     mp_partitions = get_key(loaded_config, "model-parallel-size")
 
@@ -561,26 +605,34 @@ def convert(
     ), f"ERROR: calculated vocab size {hf_config.vocab_size} != embed param size {embed_in.shape[0]}"
     ### End Embedding Layer ###
 
-    # grab from 3rd layer to pass embeddings
-    mlp_naming = get_mlp_naming_convention(
-        load_partitions(
+    if not sequential:
+        # load the first transformer block (layer idx 2, after the embed layer and a dummy
+        # _pre_transformer_block) to detect the naming convention; reused for layer_i == 0 below
+        loaded_tp_ranks = load_partitions(
             input_checkpoint_path,
             mp_partitions,
-            layer_idx=3,
+            layer_idx=2,
             sequential=sequential,
-        ),
-        0,
-        sequential,
-    )
+        )
+    mlp_naming = get_mlp_naming_convention(loaded_tp_ranks, 0, sequential)
     print(f"Detected MLP naming convention: {mlp_naming}")
     ARCH = ARCH[mlp_naming]
+    if not getattr(hf_config, "attention_bias", False):
+        ARCH = {
+            group: (
+                {k: v for k, v in keys.items() if k not in ATTENTION_BIAS_KEYS}
+                if isinstance(keys, dict)
+                else keys
+            )
+            for group, keys in ARCH.items()
+        }
 
     for layer_i in tqdm(range(get_key(loaded_config, "num-layers"))):
 
         # get layer from hf model
         hf_layer = hf_transformer.layers[layer_i]  # TODO: model module names
 
-        if not sequential:
+        if not sequential and layer_i > 0:
             # in the non-sequential case, must load from each layer individually.
             # use layer index + 2 bc of embed layer and a dummy _pre_transformer_block, which are "layers 0 and 1"
             loaded_tp_ranks = load_partitions(
@@ -872,6 +924,7 @@ def main(input_args=None, overwrite_values=None):
         architecture=args.architecture,
         is_rm=is_rm,
         pad_token_id=args.pad_token_id,
+        precision=args.precision,
     )
 
     # Save to disk.
@@ -879,7 +932,9 @@ def main(input_args=None, overwrite_values=None):
 
     if not args.no_save_tokenizer:
         # save tokenizer to directory as well, for easy loading of model as a HF model.
-        tokenizer_type = get_key(loaded_config, "tokenizer-type")
+        tokenizer_type = get_key(
+            loaded_config, "tokenizer-type", default="GPT2BPETokenizer"
+        )
         if args.vocab_is_hf_tokenizer:
             from transformers import AutoTokenizer
 
