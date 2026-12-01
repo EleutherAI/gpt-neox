@@ -64,7 +64,7 @@
   "min_lr": 2.0e-9,
   "weight_decay": 0.2,
   # lingua decays every parameter, including the RMSNorm weights
-  "weight_decay_norms_and_biases": true,
+  "weight_decay_exclude": [],
   "gradient_clipping": 1.0,
 
   "train_iters": 230000,

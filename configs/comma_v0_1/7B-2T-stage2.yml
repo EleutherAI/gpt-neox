@@ -101,7 +101,7 @@
   },
   "weight_decay": 0.2,
   # lingua decays every parameter, including the RMSNorm weights
-  "weight_decay_norms_and_biases": true,
+  "weight_decay_exclude": [],
   "gradient_clipping": 1.0,
 
   # Iterations 230,000 to 239,000: the LR decays linearly to 0. The warmup
