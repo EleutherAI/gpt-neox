@@ -1506,10 +1506,12 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
-        unsupported_attention = sorted(set(self.attention_config) - {"global"})
+        unsupported_attention = sorted(
+            set(self.attention_config) - {"global", "flash"}
+        )
         if unsupported_attention:
             raise ValueError(
-                f"parameterization: {name} supports global attention only. "
+                f"parameterization: {name} supports global and flash attention only. "
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
