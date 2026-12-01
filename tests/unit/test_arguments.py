@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from megatron.neox_arguments import NeoXArgs
-from tests.common import BASE_CONFIG, DistributedTest
+from tests.common import BASE_CONFIG
 
 
 def test_main_constructor():
@@ -28,30 +28,14 @@ def test_main_constructor():
     neox_args.configure_distributed_args()
 
 
-class test_constructor_from_ymls_class(DistributedTest):
-    world_size = 2
-
-    def test(self):
-        neox_args = NeoXArgs.from_ymls(
-            ["tests/config/test_setup.yml", "configs/cpu_mock_config.yml"]
-        )
-        neox_args.configure_distributed_args()
-
-
 def test_constructor_from_ymls():
-    t1 = test_constructor_from_ymls_class()
-    t1.test()
-
-
-class test_constructor_from_dict_class(DistributedTest):
-    world_size = 2
-
-    def test(self):
-        config = BASE_CONFIG.copy()
-        config["global_num_gpus"] = 1
-        neox_args = NeoXArgs.from_dict(config)
+    neox_args = NeoXArgs.from_ymls(
+        ["tests/config/test_setup.yml", "configs/cpu_mock_config.yml"]
+    )
+    neox_args.configure_distributed_args()
 
 
 def test_constructor_from_dict():
-    t1 = test_constructor_from_dict_class()
-    t1.test()
+    config = BASE_CONFIG.copy()
+    config["global_num_gpus"] = 1
+    NeoXArgs.from_dict(config)
