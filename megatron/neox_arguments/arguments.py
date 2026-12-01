@@ -21,6 +21,7 @@ import logging
 import copy
 import torch
 import argparse
+import zlib
 import packaging.version
 from importlib.metadata import version
 
@@ -714,7 +715,7 @@ class NeoXArgs(*BASE_CLASSES):
         )
         args_parsed, _ = parser.parse_known_args(input_args)
         megatron_config = json.loads(
-            base64.urlsafe_b64decode(args_parsed.megatron_config).decode("utf-8")
+            zlib.decompress(base64.urlsafe_b64decode(args_parsed.megatron_config))
         )
         if args_parsed.deepspeed_config is not None:
             overwrite_values = cls.set_up_autotuning(
@@ -861,8 +862,10 @@ class NeoXArgs(*BASE_CLASSES):
         neox_args = self.get_parent_class_value_dict(
             *self.__class__.__bases__, only_non_defaults=True
         )
+        # Linux limits a single argument to 128 KiB, and long lists of data paths
+        # exceed that unless the config is compressed
         encoded_mega_config = base64.urlsafe_b64encode(
-            json.dumps(neox_args).encode("utf-8")
+            zlib.compress(json.dumps(neox_args).encode("utf-8"))
         ).decode("utf-8")
         args_list.append(str(encoded_mega_config))
         return args_list

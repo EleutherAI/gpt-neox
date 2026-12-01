@@ -572,6 +572,7 @@ def convert(
     hf_model.to(dtype=name_to_dtype[precision])
 
     mp_partitions = get_key(loaded_config, "model-parallel-size")
+    gpt_j_residual = get_key(loaded_config, "gpt-j-residual", False)
 
     # Sequential saves all model states from an MP rank in one file.
     # so we only load the MP ranks only once and index into them with get_state().
@@ -703,13 +704,13 @@ def convert(
                     dim=0,
                 )
 
-        # LinearWithTPSplitBias
+        # With gpt_j_residual, each TP rank adds its row-parallel bias before the
+        # reduce, so the ranks' biases sum. Otherwise every rank holds the full bias.
         for key, hf_key in ARCH["ROW_PARALLEL_BIAS_KEYS"].items():
-            state_dict[hf_key] = sum(
-                get_state(
-                    loaded_tp_ranks, key, layer_idx=layer_i + 2, sequential=sequential
-                )
+            biases = get_state(
+                loaded_tp_ranks, key, layer_idx=layer_i + 2, sequential=sequential
             )
+            state_dict[hf_key] = sum(biases) if gpt_j_residual else biases[0]
 
         # Just take one
         if "attention.bias" in hf_layer.state_dict():
