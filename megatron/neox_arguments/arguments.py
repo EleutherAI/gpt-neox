@@ -285,7 +285,9 @@ def _validate_qk_norm_args(
         )
 
 
+DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases")
 WEIGHT_DECAY_EXCLUDE_GROUPS = (
+    *DEFAULT_WEIGHT_DECAY_EXCLUSIONS,
     "input_embeddings",
     "position_embeddings",
     "output_layer",
@@ -297,26 +299,25 @@ WEIGHT_DECAY_EXCLUDE_GROUPS = (
 def _validate_weight_decay_args(
     weight_decay,
     weight_decay_exclude,
-    weight_decay_norms_and_biases,
     no_weight_tying,
     pos_emb,
     moe_num_experts,
 ):
     """Validate the weight decay exemption options before model construction."""
-    exclude = weight_decay_exclude or []
+    if weight_decay_exclude is None:
+        return
+    if weight_decay == 0:
+        raise ValueError(
+            "`weight_decay_exclude` cannot be set when `weight_decay` is 0."
+        )
+
+    exclude = weight_decay_exclude
     unknown = [group for group in exclude if group not in WEIGHT_DECAY_EXCLUDE_GROUPS]
     if unknown:
         raise ValueError(
             f"Unknown `weight_decay_exclude` group(s) {unknown}; choose from "
             + ", ".join(repr(group) for group in WEIGHT_DECAY_EXCLUDE_GROUPS)
             + "."
-        )
-
-    if weight_decay == 0 and (exclude or weight_decay_norms_and_biases):
-        raise ValueError(
-            "`weight_decay_exclude` and `weight_decay_norms_and_biases` have no "
-            "effect when `weight_decay` is 0. Set a nonzero `weight_decay`, or "
-            "remove them."
         )
 
     if not no_weight_tying and ("input_embeddings" in exclude) != (
@@ -561,13 +562,7 @@ class NeoXArgs(*BASE_CLASSES):
             for k, v in overwrite_values.items():
                 config[k] = v
 
-        # Accept obsolete configuration keys so older configs continue to load.
-        config = cls._strip_deprecated_config_keys(config)
-
-        # instantiate class and return
-        # duplicate values and unrecognized keys are again checked upon instantiation
-        _reject_renamed_args(config)
-        return cls(**config)
+        return cls.from_dict(config)
 
     @classmethod
     def from_dict(cls, args_dict: Dict):
@@ -576,6 +571,9 @@ class NeoXArgs(*BASE_CLASSES):
         """
         config = cls._strip_deprecated_config_keys(args_dict)
         _reject_renamed_args(config)
+        # An explicit YAML null requests the default list and counts as setting the option.
+        if "weight_decay_exclude" in config and config["weight_decay_exclude"] is None:
+            config["weight_decay_exclude"] = list(DEFAULT_WEIGHT_DECAY_EXCLUSIONS)
         return cls(**config)
 
     ############################################################################################################################
@@ -1308,6 +1306,8 @@ class NeoXArgs(*BASE_CLASSES):
             raise ke
 
         # optimizer and scheduler
+        if self.weight_decay_exclude is None and self.weight_decay != 0:
+            self.weight_decay_exclude = list(DEFAULT_WEIGHT_DECAY_EXCLUSIONS)
         opt_params = self.optimizer or {
             "type": OPT_DEFAULT,
             "params": OPT_PARAMS_DEFAULTS,
@@ -1677,7 +1677,6 @@ class NeoXArgs(*BASE_CLASSES):
         _validate_weight_decay_args(
             weight_decay=self.weight_decay,
             weight_decay_exclude=self.weight_decay_exclude,
-            weight_decay_norms_and_biases=self.weight_decay_norms_and_biases,
             no_weight_tying=self.no_weight_tying,
             pos_emb=self.pos_emb,
             moe_num_experts=self.moe_num_experts,

@@ -25,10 +25,11 @@ import torch.distributed as dist
 
 import importlib
 from collections import defaultdict
-from typing import List, Dict, Any, Iterable, Optional, Tuple, Union
+from typing import Any, Dict, Iterable
 
 
 NORM_MODULES = (
+    "GroupNorm",
     "LayerNorm",
     "RMSNorm",
     "ScaleNorm",
@@ -39,29 +40,13 @@ NORM_MODULES = (
 )
 
 
-def mark_weight_decay_group(
-    params: Iterable[torch.nn.Parameter],
-    groups: Union[str, Tuple[str, ...]],
-    weight_decay_exclude: Optional[List[str]],
-):
-    """
-    Record that `params` belong to the `weight_decay_exclude` group(s) `groups`, and flag
-    them `_no_weight_decay` if any of those groups is excluded. Modules call this when they
-    build their parameters, so a new parameter type joins a group by being marked here.
-    A tensor in two groups (the tied input embedding and output layer) is passed both.
-    """
-    if isinstance(groups, str):
-        groups = (groups,)
-    excluded = any(group in (weight_decay_exclude or ()) for group in groups)
+def mark_weight_decay_group(params: Iterable[torch.nn.Parameter], *groups: str):
+    """Assign parameter roles for optimizer grouping, including both roles of tied weights."""
     for param in params:
-        if param is None:
-            continue
         param._weight_decay_groups = groups
-        if excluded:
-            param._no_weight_decay = True
 
 
-def _param_shape(param):
+def get_param_shape(param):
     # ZeRO-3 partitions parameters as they are built and keeps the full shape in ds_shape
     return getattr(param, "ds_shape", param.shape)
 
@@ -70,20 +55,24 @@ def _param_numel(param):
     return getattr(param, "ds_numel", param.numel())
 
 
-def _weight_decay_exemption(module_: Any, name: str, param, neox_args: Any):
+def _weight_decay_exemption(module_, name, param, exclude):
     """Return why `param` is exempt from weight decay, or None if it is decayed."""
-    exclude = neox_args.weight_decay_exclude or []
+    if getattr(param, "_no_weight_decay", False):
+        return "flagged in code"
     groups = [g for g in getattr(param, "_weight_decay_groups", ()) if g in exclude]
     if groups:
         return "/".join(groups)
-    if getattr(param, "_no_weight_decay", False):
-        return "flagged in code"
-    if not neox_args.weight_decay_norms_and_biases:
-        if type(module_).__name__ in NORM_MODULES:
-            return "norms"
-        if name == "bias":
-            return "biases"
-    if "non_matrix" in exclude and len(_param_shape(param)) < 2:
+    is_norm = type(module_).__name__ in NORM_MODULES
+    # Transformer Engine's fused layers own their normalization and projection parameters.
+    if "norms" in exclude and (
+        is_norm or name in ("layer_norm_weight", "layer_norm_bias")
+    ):
+        return "norms"
+    if "biases" in exclude and (
+        name == "bias" or name.endswith("_bias") or (is_norm and name == "offset")
+    ):
+        return "biases"
+    if "non_matrix" in exclude and len(get_param_shape(param)) < 2:
         return "non_matrix"
     return None
 
@@ -125,16 +114,12 @@ def _log_weight_decay_groups(counts):
 
 
 def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
-    """
-    Divide params into with-weight-decay and without-weight-decay groups.
-
-    Norms and biases have no weight decay unless `weight_decay_norms_and_biases` is set.
-    Parameters flagged `_no_weight_decay` never do: some are flagged in code (e.g. Mamba's
-    A_log and D) and modules flag the groups listed in `weight_decay_exclude` as they are
-    built (see `mark_weight_decay_group`). `"non_matrix"` exempts every parameter with
-    fewer than 2 dimensions.
-    """
-    weight_decay_params = {"params": [], "name": "weight_decay_params"}
+    """Group parameters for the optimizer in model registration order."""
+    weight_decay_params = {
+        "params": [],
+        "weight_decay": neox_args.weight_decay,
+        "name": "weight_decay_params",
+    }
     no_weight_decay_params = {
         "params": [],
         "weight_decay": 0.0,
@@ -142,26 +127,23 @@ def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
     }
 
     if neox_args.weight_decay == 0.0:
-        no_weight_decay_params["params"] = [
-            p
-            for module_ in module.modules()
-            for p in module_._parameters.values()
-            if p is not None
-        ]
+        no_weight_decay_params["params"] = list(module.parameters())
         # Only return a single param group to minimize calls to compressed_allreduce with onebitadam
         return [no_weight_decay_params]
 
     counts = defaultdict(lambda: [0, 0])  # reason -> [tensors, elements]
-    for module_ in module.modules():
-        for name, param in module_._parameters.items():
-            if param is None:
-                continue
-            reason = _weight_decay_exemption(module_, name, param, neox_args)
-            if reason is None:
-                weight_decay_params["params"].append(param)
-                reason = "decayed"
-            else:
-                no_weight_decay_params["params"].append(param)
+    exclude = set(neox_args.weight_decay_exclude)
+    for full_name, param in module.named_parameters():
+        owner, _, name = full_name.rpartition(".")
+        reason = _weight_decay_exemption(
+            module.get_submodule(owner), name, param, exclude
+        )
+        if reason is None:
+            weight_decay_params["params"].append(param)
+            reason = "decayed"
+        else:
+            no_weight_decay_params["params"].append(param)
+        if param.requires_grad:
             counts[reason][0] += 1
             counts[reason][1] += _param_numel(param)
 

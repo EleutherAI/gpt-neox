@@ -1537,24 +1537,32 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Weight decay coefficient for L2 regularization.
     """
 
-    weight_decay_exclude: list = None
+    weight_decay_exclude: Optional[list] = None
     """
-    Parameter groups to exempt from weight decay, in addition to norms, biases and parameters
-    flagged in code (e.g. Mamba's A_log and D). Choose from:
-    "input_embeddings" (token and token-type embedding tables),
-    "position_embeddings" (learned position embeddings and relative-position-bias tables; requires pos_emb "learned" or "rpe"),
-    "output_layer" (the untied output projection),
-    "router" (mixture-of-experts router weights; requires moe_num_experts > 1),
-    "non_matrix" (every parameter with fewer than 2 dimensions).
-    With tied embeddings (no_weight_tying false) the input embedding and the output layer are one tensor,
-    so list both or neither. Has no effect, and is rejected, when weight_decay is 0.
-    OLMo 3 uses ["input_embeddings"].
-    """
+    Groups of parameters that receive zero weight decay. Setting this option requires
+    nonzero `weight_decay`. When decay is enabled, the default is `["norms", "biases"]`.
+    An explicit list replaces the default. A parameter is exempt if it matches any
+    selected group.
 
-    weight_decay_norms_and_biases: bool = False
-    """
-    Also apply weight decay to norm parameters and biases, which are exempt by default.
-    Parameters flagged in code and groups listed in weight_decay_exclude stay exempt.
+    - `norms` selects learned normalization scales and offsets, including those in fused layers.
+    - `biases` selects bias terms in linear, normalization, and other layers, including fused layers.
+    - `non_matrix` selects every scalar and 1-D parameter using its original shape.
+      This includes ordinary norm scales and bias vectors.
+    - `input_embeddings` selects token and token-type embedding tables.
+    - `position_embeddings` selects learned absolute position embeddings (`pos_emb: learned`)
+      and relative-position bias tables (`pos_emb: rpe`).
+    - `output_layer` selects the final output projection or reward-model head.
+    - `router` selects mixture-of-experts gating weights (`moe_num_experts > 1`).
+
+    With untied weights, use `["norms", "biases", "input_embeddings"]` to add token
+    embeddings to the default exemptions. With `["input_embeddings"]` alone, norms
+    and biases are eligible for decay. With tied weights (`no_weight_tying: false`),
+    the input embedding and output layer share one tensor. List both `input_embeddings`
+    and `output_layer` to exempt it, or omit both.
+
+    An empty list (`[]`) applies the configured decay to every eligible parameter.
+    Parameters marked `_no_weight_decay` in code, such as Mamba's `A_log` and `D`,
+    are always exempt.
     """
 
     checkpoint_activations: bool = False

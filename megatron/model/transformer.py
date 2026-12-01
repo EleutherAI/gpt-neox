@@ -403,9 +403,7 @@ class ParallelLinear(nn.Module):
                 )
 
         # the untied output projection (or the reward-model head)
-        mark_weight_decay_group(
-            self.parameters(), "output_layer", neox_args.weight_decay_exclude
-        )
+        mark_weight_decay_group(self.parameters(), "output_layer")
 
     def forward(self, hidden_states):
         if self.output_multiplier != 1.0:

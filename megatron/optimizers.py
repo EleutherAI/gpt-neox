@@ -66,8 +66,9 @@ class SM3(Optimizer):
             momentum = group["momentum"]
             beta = group["beta"]
             eps = group["eps"]
+            weight_decay = group.get("weight_decay", 0.0)
             for p in group["params"]:
-                if p is None:
+                if p is None or p.grad is None:
                     continue
                 grad = p.grad
 
@@ -128,6 +129,8 @@ class SM3(Optimizer):
                         update.mul_(1.0 - momentum).add_(m, alpha=momentum)
                         state["momentum_buffer"] = update.detach()
 
+                if weight_decay:
+                    p.mul_(1.0 - group["lr"] * weight_decay)
                 p.sub_(update, alpha=group["lr"])
                 state["step"] += 1
         return loss

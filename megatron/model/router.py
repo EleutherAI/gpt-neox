@@ -59,9 +59,7 @@ class SinkhornRouter(torch.nn.Module):
             dtype=neox_args.params_dtype,
             device=torch.cuda.current_device(),
         )
-        mark_weight_decay_group(
-            self.layer.parameters(), "router", neox_args.weight_decay_exclude
-        )
+        mark_weight_decay_group(self.layer.parameters(), "router")
         init_method(self.layer.weight)
 
     def sinkhorn(self, cost: torch.Tensor, tol: float = 0.0001, max_iter=3):
@@ -215,9 +213,7 @@ class TopKTokenChoiceRouter(torch.nn.Module):
             dtype=neox_args.params_dtype,
             device=torch.cuda.current_device(),
         )
-        mark_weight_decay_group(
-            self.layer.parameters(), "router", neox_args.weight_decay_exclude
-        )
+        mark_weight_decay_group(self.layer.parameters(), "router")
         init_method(self.layer.weight)
 
     def jitter(self, x):

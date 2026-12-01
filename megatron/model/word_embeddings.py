@@ -69,15 +69,12 @@ class Embedding(torch.nn.Module):
             init_method=self.init_method,
         )
         self._word_embeddings_key = "word_embeddings"
-        self.weight_decay_exclude = neox_args.weight_decay_exclude
-        # with tied embeddings the output layer reuses this tensor
-        mark_weight_decay_group(
-            [self.word_embeddings.weight],
-            "input_embeddings"
+        embedding_groups = (
+            ("input_embeddings",)
             if neox_args.no_weight_tying
-            else ("input_embeddings", "output_layer"),
-            self.weight_decay_exclude,
+            else ("input_embeddings", "output_layer")
         )
+        mark_weight_decay_group([self.word_embeddings.weight], *embedding_groups)
 
         if neox_args.use_bnb_optimizer:
             try:
@@ -104,9 +101,7 @@ class Embedding(torch.nn.Module):
                 # Initialize the position embeddings.
                 self.init_method(self.position_embeddings.weight)
                 mark_weight_decay_group(
-                    [self.position_embeddings.weight],
-                    "position_embeddings",
-                    self.weight_decay_exclude,
+                    [self.position_embeddings.weight], "position_embeddings"
                 )
             elif self.embedding_type == "sinusoidal":
                 self.position_embeddings = SinusoidalPositionalEmbedding(
@@ -125,9 +120,7 @@ class Embedding(torch.nn.Module):
             # Initialize the token-type embeddings.
             self.init_method(self.tokentype_embeddings.weight)
             mark_weight_decay_group(
-                [self.tokentype_embeddings.weight],
-                "input_embeddings",
-                self.weight_decay_exclude,
+                [self.tokentype_embeddings.weight], "input_embeddings"
             )
         else:
             self.tokentype_embeddings = None
@@ -156,11 +149,7 @@ class Embedding(torch.nn.Module):
         )
         # Initialize the token-type embeddings.
         self.init_method(self.tokentype_embeddings.weight)
-        mark_weight_decay_group(
-            [self.tokentype_embeddings.weight],
-            "input_embeddings",
-            self.weight_decay_exclude,
-        )
+        mark_weight_decay_group([self.tokentype_embeddings.weight], "input_embeddings")
 
     def forward(self, input_ids, position_ids, tokentype_ids=None):
         # Embeddings.

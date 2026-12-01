@@ -993,7 +993,9 @@ def get_optimizer(model, neox_args, dummy=False):
     for param_group in param_groups:
         trainable_params = [p for p in param_group["params"] if p.requires_grad]
         if dummy:
-            trainable_params = [trainable_params[0]]  # just take the first one
+            if not trainable_params:
+                continue
+            trainable_params = trainable_params[:1]
         param_group["params"] = trainable_params
         _param_groups.append(param_group)
         if dummy:
