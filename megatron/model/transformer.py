@@ -54,7 +54,6 @@ from megatron.model.fused_bias_dropout import (
     bias_dropout_add_fused_train,
     bias_dropout_add_fused_inference,
 )
-from megatron.model.utils import configure_sparse_attention
 
 try:
     from flash_attn.ops.activations import swiglu
@@ -634,58 +633,45 @@ class ParallelSelfAttention(nn.Module):
                 >= packaging.version.Version("2.4.0.post1")
             )
         )
-        self.sparse = self.attention_type not in ("global", "flash")
-
-        if self.gqa:
-            assert not self.sparse
-
-        if self.sparse:
-            self.sparse_attn = configure_sparse_attention(
-                neox_args,
-                self.attention_type,
-                self.num_attention_heads_per_partition,
-                mpu=mpu,
+        if self.use_flash_attention:
+            # we now use Flash Attention 2's provided interface.
+            # TODO: we no longer need to use flash_triton_fn since flash cuda supports alibi.
+            # consider adding OpenAI's more recent Flash-2 Triton kernel in future
+            # from https://github.com/openai/triton/blob/main/python/tutorials/06-fused-attention.py
+            from flash_attn.flash_attn_interface import (
+                flash_attn_func,
+                flash_attn_varlen_func,
             )
+            from flash_attn.flash_attn_triton import (
+                flash_attn_func as flash_attn_unpadded_unpacked_func_triton,
+            )
+
+            if self.rotary_emb is not None:
+                from flash_attn.layers.rotary import apply_rotary_emb
+
+                self.flash_apply_rotary_fn = apply_rotary_emb
+
+            self.flash_triton_fn = flash_attn_unpadded_unpacked_func_triton
+            self.flash_qkv_fn = flash_attn_func
+            self.flash_varlen_qkv_fn = flash_attn_varlen_func
         else:
-            if self.use_flash_attention:
-                # we now use Flash Attention 2's provided interface.
-                # TODO: we no longer need to use flash_triton_fn since flash cuda supports alibi.
-                # consider adding OpenAI's more recent Flash-2 Triton kernel in future
-                # from https://github.com/openai/triton/blob/main/python/tutorials/06-fused-attention.py
-                from flash_attn.flash_attn_interface import (
-                    flash_attn_func,
-                    flash_attn_varlen_func,
-                )
-                from flash_attn.flash_attn_triton import (
-                    flash_attn_func as flash_attn_unpadded_unpacked_func_triton,
-                )
+            self.scale_mask_softmax = FusedScaleMaskSoftmax(
+                input_in_fp16=self.fp16,
+                input_in_bf16=self.bf16,
+                fusion_type=get_fusion_type(neox_args),
+                mask_func=self.attention_mask_func,
+                softmax_in_fp32=self.attention_softmax_in_fp32,
+                scale=coeff,
+                soft_clip=neox_args.attn_softmax_clipping,
+                soft_clip_zeta=neox_args.attn_softmax_clipping_zeta,
+                soft_clip_gamma=neox_args.attn_softmax_clipping_gamma,
+            )
 
-                if self.rotary_emb is not None:
-                    from flash_attn.layers.rotary import apply_rotary_emb
-
-                    self.flash_apply_rotary_fn = apply_rotary_emb
-
-                self.flash_triton_fn = flash_attn_unpadded_unpacked_func_triton
-                self.flash_qkv_fn = flash_attn_func
-                self.flash_varlen_qkv_fn = flash_attn_varlen_func
-            else:
-                self.scale_mask_softmax = FusedScaleMaskSoftmax(
-                    input_in_fp16=self.fp16,
-                    input_in_bf16=self.bf16,
-                    fusion_type=get_fusion_type(neox_args),
-                    mask_func=self.attention_mask_func,
-                    softmax_in_fp32=self.attention_softmax_in_fp32,
-                    scale=coeff,
-                    soft_clip=neox_args.attn_softmax_clipping,
-                    soft_clip_zeta=neox_args.attn_softmax_clipping_zeta,
-                    soft_clip_gamma=neox_args.attn_softmax_clipping_gamma,
-                )
-
-            # Dropout. Note that for a single iteration, this layer will generate
-            # different outputs on different number of parallel partitions but
-            # on average it should not be partition dependent.
-            self.dropout_p = neox_args.attention_dropout
-            self.attention_dropout = nn.Dropout(self.dropout_p)
+        # Dropout. Note that for a single iteration, this layer will generate
+        # different outputs on different number of parallel partitions but
+        # on average it should not be partition dependent.
+        self.dropout_p = neox_args.attention_dropout
+        self.attention_dropout = nn.Dropout(self.dropout_p)
 
         # Output.
         self.dense = RowParallelLinear(
@@ -964,28 +950,6 @@ class ParallelSelfAttention(nn.Module):
 
         return matmul_result
 
-    def sparse_attention(self, query_layer, key_layer, value_layer, attention_mask):
-        # TODO: sparse attn dropout?
-        # TODO: pad to block size
-        # shape of q/k/v is [sq, b, np, hn] and needs to be transposed to [b, np, sq, hn]
-        query_layer, key_layer, value_layer = map(
-            lambda t: t.permute(1, 2, 0, 3).contiguous(),
-            (query_layer, key_layer, value_layer),
-        )
-        # output shape [b, np(heads), sq, hn]
-        attn_mask = attention_mask.to(query_layer.dtype) * -10000
-        if exists(self.rpe):
-            rpe = self.rpe(query_layer.size(0), key_layer.size(0))
-        else:
-            rpe = None
-        attn_scores = self.sparse_attn(
-            query_layer, key_layer, value_layer, attn_mask=attn_mask, rpe=rpe
-        )
-        # apply dropout
-        if self.training:
-            attn_scores = self.attention_dropout(attn_scores)
-        return attn_scores
-
     def qk_norm(self, query_layer, key_layer):
         # [sq, b, np, hn], [sq, b, kvp, hn]
         if not self.use_qk_norm:
@@ -1227,13 +1191,9 @@ class ParallelSelfAttention(nn.Module):
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
             )
-        elif not self.sparse:
+        else:
             context_layer = self.attention(
                 query_layer, key_layer, value_layer, layer_past, attention_mask
-            )
-        else:
-            context_layer = self.sparse_attention(
-                query_layer, key_layer, value_layer, attention_mask
             )
 
         # [b, np, sq, hn] --> [sq, b, np, hn]
