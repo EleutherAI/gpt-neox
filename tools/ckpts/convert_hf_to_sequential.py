@@ -112,7 +112,7 @@ def convert_hf_to_sequential(hf_model, seq_state_dict):
     ] = hf_model.embed_out.state_dict()["weight"]
 
 
-def shard_sequential_mp(num_mp_ranks, sequential):
+def shard_sequential_mp(num_mp_ranks, sequential, split_bias=True):
     """Shards the sequential model into model parallel ranks.
 
     :param num_mp_ranks: the number of model parallel ranks
@@ -132,9 +132,9 @@ def shard_sequential_mp(num_mp_ranks, sequential):
                 ]
             ],
         ):
-            # Divide by tp_size since they get added together
+            # With parallel residuals each rank adds its share before the reduce
             for x in range(num_mp_ranks):
-                ranks[x][k] = v / num_mp_ranks
+                ranks[x][k] = v / num_mp_ranks if split_bias else v
         elif reduce(
             np.logical_or,
             [
@@ -304,7 +304,7 @@ def shard_pp(sequential, mp_rank, num_layers):
     return layers_seq
 
 
-def shard_pp_mp(num_mp_ranks, sequential, num_layers):
+def shard_pp_mp(num_mp_ranks, sequential, num_layers, split_bias=True):
     """Shards the model into layers and model parallel ranks.
 
     :param num_mp_ranks: the number of model parallel ranks
@@ -313,7 +313,9 @@ def shard_pp_mp(num_mp_ranks, sequential, num_layers):
 
     returns a dict of state dicts for each layer for each model parallel rank
     """
-    mp_sharded = shard_sequential_mp(num_mp_ranks=num_mp_ranks, sequential=sequential)
+    mp_sharded = shard_sequential_mp(
+        num_mp_ranks=num_mp_ranks, sequential=sequential, split_bias=split_bias
+    )
 
     layers_pp_mp = {}
     for mp_rank, d in mp_sharded.items():
@@ -358,7 +360,9 @@ def convert(hf_model, ckpt_dir, output_dir):
     elif len(ckpts) > 1 and len(layers) == 0:
         # pp=0, mp>1
         sharded_seq = shard_sequential_mp(
-            num_mp_ranks=len(ckpts), sequential=seq_state_dict
+            num_mp_ranks=len(ckpts),
+            sequential=seq_state_dict,
+            split_bias=hf_model.config.use_parallel_residual,
         )
         replace_sharded_seq(mp_checkpoints=ckpts, mp_sharded_seq=sharded_seq)
         to_save = ckpts
@@ -377,6 +381,7 @@ def convert(hf_model, ckpt_dir, output_dir):
             num_mp_ranks=len(ckpts),
             sequential=seq_state_dict,
             num_layers=hf_model.config.num_hidden_layers,
+            split_bias=hf_model.config.use_parallel_residual,
         )
 
     else:

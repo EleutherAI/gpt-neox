@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import resource
 import torch
 import numpy as np
 from typing import List, Tuple
@@ -612,6 +613,12 @@ def build_train_valid_test_data_loaders(neox_args):
 
     validate_data_order(neox_args)
     validate_train_epochs(neox_args)
+
+    # Each dataset keeps its index files memory-mapped, and every mapping holds a
+    # file descriptor, so many data paths can exceed the default limit of 1024
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < hard:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 
     (train_dataloader, valid_dataloader, test_dataloader) = (None, None, None)
     valid_separate_dataloaders = {}
