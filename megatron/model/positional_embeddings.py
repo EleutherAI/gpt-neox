@@ -35,11 +35,38 @@ class SinusoidalPositionalEmbedding(torch.nn.Module):
         return emb[None, :, :]
 
 
+def scale_rope_inv_freq(inv_freq, rope_scaling):
+    """Rescale RoPE frequencies as HF's "linear" and "llama3" rope_scaling do."""
+    if not rope_scaling:
+        return inv_freq
+    rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+    factor = rope_scaling["factor"]
+    if rope_type == "linear":
+        return inv_freq / factor
+    if rope_type == "llama3":
+        low = rope_scaling["low_freq_factor"]
+        high = rope_scaling["high_freq_factor"]
+        old_len = rope_scaling["original_max_position_embeddings"]
+        # Wavelengths below old_len / high keep their frequency, those above
+        # old_len / low are divided by factor, and the band between is interpolated
+        wavelen = 2 * math.pi / inv_freq
+        smooth = ((old_len / wavelen - low) / (high - low)).clamp(0, 1)
+        return (1 - smooth) * inv_freq / factor + smooth * inv_freq
+    raise ValueError(f"Unsupported rope_scaling type: {rope_type}")
+
+
 class RotaryEmbedding(torch.nn.Module):
     def __init__(
-        self, dim, max_seq_len, base=10000, precision=torch.half, save_inv_freqs=False
+        self,
+        dim,
+        max_seq_len,
+        base=10000,
+        precision=torch.half,
+        save_inv_freqs=False,
+        rope_scaling=None,
     ):
         super().__init__()
+        self.rope_scaling = rope_scaling
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=save_inv_freqs)
         self.seq_len_cached = None
@@ -62,6 +89,7 @@ class RotaryEmbedding(torch.nn.Module):
     def _prepare_cache(self, seq_len, precision, base):
         # precompute cos_cached, sin_cached in fp32
         inv_freq = 1.0 / (base ** (torch.arange(0, self.dim, 2).float() / self.dim))
+        inv_freq = scale_rope_inv_freq(inv_freq, self.rope_scaling)
 
         t = torch.arange(seq_len).type_as(inv_freq)
         freqs = torch.einsum("i,j->ij", t, inv_freq)

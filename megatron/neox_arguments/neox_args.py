@@ -474,6 +474,14 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Base for rotary positional embedding
     """
 
+    rope_scaling: dict = None
+    """
+    RoPE frequency scaling, written as in a HF config.json, e.g.
+    {"rope_type": "linear", "factor": 4.0} or {"rope_type": "llama3", "factor": 8.0,
+    "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}.
+    None uses plain RoPE.
+    """
+
     rotary_save_freqs_buffer: bool = False
     """
     Used to control whether the `inv_freqs` buffer in rotary embeddings

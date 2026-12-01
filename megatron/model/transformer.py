@@ -618,6 +618,7 @@ class ParallelSelfAttention(nn.Module):
                 max_seq_len=neox_args.seq_length,
                 precision=neox_args.params_dtype,
                 save_inv_freqs=neox_args.rotary_save_freqs_buffer,
+                rope_scaling=neox_args.rope_scaling,
             )
         else:
             self.rotary_emb = None
@@ -1497,6 +1498,9 @@ class ParallelTransformerLayer(nn.Module):
                     )
 
                 # output = (x + attn(ln(x)) + mlp(ln(x))
+                # Each TP rank added its row-parallel biases above, so with TP the stored
+                # biases are per-rank shares of the layer's bias (the HF converters split
+                # and sum them)
                 output = residual + self.reduce(output)
             else:
                 # pseudocode:
