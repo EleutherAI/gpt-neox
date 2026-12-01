@@ -88,6 +88,53 @@ def test_clip_grad_with_gradient_clipping_raises():
         )
 
 
+MOE_CONFIGS = ["125M-dmoe.yml", "local_setup.yml", "cpu_mock_config.yml"]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "moe_layer_indices, expected", [(None, [0, 2, 4, 6, 8, 10]), ([1, 5], [1, 5])]
+)
+def test_moe_layer_indices_override_expert_interval(moe_layer_indices, expected):
+    from megatron.model.transformer import is_moe_layer
+    from megatron.neox_arguments import NeoXArgs
+
+    args_loaded = NeoXArgs.from_ymls(
+        get_configs_with_path(MOE_CONFIGS),
+        overwrite_values={
+            "moe_expert_interval": 2,
+            "moe_layer_indices": moe_layer_indices,
+        },
+    )
+
+    layers = range(args_loaded.num_layers)
+    assert [i for i in layers if is_moe_layer(args_loaded, i)] == expected
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "overwrite_values, match",
+    [
+        ({"moe_layer_indices": [12]}, "entry 12 is out of range"),
+        ({"moe_layer_indices": [1, 1]}, "more than once"),
+        (
+            {
+                "moe_layer_indices": [11],
+                "attention_config": [[["global"], 11], [["rwkv"], 1]],
+            },
+            "cannot use MoE",
+        ),
+    ],
+)
+def test_invalid_moe_layer_indices_raise(overwrite_values, match):
+    from megatron.neox_arguments import NeoXArgs
+
+    with pytest.raises(ValueError, match=match):
+        NeoXArgs.from_ymls(
+            get_configs_with_path(MOE_CONFIGS), overwrite_values=overwrite_values
+        )
+
+
 @pytest.mark.cpu
 def test_strip_deprecated_config_keys(monkeypatch):
     from megatron.neox_arguments import NeoXArgs, arguments

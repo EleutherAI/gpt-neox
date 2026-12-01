@@ -1740,7 +1740,15 @@ class NeoXArgsMoE(NeoXArgsTemplate):
 
     moe_expert_interval: int = 1
     """
-    Have one MoE layer every expert_interval layers
+    Have one MoE layer every expert_interval layers. Ignored when moe_layer_indices is set.
+    """
+
+    moe_layer_indices: list = None
+    """
+    Zero-based global decoder layer indices (0 to num_layers - 1) that use an MoE block instead of a dense MLP,
+    e.g. [1, 3, 5]. Overrides moe_expert_interval when set. If None, moe_expert_interval decides which layers use MoE.
+    Each index must be unique and point to a transformer layer (not a gmlp, amlp, rwkv or mamba layer).
+    Ignored when moe_num_experts is 1.
     """
 
     moe_top_k: int = 1

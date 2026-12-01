@@ -285,6 +285,53 @@ def _validate_qk_norm_args(
         )
 
 
+# Layer types built without a ParallelTransformerLayer, so they cannot hold an MoE block.
+_LAYER_TYPES_WITHOUT_MOE = ("gmlp", "amlp", "rwkv", "mamba")
+
+
+def _validate_moe_layer_indices(moe_layer_indices, num_layers, attention_config):
+    """Validate an explicit `moe_layer_indices` list before model construction."""
+    if len(moe_layer_indices) == 0:
+        raise ValueError(
+            "`moe_layer_indices` is empty, so no layer would use MoE. List at "
+            "least one layer index, set it to null to use `moe_expert_interval`, "
+            "or set `moe_num_experts: 1` for a dense model."
+        )
+
+    for index in moe_layer_indices:
+        # bool is a subclass of int, but `true` in a list is a config mistake.
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise ValueError(
+                f"`moe_layer_indices` must contain integers; got {index!r}."
+            )
+        if not 0 <= index < num_layers:
+            raise ValueError(
+                f"`moe_layer_indices` entry {index} is out of range: indices are "
+                f"zero-based global decoder layer indices, from 0 to "
+                f"{num_layers - 1} for num_layers={num_layers}."
+            )
+
+    duplicates = sorted(
+        {index for index in moe_layer_indices if moe_layer_indices.count(index) > 1}
+    )
+    if duplicates:
+        raise ValueError(
+            f"`moe_layer_indices` lists these layers more than once: {duplicates}."
+        )
+
+    unsupported = [
+        f"{index} ({attention_config[index]})"
+        for index in moe_layer_indices
+        if attention_config[index] in _LAYER_TYPES_WITHOUT_MOE
+    ]
+    if unsupported:
+        raise ValueError(
+            "`moe_layer_indices` points to layers that cannot use MoE: "
+            f"{', '.join(unsupported)}. Only transformer layers have an MLP "
+            "that can be replaced with an MoE block."
+        )
+
+
 def _reject_renamed_args(config):
     if "use_qk_layernorm" in config:
         raise ValueError(
@@ -1615,6 +1662,13 @@ class NeoXArgs(*BASE_CLASSES):
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
         )
+
+        if self.moe_num_experts > 1 and self.moe_layer_indices is not None:
+            _validate_moe_layer_indices(
+                moe_layer_indices=self.moe_layer_indices,
+                num_layers=self.num_layers,
+                attention_config=self.attention_config,
+            )
 
         if self.seq_length is not None:
             if not (self.max_position_embeddings >= self.seq_length):
