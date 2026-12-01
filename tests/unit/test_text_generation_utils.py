@@ -113,8 +113,20 @@ def cached_model():
 
 @pytest.mark.parametrize(
     "filters",
-    [{"top_p": 1.0}, dict(top_k=1, top_p=0.5)],
-    ids=["neutral-top-p", "all-filters"],
+    [
+        {"min_p": 0.01},
+        {"top_p": 1.0},
+        dict(
+            top_k=1,
+            top_p=0.5,
+            min_p=0.9,
+            top_h=0.4,
+            typical_p=0.2,
+            epsilon_cutoff=0.3,
+            eta_cutoff=0.3,
+        ),
+    ],
+    ids=["min-p", "neutral-top-p", "all-filters"],
 )
 def test_zero_temperature_ignores_filters_and_rng(args, cached_model, filters):
     model, _ = cached_model
@@ -253,3 +265,15 @@ def test_stream_releases_cache_on_early_exit(args, cached_model, monkeypatch, st
         with pytest.raises(RuntimeError, match="forward failed"):
             next(stream)
     assert layer.layer_past is None
+
+
+def test_minimum_tokens_blocks_eos(args, cached_model):
+    model, _ = cached_model  # Prefers token 1, which is EOS here.
+    steps = list(
+        generation.stream_tokens(
+            args, model, [[0]], eos_token_id=1, minimum_tokens=2, maximum_tokens=4
+        )
+    )
+    tokens, start, end, _, done = steps[-1]
+    assert len(steps) == 3 and done.item()
+    assert tokens[0, start.item() : end.item() + 1].tolist() == [0, 0]

@@ -1671,6 +1671,31 @@ class NeoXArgsTextgen(NeoXArgsTemplate):
     Both 1 (default) and 0 (legacy NeoX) disable this filter.
     """
 
+    min_p: float = 0.0
+    """
+    Keep tokens with probability at least min_p times that of the most likely token. Valid range: [0, 1]; 0 disables the filter.
+    """
+
+    top_h: float = 0.0
+    """
+    Entropy budget scaling factor for top-h sampling, considering at most the 100 most likely tokens. Enabled values must be greater than 0 and at most 1; 0 disables top-h sampling.
+    """
+
+    typical_p: float = 1.0
+    """
+    Probability mass of tokens closest to the distribution's expected surprisal. Enabled values must be greater than 0 and less than 1; 1 disables locally typical sampling.
+    """
+
+    epsilon_cutoff: float = 0.0
+    """
+    Minimum conditional probability required for epsilon sampling. Valid range: [0, 1); 0 disables epsilon sampling. Suggested values range from 3e-4 to 9e-4.
+    """
+
+    eta_cutoff: float = 0.0
+    """
+    Entropy-adaptive probability cutoff for eta sampling. Valid range: [0, 1); 0 disables eta sampling. Suggested values range from 3e-4 to 2e-3.
+    """
+
     top_k: int = 0
     """
     Keep the k highest-scoring tokens, including ties; 0 disables the filter. When sampling, values above the padded vocabulary size are capped with a warning.
@@ -1679,13 +1704,18 @@ class NeoXArgsTextgen(NeoXArgsTemplate):
     return_logits: bool = False
     """
     Return processed scores (not raw model logits) for batch item zero, one row per
-    executed decode step, including the EOS decision. When sampling, scores also
-    include temperature scaling and filtering.
+    executed decode step, including the EOS decision. EOS is -inf while minimum_tokens
+    prevents it. When sampling, scores also include temperature scaling and filtering.
     """
 
     maximum_tokens: int = 64
     """
     Maximum number of new token decisions per prompt, subject to the space left in the context window. Zero performs no decode steps.
+    """
+
+    minimum_tokens: int = 0
+    """
+    Suppress EOS for this many new token decisions, in greedy and sampling modes. Cannot exceed maximum_tokens. Does not override explicit stop sequences or the context window.
     """
 
     prompt_end: str = "\n"

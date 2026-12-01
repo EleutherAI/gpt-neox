@@ -84,6 +84,14 @@ def test_gradient_clipping_is_passed_to_deepspeed():
         ("temperature", float("nan")),
         ("top_k", -1),
         ("top_p", 1.01),
+        ("minimum_tokens", -1),
+        ("min_p", -0.01),
+        ("top_h", 1.01),
+        ("typical_p", 0.0),
+        ("typical_p", 1.01),
+        ("epsilon_cutoff", 1.0),
+        ("eta_cutoff", 1.0),
+        ("eta_cutoff", float("nan")),
     ],
 )
 def test_config_rejects_invalid_sampling_before_model_setup(name, value):
