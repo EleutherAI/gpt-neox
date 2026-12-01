@@ -12,7 +12,8 @@
   # per Mistral, Mistral-7B-v0.1 was pretrained with 8192 seqlen
   # and instruction tuned to 16384 seqlen, all with 4096 sliding window
   "seq_length": 8192,
-  "sliding_window_width": 4096,
+  # NeoX's width excludes the current token, so HF's sliding_window of 4096 is 4095 here
+  "sliding_window_width": 4095,
   "max_position_embeddings": 32768,
   "pos_emb": "rotary",
   "rotary_pct": 1,

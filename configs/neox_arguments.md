@@ -376,7 +376,8 @@ Model Arguments
 
     Default = None
 
-    Width of the attention sliding window. Only supported with Flash Attention 2.
+    Number of earlier tokens each token attends to in sliding window attention. HF's
+    `sliding_window` also counts the current token, so it is this value plus one.
 
 - **max_position_embeddings**: int
 
