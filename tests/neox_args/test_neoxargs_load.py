@@ -136,23 +136,21 @@ def test_moe_layer_indices_override_expert_interval(moe_layer_indices, expected)
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    "overwrite_values, match",
+    "overwrite_values",
     [
-        ({"moe_layer_indices": [12]}, "entry 12 is out of range"),
-        ({"moe_layer_indices": [1, 1]}, "more than once"),
-        (
-            {
-                "moe_layer_indices": [11],
-                "attention_config": [[["global"], 11], [["rwkv"], 1]],
-            },
-            "cannot use MoE",
-        ),
+        {"moe_layer_indices": []},
+        {"moe_layer_indices": [12]},
+        {"moe_layer_indices": [1, 1]},
+        {
+            "moe_layer_indices": [11],
+            "attention_config": [[["global"], 11], [["rwkv"], 1]],
+        },
     ],
 )
-def test_invalid_moe_layer_indices_raise(overwrite_values, match):
+def test_invalid_moe_layer_indices_raise(overwrite_values):
     from megatron.neox_arguments import NeoXArgs
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match="moe_layer_indices must list distinct"):
         NeoXArgs.from_ymls(
             get_configs_with_path(MOE_CONFIGS), overwrite_values=overwrite_values
         )
