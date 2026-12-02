@@ -24,7 +24,7 @@ the learning rate of every hidden parameter by depth_mult ** (alpha - 1).
 from collections import defaultdict
 
 from megatron.model.init_functions import get_init_methods, scaled_init_method
-from megatron.model.utils import get_params_for_weight_decay_optimization
+from megatron.model.utils import get_param_shape, get_params_for_weight_decay_optimization
 
 
 def width_mult(neox_args):
@@ -100,7 +100,7 @@ def get_param_groups(model, neox_args):
     def hyperparameters(p, weight_decay):
         if id(p) not in hidden:
             return 1.0, weight_decay, eps / m
-        if p.ndim < 2:
+        if len(get_param_shape(p)) < 2:
             return d ** (alpha - 1), weight_decay, eps / m * d**-alpha
         return d ** (alpha - 1) / m, weight_decay * wd_mult, eps / m * d**-alpha
 

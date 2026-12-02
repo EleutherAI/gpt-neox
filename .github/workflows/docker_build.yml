@@ -1,17 +1,39 @@
 name: docker_build
 
+# The images only hold the dependencies and the fused kernels
 on:
   push:
     branches:
-      - '**'
+      - main
     tags:
       - 'v*'
+    paths:
+      - 'containers/docker/**'
+      - 'requirements/**'
+      - 'megatron/fused_kernels/**'
+      - '.github/workflows/docker_build.yml'
+  pull_request:
+    paths:
+      - 'containers/docker/**'
+      - 'requirements/**'
+      - 'megatron/fused_kernels/**'
+      - '.github/workflows/docker_build.yml'
 
 jobs:
   main:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - file: containers/docker/Dockerfile
+            suffix: ""
+          - file: containers/docker/Dockerfile.TE
+            suffix: "-te"
+          - file: containers/docker/Dockerfile.B200
+            suffix: "-b200"
     env:
-      # every push builds the image, and only main and version tags push it
+      # PRs only build the images, and main and version tags push them
       PUSH: ${{ github.repository == 'EleutherAI/gpt-neox' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     steps:
       - name: Checkout
@@ -27,6 +49,7 @@ jobs:
             type=semver,pattern={{version}}
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
+          flavor: suffix=${{ matrix.suffix }},onlatest=true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -42,7 +65,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: containers/docker/Dockerfile
+          file: ${{ matrix.file }}
           push: ${{ env.PUSH == 'true' }}
           tags: ${{ steps.docker_meta.outputs.tags }}
           labels: ${{ steps.docker_meta.outputs.labels }}

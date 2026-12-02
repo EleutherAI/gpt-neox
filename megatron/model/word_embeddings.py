@@ -19,6 +19,7 @@ from torch.nn.parameter import Parameter
 from megatron import mpu
 from megatron.model.positional_embeddings import SinusoidalPositionalEmbedding
 from megatron.model.init_functions import get_init_methods
+from megatron.model.utils import mark_weight_decay_group
 
 
 class Embedding(torch.nn.Module):
@@ -68,6 +69,12 @@ class Embedding(torch.nn.Module):
             init_method=self.init_method,
         )
         self._word_embeddings_key = "word_embeddings"
+        embedding_groups = (
+            ("input_embeddings",)
+            if neox_args.no_weight_tying
+            else ("input_embeddings", "output_layer")
+        )
+        mark_weight_decay_group([self.word_embeddings.weight], *embedding_groups)
 
         if neox_args.use_bnb_optimizer:
             try:
@@ -93,6 +100,9 @@ class Embedding(torch.nn.Module):
                 self._position_embeddings_key = "position_embeddings"
                 # Initialize the position embeddings.
                 self.init_method(self.position_embeddings.weight)
+                mark_weight_decay_group(
+                    [self.position_embeddings.weight], "position_embeddings"
+                )
             elif self.embedding_type == "sinusoidal":
                 self.position_embeddings = SinusoidalPositionalEmbedding(
                     self.hidden_size
@@ -109,15 +119,15 @@ class Embedding(torch.nn.Module):
             )
             # Initialize the token-type embeddings.
             self.init_method(self.tokentype_embeddings.weight)
+            mark_weight_decay_group(
+                [self.tokentype_embeddings.weight], "input_embeddings"
+            )
         else:
             self.tokentype_embeddings = None
 
         # Embeddings dropout
         self.embedding_dropout = torch.nn.Dropout(embedding_dropout_prob)
         self.opt_pos_emb_offset = neox_args.opt_pos_emb_offset
-
-        # For ticking position ids forward
-        self.layer_past = None
 
     def add_tokentype_embeddings(self, num_tokentypes):
         """Add token-type embedding. This function is provided so we can add
@@ -136,16 +146,15 @@ class Embedding(torch.nn.Module):
         )
         # Initialize the token-type embeddings.
         self.init_method(self.tokentype_embeddings.weight)
+        mark_weight_decay_group([self.tokentype_embeddings.weight], "input_embeddings")
 
     def forward(self, input_ids, position_ids, tokentype_ids=None):
         # Embeddings.
         words_embeddings = self.word_embeddings(input_ids)
         if self.use_pos_emb and self.embedding_type in ["learned", "sinusoidal"]:
             if self.opt_pos_emb_offset:
-                if self.layer_past is not None:
-                    position_ids = position_ids + self.layer_past + 1
-                self.layer_past = position_ids[:, -1]
-                # OPT always adds 2 for some reason, according to the HF implementation
+                # The caller supplies absolute positions, including cached decode steps.
+                # OPT reserves leading rows in its position embedding table.
                 position_ids = position_ids + self.opt_pos_emb_offset
             position_embeddings = self.position_embeddings(position_ids)
             position_embeddings.mul_(self.mup_rp_embedding_mult)

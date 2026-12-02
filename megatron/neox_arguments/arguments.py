@@ -21,6 +21,7 @@ import logging
 import copy
 import torch
 import argparse
+import zlib
 import packaging.version
 from importlib.metadata import version
 
@@ -81,6 +82,82 @@ ZERO_DEFAULTS = {
     "contiguous_gradients": False,
 }
 
+# Deep(er)Speed mixed-precision defaults. Supplying the complete FP16 set is
+# intentional: DeepSpeed only materializes its dynamic-loss-scaling dictionary
+# when at least one of these options is present, and its optimizer wrappers have
+# inconsistent fallback values when that dictionary is absent.
+FP16_DEFAULTS = {
+    "enabled": True,
+    "auto_cast": False,
+    "loss_scale": 0,
+    "initial_scale_power": 16,
+    "loss_scale_window": 1000,
+    "hysteresis": 2,
+    "consecutive_hysteresis": False,
+    "min_loss_scale": 1,
+    "fp16_master_weights_and_grads": False,
+}
+BF16_DEFAULTS = {
+    "enabled": True,
+    "immediate_grad_update": False,
+}
+
+
+def _resolve_precision(precision, config):
+    """Validate DeepSpeed precision options and enable the selected mode."""
+    if isinstance(precision, str):
+        precision = precision.lower()
+    if precision not in (None, "fp16", "bfloat16", "fp32"):
+        raise ValueError(
+            f"Unsupported precision {precision!r}. Use fp16, bfloat16 or fp32."
+        )
+
+    # DeeperSpeed also accepts the older spelling inside its config.
+    if "bfloat16" in config:
+        if "bf16" in config:
+            raise ValueError(
+                "Specify BF16 options only once using 'bf16' or 'bfloat16'."
+            )
+        config["bf16"] = config.pop("bfloat16")
+
+    for key, mode, defaults in (
+        ("fp16", "fp16", FP16_DEFAULTS),
+        ("bf16", "bfloat16", BF16_DEFAULTS),
+    ):
+        if key not in config:
+            continue
+        options = config[key]
+        if not isinstance(options, dict):
+            raise TypeError(f"{key} must be a dictionary")
+        unsupported = sorted(
+            f"{key}.{name}" for name in options if name not in defaults
+        )
+        if unsupported:
+            if key == "fp16" and ("type" in options or "fp16" in options):
+                raise ValueError(
+                    f"Unsupported legacy FP16 configuration: {', '.join(unsupported)}. "
+                    "Remove the legacy keys for FP16. For BF16 replace the fp16 "
+                    "section with top-level 'precision: bfloat16'."
+                )
+            raise ValueError(
+                f"Unsupported {key.upper()} configuration option(s): {', '.join(unsupported)}. "
+                f"Select {mode} with top-level 'precision' or '{key}.enabled'."
+            )
+        if "enabled" in options and not isinstance(options["enabled"], bool):
+            raise TypeError(f"{key}.enabled must be a boolean")
+        if options.get("enabled"):
+            if precision is not None and precision != mode:
+                raise ValueError(
+                    f"{key}.enabled conflicts with precision {precision!r}"
+                )
+            precision = mode
+
+    if precision in ("fp16", "bfloat16"):
+        key = "fp16" if precision == "fp16" else "bf16"
+        config[key] = {**config.get(key, {}), "enabled": True}
+    return precision or "fp32"
+
+
 # NeoX optimizer defaults
 OPT_DEFAULT = "Adam"
 OPT_PARAMS_DEFAULTS = {
@@ -106,6 +183,7 @@ AUTOTUNING_ARGS = (
 DEPRECATED_ARGS = {
     "clip_grad": "gradient_clipping",
     "sparse_attention": None,
+    "sparsity_config": None,
     "deepscale": None,
     "use_mup": None,
     "save_base_shapes": None,
@@ -113,6 +191,14 @@ DEPRECATED_ARGS = {
     "mup_width_scale": None,
     "mup_init_scale": None,
 }
+
+REMOVED_ATTENTION_TYPES = (
+    "local",
+    "sparse_fixed",
+    "sparse_variable",
+    "bigbird",
+    "bslongformer",
+)
 
 MUP_ARGS_REMOVED = (
     "μP no longer uses the mup package or base shapes files. "
@@ -209,50 +295,62 @@ def _validate_qk_norm_args(
         )
 
 
-# Layer types built without a ParallelTransformerLayer, so they cannot hold an MoE block.
-_LAYER_TYPES_WITHOUT_MOE = ("gmlp", "amlp", "rwkv", "mamba")
+DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases")
+WEIGHT_DECAY_EXCLUDE_GROUPS = (
+    *DEFAULT_WEIGHT_DECAY_EXCLUSIONS,
+    "input_embeddings",
+    "position_embeddings",
+    "output_layer",
+    "router",
+    "non_matrix",
+)
 
 
-def _validate_moe_layer_indices(moe_layer_indices, num_layers, attention_config):
-    """Validate an explicit `moe_layer_indices` list before model construction."""
-    if len(moe_layer_indices) == 0:
+def _validate_weight_decay_args(
+    weight_decay,
+    weight_decay_exclude,
+    no_weight_tying,
+    pos_emb,
+    moe_num_experts,
+):
+    """Validate the weight decay exemption options before model construction."""
+    if weight_decay_exclude is None:
+        return
+    if weight_decay == 0:
         raise ValueError(
-            "`moe_layer_indices` is empty, so no layer would use MoE. List at "
-            "least one layer index, set it to null to use `moe_expert_interval`, "
-            "or set `moe_num_experts: 1` for a dense model."
+            "`weight_decay_exclude` cannot be set when `weight_decay` is 0."
         )
 
-    for index in moe_layer_indices:
-        # bool is a subclass of int, but `true` in a list is a config mistake.
-        if not isinstance(index, int) or isinstance(index, bool):
-            raise ValueError(
-                f"`moe_layer_indices` must contain integers; got {index!r}."
-            )
-        if not 0 <= index < num_layers:
-            raise ValueError(
-                f"`moe_layer_indices` entry {index} is out of range: indices are "
-                f"zero-based global decoder layer indices, from 0 to "
-                f"{num_layers - 1} for num_layers={num_layers}."
-            )
-
-    duplicates = sorted(
-        {index for index in moe_layer_indices if moe_layer_indices.count(index) > 1}
-    )
-    if duplicates:
+    exclude = weight_decay_exclude
+    unknown = [group for group in exclude if group not in WEIGHT_DECAY_EXCLUDE_GROUPS]
+    if unknown:
         raise ValueError(
-            f"`moe_layer_indices` lists these layers more than once: {duplicates}."
+            f"Unknown `weight_decay_exclude` group(s) {unknown}; choose from "
+            + ", ".join(repr(group) for group in WEIGHT_DECAY_EXCLUDE_GROUPS)
+            + "."
         )
 
-    unsupported = [
-        f"{index} ({attention_config[index]})"
-        for index in moe_layer_indices
-        if attention_config[index] in _LAYER_TYPES_WITHOUT_MOE
-    ]
-    if unsupported:
+    if not no_weight_tying and ("input_embeddings" in exclude) != (
+        "output_layer" in exclude
+    ):
         raise ValueError(
-            "`moe_layer_indices` points to layers that cannot use MoE: "
-            f"{', '.join(unsupported)}. Only transformer layers have an MLP "
-            "that can be replaced with an MoE block."
+            "With tied embeddings (`no_weight_tying: false`) the input embedding "
+            "and the output layer are the same tensor, so exempting one exempts "
+            "the other. List both 'input_embeddings' and 'output_layer' in "
+            "`weight_decay_exclude`, or neither."
+        )
+
+    if "position_embeddings" in exclude and pos_emb not in ("learned", "rpe"):
+        raise ValueError(
+            "`weight_decay_exclude: ['position_embeddings']` requires learned "
+            f"position parameters (`pos_emb: learned` or `rpe`), but `pos_emb` is "
+            f"{pos_emb!r}."
+        )
+
+    if "router" in exclude and moe_num_experts <= 1:
+        raise ValueError(
+            "`weight_decay_exclude: ['router']` requires a mixture-of-experts "
+            "model (`moe_num_experts` > 1)."
         )
 
 
@@ -685,7 +783,7 @@ class NeoXArgs(*BASE_CLASSES):
         )
         args_parsed, _ = parser.parse_known_args(input_args)
         megatron_config = json.loads(
-            base64.urlsafe_b64decode(args_parsed.megatron_config).decode("utf-8")
+            zlib.decompress(base64.urlsafe_b64decode(args_parsed.megatron_config))
         )
         if args_parsed.deepspeed_config is not None:
             overwrite_values = cls.set_up_autotuning(
@@ -731,7 +829,7 @@ class NeoXArgs(*BASE_CLASSES):
             # Check to make sure the key is not already changed from defaults, and raise an exception if it is
             # This is to prevent users from accidentally writing arguments both in deepspeed_extra_args and in the base level
             # of the configuration file
-            if hasattr(neox_args, key):
+            if key in neox_args:
                 raise ValueError(
                     f"Key {key} is already specified elsewhere. Reading in a different value from the 'deepspeed_extra_args' option in the configuration file will cause undefined behavior."
                 )
@@ -832,8 +930,10 @@ class NeoXArgs(*BASE_CLASSES):
         neox_args = self.get_parent_class_value_dict(
             *self.__class__.__bases__, only_non_defaults=True
         )
+        # Linux limits a single argument to 128 KiB, and long lists of data paths
+        # exceed that unless the config is compressed
         encoded_mega_config = base64.urlsafe_b64encode(
-            json.dumps(neox_args).encode("utf-8")
+            zlib.compress(json.dumps(neox_args).encode("utf-8"))
         ).decode("utf-8")
         args_list.append(str(encoded_mega_config))
         return args_list
@@ -849,6 +949,11 @@ class NeoXArgs(*BASE_CLASSES):
         config = self.get_parent_class_value_dict_extra_ds(
             NeoXArgsDeepspeedConfig, only_non_defaults=True
         )
+        precision = _resolve_precision(self.precision, config)
+        if precision == "fp16":
+            config["fp16"] = {**FP16_DEFAULTS, **config["fp16"]}
+        elif precision == "bfloat16":
+            config["bf16"] = {**BF16_DEFAULTS, **config["bf16"]}
         return config
 
     @property
@@ -1164,40 +1269,23 @@ class NeoXArgs(*BASE_CLASSES):
             }
         )
 
-        # derive precision
-        if self.fp16 and self.fp16.get("enabled", False):
-            if self.precision is None:
-                self.update_value("precision", "fp16")
-            else:
-                fp16_conflict = "DeepSpeed fp16 field was set but precision conflicts"
-                assert self.precision == "fp16", fp16_conflict
+        # Keep one copy of each precision section when serializing to workers.
+        # Both NeoX and DeepSpeed must select the same model dtype.
+        config = self.get_parent_class_value_dict_extra_ds(
+            NeoXArgsDeepspeedConfig, only_non_defaults=True
+        )
+        self.precision = _resolve_precision(self.precision, config)
+        self.fp16 = config.get("fp16")
+        self.bf16 = config.get("bf16")
+        if self.deepspeed_extra_args is not None:
+            self.deepspeed_extra_args = {
+                key: value
+                for key, value in self.deepspeed_extra_args.items()
+                if key not in ("fp16", "bf16", "bfloat16")
+            }
 
-        if self.bf16 and self.bf16.get("enabled", False):
-            if self.precision is None:
-                self.update_value("precision", "bfloat16")
-            else:
-                bf16_conflict = "DeepSpeed bf16 field was set but precision conflicts"
-                assert self.precision == "bfloat16", bf16_conflict
-
-        if self.precision == "fp16":
-            if isinstance(self.fp16, dict) and len(self.fp16) > 0:
-                fp16_args = copy.deepcopy(self.fp16)
-                fp16_args["enabled"] = True
-            else:
-                fp16_args = {"type": "fp16", "enabled": True}
-            self.update_value("fp16", fp16_args)
-        elif self.precision == "bfloat16":
-            if not self.bf16:
-                bf_config = {"bf16": {"enabled": True}}
-                # dt_config = {"grad_accum_dtype": "fp32"}
-                if self.deepspeed_extra_args is None:
-                    self.update_value("deepspeed_extra_args", bf_config)
-                else:
-                    extra_args = copy.deepcopy(self.deepspeed_extra_args)
-                    extra_args.update(bf_config)
-                    self.update_value("deepspeed_extra_args", extra_args)
-
-            zero_stage = self.zero_optimization["stage"]
+        if self.precision == "bfloat16":
+            zero_stage = (self.zero_optimization or ZERO_DEFAULTS)["stage"]
             if self.data_types is None:
                 fp32_grad_accum = False
             else:
@@ -1208,8 +1296,6 @@ class NeoXArgs(*BASE_CLASSES):
                 logging.warn(
                     "Outstanding DeepSpeed issue means that pp>0, zero1, and bf16 will break without fp32 grads"
                 )
-        else:
-            self.update_value("precision", "fp32")
 
         # zero optimization
         if self.zero_optimization is None:
@@ -1235,6 +1321,8 @@ class NeoXArgs(*BASE_CLASSES):
             raise ke
 
         # optimizer and scheduler
+        if self.weight_decay_exclude is None and self.weight_decay != 0:
+            self.weight_decay_exclude = list(DEFAULT_WEIGHT_DECAY_EXCLUSIONS)
         opt_params = self.optimizer or {
             "type": OPT_DEFAULT,
             "params": OPT_PARAMS_DEFAULTS,
@@ -1262,9 +1350,6 @@ class NeoXArgs(*BASE_CLASSES):
                     "total_num_steps": self.lr_decay_iters or self.train_iters,
                 },
             }
-
-        # Fp16 loss scaling.
-        self.update_value("dynamic_loss_scale", self.loss_scale is None)
 
         # Update 'is pipe parallel' flag
         # if we set pipe_parallel_size to 0, GPT2ModelPipe.to_sequential() is called, and we run training with
@@ -1302,6 +1387,13 @@ class NeoXArgs(*BASE_CLASSES):
         assert (
             len(self.attention_config) == self.num_layers
         ), "Length of attention config list must equal num_layers"
+        removed = set(self.attention_config) & set(REMOVED_ATTENTION_TYPES)
+        if removed:
+            raise ValueError(
+                f"Attention types {sorted(removed)} used DeepSpeed's block-sparse attention, "
+                "which has been removed. For sliding window attention, use flash attention "
+                "with sliding_window_width."
+            )
         for item in self.attention_config:
             assert (
                 item in ATTENTION_TYPE_CHOICES
@@ -1368,11 +1460,6 @@ class NeoXArgs(*BASE_CLASSES):
                     "flash"
                 }, "inter_document_attention_masking requires flash attention in every layer"
 
-        # Sparsity config
-        if self.sparsity_config is None:
-            # Can't have a default value as an empty dict so need to set it here
-            self.update_value("sparsity_config", {})
-
         # Multi-query or grouped-query attention settings
         if self.num_kv_heads is not None:
             # need KV heads <= query heads, and KV heads dividing query heads evenly
@@ -1381,10 +1468,6 @@ class NeoXArgs(*BASE_CLASSES):
             ), "num_kv_heads must evenly divide num_attention_heads and be no greater than it"
 
             if self.num_kv_heads < self.num_attention_heads:
-                # GQA / MQA not compatible with sparse attention configurations
-                assert (
-                    not self.sparsity_config
-                ), "Sparse attention not compatible with GQA or MQA"
                 assert all(
                     (attn_type == "flash") or (attn_type == "global")
                     for attn_type in self.attention_config
@@ -1491,10 +1574,12 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
-        unsupported_attention = sorted(set(self.attention_config) - {"global"})
+        unsupported_attention = sorted(
+            set(self.attention_config) - {"global", "flash"}
+        )
         if unsupported_attention:
             raise ValueError(
-                f"parameterization: {name} supports global attention only. "
+                f"parameterization: {name} supports global and flash attention only. "
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
@@ -1502,6 +1587,15 @@ class NeoXArgs(*BASE_CLASSES):
         # the current codebase assumes running with deepspeed only
         if not self.deepspeed:
             return False
+
+        for name, valid in (
+            ("temperature", self.temperature >= 0),
+            ("top_k", self.top_k >= 0),
+            ("top_p", 0 <= self.top_p <= 1),
+            ("maximum_tokens", self.maximum_tokens >= 0),
+        ):
+            if not valid:
+                raise ValueError(f"{name} is out of range: {getattr(self, name)}")
 
         if self.attn_softmax_clipping:
             if self.attn_softmax_clipping_zeta < 1.0:
@@ -1519,21 +1613,9 @@ class NeoXArgs(*BASE_CLASSES):
                     "`attn_softmax_clipping` is not supported with "
                     "`te_mha` or `te_fp8_mha`."
                 )
-            unsupported_attention = sorted(
-                set(self.attention_config)
-                & {
-                    "flash",
-                    "local",
-                    "sparse_fixed",
-                    "sparse_variable",
-                    "bigbird",
-                    "bslongformer",
-                }
-            )
-            if unsupported_attention:
+            if "flash" in self.attention_config:
                 raise ValueError(
-                    "`attn_softmax_clipping` is not supported by attention "
-                    f"types: {', '.join(unsupported_attention)}."
+                    "`attn_softmax_clipping` is not supported by attention types: flash."
                 )
 
         # learning rate
@@ -1604,12 +1686,13 @@ class NeoXArgs(*BASE_CLASSES):
             te_mha=self.te_mha or self.te_fp8_mha,
         )
 
-        if self.moe_num_experts > 1 and self.moe_layer_indices is not None:
-            _validate_moe_layer_indices(
-                moe_layer_indices=self.moe_layer_indices,
-                num_layers=self.num_layers,
-                attention_config=self.attention_config,
-            )
+        _validate_weight_decay_args(
+            weight_decay=self.weight_decay,
+            weight_decay_exclude=self.weight_decay_exclude,
+            no_weight_tying=self.no_weight_tying,
+            pos_emb=self.pos_emb,
+            moe_num_experts=self.moe_num_experts,
+        )
 
         if self.seq_length is not None:
             if not (self.max_position_embeddings >= self.seq_length):
@@ -1885,7 +1968,7 @@ class NeoXArgs(*BASE_CLASSES):
                     )
                     return False
 
-        for field_name in ["fp16", "amp", "flops_profiler"]:
+        for field_name in ["fp16", "bf16", "amp", "flops_profiler"]:
             value = getattr(self, field_name)
             if isinstance(value, dict):
                 if not "enabled" in value:

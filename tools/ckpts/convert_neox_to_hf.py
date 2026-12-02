@@ -377,18 +377,15 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 "bos_token_id": tokenizer.eod,
                 "eos_token_id": tokenizer.eod,
                 "rope_theta": get_key(neox_config, "rotary-emb-base", 10000.0),
+                "rope_scaling": get_key(neox_config, "rope-scaling"),
             }
         )
 
         if architecture == "mistral":
             # mistral-specific options
-            args.update(
-                {
-                    "sliding_window": get_key(
-                        neox_config, "sliding-window-width", 4096
-                    ),
-                }
-            )
+            # HF's sliding_window counts the current token, and NeoX's width does not
+            width = get_key(neox_config, "sliding-window-width")
+            args.update({"sliding_window": width + 1 if width is not None else None})
             hf_config = MistralConfig(**args)
         elif architecture == "llama":
             hf_config = LlamaConfig(attention_bias=bias_mode == "all", **args)
@@ -554,38 +551,24 @@ def convert(
         hf_transformer = hf_model.model
 
     if precision == "auto":
-        print("Auto-detecting precision to save model into...")
-        # save model in FP16 if Deepspeed fp16 was used in config, else 32 bit
-        fp16 = get_key(loaded_config, "fp16")
-
-        if fp16:
-            try:
-                # current behavior is to pass "fp16": {"enabled": true}, when using upstream Deepspeed
-                if fp16["enabled"]:
-                    hf_model.half()
-                    print("Saving weights in fp16 precision...")
-            except:
-                try:
-                    # attempt to access bf16 dict in yaml file, if fp16 not enabled
-                    bf16 = get_key(loaded_config, "bf16")
-                    if bf16:
-                        hf_model.to(dtype=torch.bfloat16)
-                        print("Saving weights in bf16 precision...")
-                except:
-                    hf_model.to(dtype=torch.float)
-                    print(
-                        "Model not trained in fp16 / bf16 mixed precision, saving weights in fp32..."
-                    )
-    else:
-        name_to_dtype = {
-            "bf16": torch.bfloat16,
-            "fp16": torch.float16,
-            "fp32": torch.float,
-        }
-        print(f"Saving model into specified {precision} precision...")
-        hf_model.to(dtype=name_to_dtype[precision])
+        fp16 = get_key(loaded_config, "fp16") or {}
+        bf16 = get_key(loaded_config, "bf16") or {}
+        neox_precision = get_key(loaded_config, "precision")
+        if fp16.get("enabled"):
+            neox_precision = "fp16"
+        elif bf16.get("enabled"):
+            neox_precision = "bfloat16"
+        precision = {"fp16": "fp16", "bfloat16": "bf16"}.get(neox_precision, "fp32")
+    name_to_dtype = {
+        "bf16": torch.bfloat16,
+        "fp16": torch.float16,
+        "fp32": torch.float,
+    }
+    print(f"Saving model into {precision} precision...")
+    hf_model.to(dtype=name_to_dtype[precision])
 
     mp_partitions = get_key(loaded_config, "model-parallel-size")
+    gpt_j_residual = get_key(loaded_config, "gpt-j-residual", False)
 
     # Sequential saves all model states from an MP rank in one file.
     # so we only load the MP ranks only once and index into them with get_state().
@@ -717,13 +700,13 @@ def convert(
                     dim=0,
                 )
 
-        # LinearWithTPSplitBias
+        # With gpt_j_residual, each TP rank adds its row-parallel bias before the
+        # reduce, so the ranks' biases sum. Otherwise every rank holds the full bias.
         for key, hf_key in ARCH["ROW_PARALLEL_BIAS_KEYS"].items():
-            state_dict[hf_key] = sum(
-                get_state(
-                    loaded_tp_ranks, key, layer_idx=layer_i + 2, sequential=sequential
-                )
+            biases = get_state(
+                loaded_tp_ranks, key, layer_idx=layer_i + 2, sequential=sequential
             )
+            state_dict[hf_key] = sum(biases) if gpt_j_residual else biases[0]
 
         # Just take one
         if "attention.bias" in hf_layer.state_dict():
@@ -939,6 +922,7 @@ def main(input_args=None, overwrite_values=None):
         architecture=args.architecture,
         is_rm=is_rm,
         pad_token_id=args.pad_token_id,
+        precision=args.precision,
     )
 
     # Save to disk.
