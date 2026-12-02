@@ -37,6 +37,7 @@ from megatron.model.activations import get_activation
 from megatron.model.utils import (
     exists,
     get_fusion_type,
+    mark_weight_decay_group,
     reduce_weight_grads_from_model_parallel_region,
 )
 from megatron.model.positional_embeddings import (
@@ -399,6 +400,9 @@ class ParallelLinear(nn.Module):
                     parallel_output=False,
                     skip_bias_add=False,
                 )
+
+        # the untied output projection (or the reward-model head)
+        mark_weight_decay_group(self.parameters(), "output_layer")
 
     def forward(self, hidden_states):
         if self.output_multiplier != 1.0:
