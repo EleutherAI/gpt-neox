@@ -536,6 +536,14 @@ def convert(
             " supported by these Huggingface model classes."
         )
 
+    output_logit_scale = get_key(loaded_config, "output_logit_scale", 1.0)
+    if output_logit_scale != 1.0:
+        raise NotImplementedError(
+            f"ERROR: Provided config sets output_logit_scale to {output_logit_scale}, but none of the"
+            " Huggingface architectures this script exports to scale the output logits, so the"
+            " exported model would not match the NeoX model."
+        )
+
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
