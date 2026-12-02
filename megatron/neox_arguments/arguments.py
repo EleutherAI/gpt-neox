@@ -190,6 +190,7 @@ AUTOTUNING_ARGS = (
 DEPRECATED_ARGS = {
     "clip_grad": "gradient_clipping",
     "sparse_attention": None,
+    "sparsity_config": None,
     "deepscale": None,
     "use_mup": None,
     "save_base_shapes": None,
@@ -197,6 +198,14 @@ DEPRECATED_ARGS = {
     "mup_width_scale": None,
     "mup_init_scale": None,
 }
+
+REMOVED_ATTENTION_TYPES = (
+    "local",
+    "sparse_fixed",
+    "sparse_variable",
+    "bigbird",
+    "bslongformer",
+)
 
 MUP_ARGS_REMOVED = (
     "μP no longer uses the mup package or base shapes files. "
@@ -1329,6 +1338,13 @@ class NeoXArgs(*BASE_CLASSES):
         assert (
             len(self.attention_config) == self.num_layers
         ), "Length of attention config list must equal num_layers"
+        removed = set(self.attention_config) & set(REMOVED_ATTENTION_TYPES)
+        if removed:
+            raise ValueError(
+                f"Attention types {sorted(removed)} used DeepSpeed's block-sparse attention, "
+                "which has been removed. For sliding window attention, use flash attention "
+                "with sliding_window_width."
+            )
         for item in self.attention_config:
             assert (
                 item in ATTENTION_TYPE_CHOICES
@@ -1395,11 +1411,6 @@ class NeoXArgs(*BASE_CLASSES):
                     "flash"
                 }, "inter_document_attention_masking requires flash attention in every layer"
 
-        # Sparsity config
-        if self.sparsity_config is None:
-            # Can't have a default value as an empty dict so need to set it here
-            self.update_value("sparsity_config", {})
-
         # Multi-query or grouped-query attention settings
         if self.num_kv_heads is not None:
             # need KV heads <= query heads, and KV heads dividing query heads evenly
@@ -1408,10 +1419,6 @@ class NeoXArgs(*BASE_CLASSES):
             ), "num_kv_heads must evenly divide num_attention_heads and be no greater than it"
 
             if self.num_kv_heads < self.num_attention_heads:
-                # GQA / MQA not compatible with sparse attention configurations
-                assert (
-                    not self.sparsity_config
-                ), "Sparse attention not compatible with GQA or MQA"
                 assert all(
                     (attn_type == "flash") or (attn_type == "global")
                     for attn_type in self.attention_config
@@ -1518,10 +1525,12 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
-        unsupported_attention = sorted(set(self.attention_config) - {"global"})
+        unsupported_attention = sorted(
+            set(self.attention_config) - {"global", "flash"}
+        )
         if unsupported_attention:
             raise ValueError(
-                f"parameterization: {name} supports global attention only. "
+                f"parameterization: {name} supports global and flash attention only. "
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
@@ -1548,21 +1557,9 @@ class NeoXArgs(*BASE_CLASSES):
                     "`attn_softmax_clipping` is not supported with "
                     "`te_mha` or `te_fp8_mha`."
                 )
-            unsupported_attention = sorted(
-                set(self.attention_config)
-                & {
-                    "flash",
-                    "local",
-                    "sparse_fixed",
-                    "sparse_variable",
-                    "bigbird",
-                    "bslongformer",
-                }
-            )
-            if unsupported_attention:
+            if "flash" in self.attention_config:
                 raise ValueError(
-                    "`attn_softmax_clipping` is not supported by attention "
-                    f"types: {', '.join(unsupported_attention)}."
+                    "`attn_softmax_clipping` is not supported by attention types: flash."
                 )
 
         # learning rate

@@ -135,12 +135,6 @@ def test_attention_softmax_clipping_rejects_unsupported_backends(monkeypatch):
     with pytest.raises(ValueError, match="not supported with `te_mha`"):
         _make_neox_args(attn_softmax_clipping=True, te_mha=True)
 
-    with pytest.raises(ValueError, match="not supported by attention types: local"):
-        _make_neox_args(
-            attn_softmax_clipping=True,
-            attention_config=[[["local"], "all"]],
-        )
-
     monkeypatch.setattr(neox_arguments, "version", lambda _: "2.5.6")
     with pytest.raises(ValueError, match="not supported by attention types: flash"):
         _make_neox_args(

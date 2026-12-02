@@ -376,7 +376,8 @@ Model Arguments
 
     Default = None
 
-    Width of the attention sliding window. Only supported with Flash Attention 2.
+    Number of earlier tokens each token attends to in sliding window attention. HF's
+    `sliding_window` also counts the current token, so it is this value plus one.
 
 - **max_position_embeddings**: int
 
@@ -513,42 +514,16 @@ Model Arguments
     The first item in the list specifies the attention type(s), and should be a list of strings. The second item
     specifies the number of times to repeat those attention types in the full list.
 
-    attention type choices:  [global, local, sparse_fixed, sparse_variable, bslongformer, bigbird, "gmlp", "amlp", "flash", "mamba", "rwkv"]
+    attention type choices:  [global, "gmlp", "amlp", "flash", "mamba", "rwkv"]
 
     So a 12 layer network with only global attention could be specified like:
         [[[`global`], 12]]
 
-    or a 12 layer network with alternating global / local like:
-        [[[`global`, `local`], 6]]
+    or a 12 layer network with alternating global / flash like:
+        [[[`global`, `flash`], 6]]
 
     If none is specified, this defaults to
         [[[`global`], n_layers]]
-
-- **sparsity_config**: dict
-
-    Default = None
-
-    Sparsity configuration dict as defined in https://www.deepspeed.ai/docs/config-json/#sparse-attention
-
-    Note that since neox is autoregressive, attention is always "unidirectional" and `horizontal_global_attention` is
-    always false.
-
-    The main difference between our sparsity config and deepspeed's is that `mode` is ignored - since it is instead
-    specified in attention_config defining each layer.
-
-    An example config is given below:
-          "sparsity_config": {
-            "block": 16,
-            "different_layout_per_head": true,
-            "num_local_blocks": 4,
-            "num_global_blocks": 1,
-            "num_different_global_patterns": 4,
-            "num_random_blocks": 0,
-            "local_window_blocks": [4],
-            "global_block_indices": [0],
-            "global_block_end_indices": None,
-            "num_sliding_window_blocks": 3
-          }
 
 - **num_unique_layers**: int
 
@@ -664,9 +639,8 @@ Model Arguments
 
     Apply soft_clip to attention probabilities using
     ``clip((zeta - gamma) * softmax(logits) + gamma, 0, 1)``. This is supported
-    by global attention and aMLP tiny attention, but not by Flash, Transformer
-    Engine, or sparse attention backends. When false, the zeta and gamma
-    arguments are ignored.
+    by global attention and aMLP tiny attention, but not by Flash or Transformer
+    Engine. When false, the zeta and gamma arguments are ignored.
 
 - **attn_softmax_clipping_zeta**: float
 
@@ -1215,7 +1189,7 @@ Text Generation arguments
 
     Default = False
 
-    False reuses cached attention keys/values during generation. True recomputes the full sequence at every step; use it for sparse attention models.
+    False reuses cached attention keys/values during generation. True recomputes the full sequence at every step.
 
 - **eval_results_prefix**: str
 
