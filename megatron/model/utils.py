@@ -24,53 +24,75 @@ from types import GeneratorType
 import torch.distributed as dist
 
 import importlib
-from typing import List, Dict, Any
+from typing import Any, Dict, Iterable
+
+
+NORM_MODULES = (
+    "GroupNorm",
+    "LayerNorm",
+    "RMSNorm",
+    "ScaleNorm",
+    "TELayerNorm",
+    "TERMSNorm",
+    "MixedFusedLayerNorm",
+    "MixedFusedRMSNorm",
+)
+
+
+def mark_weight_decay_group(params: Iterable[torch.nn.Parameter], *groups: str):
+    """Assign parameter roles for optimizer grouping, including both roles of tied weights."""
+    for param in params:
+        param._weight_decay_groups = groups
+
+
+def get_param_shape(param):
+    # ZeRO-3 partitions parameters as they are built and keeps the full shape in ds_shape
+    return getattr(param, "ds_shape", param.shape)
+
+
+def _is_weight_decay_exempt(module_, name, param, exclude):
+    if getattr(param, "_no_weight_decay", False):
+        return True
+    if any(g in exclude for g in getattr(param, "_weight_decay_groups", ())):
+        return True
+    is_norm = type(module_).__name__ in NORM_MODULES
+    # Transformer Engine's fused layers own their normalization and projection parameters.
+    if "norms" in exclude and (
+        is_norm or name in ("layer_norm_weight", "layer_norm_bias")
+    ):
+        return True
+    if "biases" in exclude and (
+        name == "bias" or name.endswith("_bias") or (is_norm and name == "offset")
+    ):
+        return True
+    return "non_matrix" in exclude and len(get_param_shape(param)) < 2
 
 
 def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
-    """
-    Divide params into with-weight-decay and without-weight-decay groups.
-    Layernorms and biases will have no weight decay but the rest will.
-    """
-    weight_decay_params = {"params": [], "name": "weight_decay_params"}
+    """Group parameters for the optimizer in model registration order."""
+    weight_decay_params = {
+        "params": [],
+        "weight_decay": neox_args.weight_decay,
+        "name": "weight_decay_params",
+    }
     no_weight_decay_params = {
         "params": [],
         "weight_decay": 0.0,
         "name": "no_weight_decay_params",
     }
 
-    def is_no_weight_decay_module(module_: Any) -> bool:
-        return (
-            type(module_).__name__
-            in [
-                "LayerNorm",
-                "RMSNorm",
-                "ScaleNorm",
-                "TELayerNorm",
-                "TERMSNorm",
-                "MixedFusedLayerNorm",
-                "MixedFusedRMSNorm",
-            ]
-            or neox_args.weight_decay == 0.0
-        )
-
-    for module_ in module.modules():
-        if is_no_weight_decay_module(module_):
-            no_weight_decay_params["params"].extend(
-                [p for p in module_._parameters.values() if p is not None]
-            )
-        else:
-            for name, param in module_._parameters.items():
-                if param is None:
-                    continue
-                if name == "bias" or getattr(param, "_no_weight_decay", False):
-                    no_weight_decay_params["params"].append(param)
-                else:
-                    weight_decay_params["params"].append(param)
-
     if neox_args.weight_decay == 0.0:
+        no_weight_decay_params["params"] = list(module.parameters())
         # Only return a single param group to minimize calls to compressed_allreduce with onebitadam
         return [no_weight_decay_params]
+
+    exclude = set(neox_args.weight_decay_exclude)
+    for full_name, param in module.named_parameters():
+        owner, _, name = full_name.rpartition(".")
+        if _is_weight_decay_exempt(module.get_submodule(owner), name, param, exclude):
+            no_weight_decay_params["params"].append(param)
+        else:
+            weight_decay_params["params"].append(param)
     return weight_decay_params, no_weight_decay_params
 
 
@@ -256,109 +278,6 @@ def _set_use_cache(modules, value: bool):
     use_cache is used to decide whether we cache past key value activations or not in inference.
     """
     recursive_setattr(modules, "use_cache", value, assert_type=bool)
-
-
-def configure_sparse_attention(neox_args, attention_type, num_attention_heads, mpu):
-    from deepspeed.ops.sparse_attention import (
-        SparseSelfAttention,
-        VariableSparsityConfig,
-        FixedSparsityConfig,
-        BigBirdSparsityConfig,
-        BSLongformerSparsityConfig,
-    )
-    from deepspeed.ops.sparse_attention.sparsity_config import (
-        LocalSlidingWindowSparsityConfig,
-    )
-
-    if attention_type == "sparse_fixed":
-        # you can think of local window size as `block_size` * `num_local_blocks`.
-        # so if you wanted to set a local window size of 256, set block size to 16 and `num_local_blocks` to 16
-        sparsity_config = FixedSparsityConfig(
-            num_heads=num_attention_heads,
-            block=neox_args.sparsity_config.get("block", 16),
-            different_layout_per_head=neox_args.sparsity_config.get(
-                "different_layout_per_head", False
-            ),
-            num_local_blocks=neox_args.sparsity_config.get("num_local_blocks", 4),
-            num_global_blocks=neox_args.sparsity_config.get("num_global_blocks", 1),
-            num_different_global_patterns=neox_args.sparsity_config.get(
-                "num_different_global_patterns", 1
-            ),
-            attention="unidirectional",
-            horizontal_global_attention=False,
-        )
-    elif attention_type == "sparse_variable":
-        sparsity_config = VariableSparsityConfig(
-            num_heads=num_attention_heads,
-            block=neox_args.sparsity_config.get("block", 16),
-            different_layout_per_head=neox_args.sparsity_config.get(
-                "different_layout_per_head", False
-            ),
-            num_random_blocks=neox_args.sparsity_config.get("num_random_blocks", 0),
-            local_window_blocks=neox_args.sparsity_config.get(
-                "local_window_blocks", [4]
-            ),
-            global_block_indices=neox_args.sparsity_config.get(
-                "global_block_indices", [0]
-            ),
-            global_block_end_indices=neox_args.sparsity_config.get(
-                "global_block_end_indices", None
-            ),
-            attention="unidirectional",
-            horizontal_global_attention=False,
-        )
-    elif attention_type == "local":
-        # can configure with `num_local_blocks` or `num_sliding_window_blocks`
-        num_local_blocks = neox_args.sparsity_config.get(
-            "num_local_blocks",
-            neox_args.sparsity_config.get("num_sliding_window_blocks", 4),
-        )
-        sparsity_config = LocalSlidingWindowSparsityConfig(
-            num_heads=num_attention_heads,
-            block=neox_args.sparsity_config.get("block", 16),
-            num_sliding_window_blocks=num_local_blocks,
-            attention="unidirectional",
-        )
-    elif attention_type == "bigbird":
-        sparsity_config = BigBirdSparsityConfig(
-            num_heads=num_attention_heads,
-            block=neox_args.sparsity_config.get("block", 16),
-            different_layout_per_head=neox_args.sparsity_config.get(
-                "different_layout_per_head", False
-            ),
-            num_random_blocks=neox_args.sparsity_config.get("num_random_blocks", 1),
-            num_sliding_window_blocks=neox_args.sparsity_config.get(
-                "num_sliding_window_blocks", 3
-            ),
-            num_global_blocks=neox_args.sparsity_config.get("num_global_blocks", 1),
-            attention="unidirectional",
-        )
-    elif attention_type == "bslongformer":
-        sparsity_config = BSLongformerSparsityConfig(
-            num_heads=num_attention_heads,
-            block=neox_args.sparsity_config.get("block", 16),
-            different_layout_per_head=neox_args.sparsity_config.get(
-                "different_layout_per_head", False
-            ),
-            num_sliding_window_blocks=neox_args.sparsity_config.get(
-                "num_sliding_window_blocks", 3
-            ),
-            global_block_indices=neox_args.sparsity_config.get(
-                "global_block_indices", [0]
-            ),
-            global_block_end_indices=neox_args.sparsity_config.get(
-                "global_block_end_indices", None
-            ),
-            attention="unidirectional",
-        )
-    else:
-        raise ValueError(f"Attention type {attention_type} not recognized")
-    return SparseSelfAttention(
-        sparsity_config=sparsity_config,
-        max_seq_length=neox_args.seq_length,
-        attn_mask_mode="add",
-        mpu=mpu,
-    )
 
 
 def get_fusion_type(neox_args):

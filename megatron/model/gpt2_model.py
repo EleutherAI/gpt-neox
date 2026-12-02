@@ -22,7 +22,12 @@ import torch
 import torch.nn as nn
 from collections import defaultdict
 
-from megatron.model.utils import Lambda, SequentialWrapper, recursive_setattr
+from megatron.model.utils import (
+    Lambda,
+    SequentialWrapper,
+    mark_weight_decay_group,
+    recursive_setattr,
+)
 from megatron.model.norms import get_norm
 from megatron.model.parameterization import (
     get_init_methods_for_parameterization,
@@ -303,6 +308,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 max_distance=self.neox_args.rpe_max_distance,
                 heads=self.neox_args.num_attention_heads,
             )
+            mark_weight_decay_group(rpe_emb.parameters(), "position_embeddings")
 
         # Transformer layers
         for i in range(self.neox_args.num_layers):

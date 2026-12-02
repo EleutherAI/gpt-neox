@@ -76,6 +76,29 @@ def test_gradient_clipping_is_passed_to_deepspeed():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("maximum_tokens", -1),
+        ("temperature", -0.1),
+        ("temperature", float("nan")),
+        ("top_k", -1),
+        ("top_p", 1.01),
+    ],
+)
+def test_config_rejects_invalid_sampling_before_model_setup(name, value):
+    from megatron.neox_arguments import NeoXArgs
+
+    with pytest.raises(ValueError, match=name):
+        NeoXArgs.from_ymls(
+            get_configs_with_path(
+                ["125M.yml", "local_setup.yml", "cpu_mock_config.yml"]
+            ),
+            overwrite_values={"log_dir": None, name: value},
+        )
+
+
+@pytest.mark.cpu
 def test_clip_grad_with_gradient_clipping_raises():
     from megatron.neox_arguments import NeoXArgs
 
