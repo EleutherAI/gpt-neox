@@ -1522,7 +1522,6 @@ Training Arguments
     loss even when this coefficient is nonzero.
     Training always logs `train/lm_loss`. A nonzero coefficient also enables `train/z_loss`
     (the raw penalty) and `train/lm_loss_with_z_loss` (base loss + coefficient * raw penalty).
-    Weights & Biases also logs `train/z_loss_scaled` (coefficient * raw penalty).
     https://arxiv.org/pdf/2204.02311
     https://arxiv.org/pdf/2309.10305
 

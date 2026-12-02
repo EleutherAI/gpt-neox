@@ -25,7 +25,6 @@ from collections import defaultdict
 
 import math
 import sys
-import warnings
 from contextlib import nullcontext
 
 import torch
@@ -1442,19 +1441,6 @@ def train(
 
     # Turn on training mode which enables dropout.
     model.train()
-
-    if (
-        neox_args.rank == 0
-        and neox_args.train_impl == "normal"
-        and neox_args.fp16_lm_cross_entropy
-        and neox_args.z_loss != 0.0
-    ):
-        warnings.warn(
-            "With fp16_lm_cross_entropy=True and nonzero z_loss, LM training upcasts "
-            "logits to FP32 for cross entropy and Z-loss to avoid FP16 overflow. "
-            "Evaluation uses FP16 cross entropy.",
-            stacklevel=2,
-        )
 
     # Tracking loss.
     total_loss_dict = {}

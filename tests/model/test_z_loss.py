@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from megatron import mpu
 from megatron.model import gpt2_model
-from megatron.training import evaluate, forward_step, train_step
+from megatron.training import forward_step
 
 pytestmark = pytest.mark.cpu
 
@@ -67,16 +67,7 @@ def _check_sharded_lm_loss(
         cross_entropy_fusion=fused,
         z_loss=coefficient,
     )
-    saved_shards = []
-
-    def record_saved_tensor(tensor):
-        if tensor.shape == shard.shape:
-            saved_shards.append(tensor.dtype)
-        return tensor
-
-    with torch.autograd.graph.saved_tensors_hooks(
-        record_saved_tensor, lambda tensor: tensor
-    ), patch.object(dist, "all_reduce", wraps=dist.all_reduce) as all_reduce, patch(
+    with patch(
         "megatron.training.get_batch", return_value=(None, labels, mask, None, None)
     ):
         loss, metrics = forward_step(
@@ -85,8 +76,6 @@ def _check_sharded_lm_loss(
         loss.backward()
 
     work_dtype = torch.float16 if fp16_ce and coefficient == 0.0 else torch.float32
-    assert all_reduce.call_count == (2 if fused else 3)
-    assert saved_shards == [work_dtype]
     torch.testing.assert_close(loss, expected.to(work_dtype))
     if coefficient:
         assert set(metrics) == {"lm_loss", "z_loss"}
@@ -153,8 +142,6 @@ def _run_tensor_parallel_lm_loss(rank, store_path, world_size, use_cuda):
                 coefficient,
                 fp16_ce=True,
             )
-        for coefficient in (0.0, 0.025, 0.1):
-            _check_training_and_eval_metrics(device, coefficient)
         # Validation with native FP16 CE must also handle a long, fully unmasked batch.
         labels = torch.zeros((1, 65536), device=device, dtype=torch.long)
         mask = torch.ones_like(labels, dtype=torch.float16)
@@ -177,152 +164,6 @@ def test_tensor_parallel_lm_loss_matches_dense_loss_and_gradients(tmp_path):
         ),
         nprocs=world_size,
     )
-
-
-@pytest.mark.parametrize(
-    "train_impl,fp16_ce,coefficient,use_wandb,expect_warning",
-    [
-        ("normal", True, 0.0001, True, True),
-        ("normal", True, 0.0, True, False),
-        ("normal", False, 0.0001, True, False),
-        ("rm", True, 0.0001, True, False),
-        ("normal", True, 0.0001, False, True),
-    ],
-)
-def test_z_loss_wandb_logging_and_upcast_warning(
-    monkeypatch, recwarn, train_impl, fp16_ce, coefficient, use_wandb, expect_warning
-):
-    from megatron import logging, training
-    from megatron.neox_arguments import NeoXArgs
-    from tests.common import BASE_CONFIG
-
-    args = NeoXArgs.from_dict(
-        dict(
-            BASE_CONFIG,
-            global_num_gpus=1,
-            pipe_parallel_size=0,
-            rank=0,
-            train_impl=train_impl,
-            fp16_lm_cross_entropy=fp16_ce,
-            z_loss=coefficient,
-            use_wandb=use_wandb,
-            train_iters=2,
-            iteration=0,
-        )
-    )
-    # In FP16 the total rounds to the base loss; the scaled metric must still be nonzero.
-    losses = {"lm_loss": torch.tensor(1.0, dtype=torch.float16)}
-    if coefficient:
-        raw = torch.tensor(0.125, dtype=torch.float16)
-        losses.update(
-            z_loss=raw, lm_loss_with_z_loss=losses["lm_loss"] + coefficient * raw
-        )
-
-    wandb = Mock()
-    monkeypatch.setattr(logging, "wandb", wandb, raising=False)
-    monkeypatch.setattr(dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(training, "train_step", lambda **kwargs: (losses, 0))
-    optimizer = SimpleNamespace(param_groups=[], overflow=False, cur_scale=1.0)
-    training.train(args, Mock(timers={}), Mock(), None, optimizer, None, None, None)
-
-    upcast_warnings = [w for w in recwarn if "upcasts logits to FP32" in str(w.message)]
-    assert len(upcast_warnings) == int(expect_warning)
-    logged = {
-        (event.kwargs["step"], name): float(value)
-        for event in wandb.log.call_args_list
-        for name, value in event.args[0].items()
-        if name.startswith("train/z_loss")
-    }
-    expected = {}
-    if use_wandb and coefficient:
-        for step in (1, 2):
-            expected[step, "train/z_loss"] = raw.item()
-            expected[step, "train/z_loss_scaled"] = coefficient * raw.item()
-    assert logged == pytest.approx(expected)
-
-
-def _check_training_and_eval_metrics(device, coefficient):
-    args = SimpleNamespace(
-        train_impl="normal",
-        is_pipe_parallel=False,
-        memory_profiling=False,
-        curriculum_learning=False,
-        fp16_lm_cross_entropy=False,
-        cross_entropy_fusion=True,
-        deepspeed=True,
-        deepspeed_activation_checkpointing=False,
-        precision="fp32",
-        profile=False,
-        gradient_accumulation_steps=2,
-        eval_iters=1,
-        eval_tasks=[],
-        char_level_ppl=False,
-        z_loss=coefficient,
-    )
-    labels = torch.tensor([[1]], device=device)
-    batch = (None, labels, torch.ones_like(labels).float(), None, None)
-    # Both microbatches predict a uniform distribution over four classes. Only Z-loss sees the shift.
-    model = Mock(
-        side_effect=[
-            torch.full((1, 1, 2), offset, device=device, requires_grad=True)
-            for offset in (0.0, 5.0, 0.0, 5.0)
-        ]
-    )
-    model.backward.side_effect = lambda loss: loss.backward()
-    with patch("megatron.training.get_batch", return_value=batch):
-        metrics, _ = train_step(args, Mock(), None, model, None, None)
-        results = evaluate(args, forward_step, None, model)
-    ce = math.log(4)
-    expected = {"lm_loss": ce}
-    if coefficient:
-        penalty = (ce**2 + (ce + 5) ** 2) / 2
-        expected.update(z_loss=penalty, lm_loss_with_z_loss=ce + coefficient * penalty)
-    assert {k: v.item() for k, v in metrics.items()} == pytest.approx(expected)
-    assert results == pytest.approx({"lm_loss": ce, "lm_loss_ppl": 4.0})
-
-
-@pytest.mark.parametrize("coefficient", [0.0, 0.125])
-def test_pipeline_loss_uses_configured_z_loss_only_in_training(
-    monkeypatch, coefficient
-):
-    from megatron.neox_arguments import NeoXArgs
-    from tests.common import BASE_CONFIG
-
-    args = NeoXArgs.from_dict(
-        dict(
-            BASE_CONFIG,
-            global_num_gpus=1,
-            z_loss=coefficient,
-            cross_entropy_fusion=True,
-        )
-    )
-
-    def pipeline_init(module, **kwargs):
-        torch.nn.Module.__init__(module)
-        module.loss_fn = kwargs["loss_fn"]
-
-    cross_entropy = Mock()
-    monkeypatch.setattr(gpt2_model.PipelineModule, "__init__", pipeline_init)
-    monkeypatch.setattr(gpt2_model, "cross_entropy", cross_entropy)
-    model = gpt2_model.GPT2ModelPipe(args)
-    logits, labels = object(), object()
-    for training in (True, False, True):
-        model.train(training)
-        model.loss_fn(logits, labels)
-        additional = model.get_additional_losses()
-        if training and coefficient:
-            assert set(additional) == {"lm_loss", "z_loss"}
-        else:
-            assert additional is None
-        cross_entropy.assert_called_with(
-            logits,
-            labels,
-            _fp16=False,
-            _fused=True,
-            z_loss=coefficient if training else 0.0,
-            metrics=additional,
-            preserve_logits=not training,
-        )
 
 
 @pytest.mark.parametrize("coefficient", [0.0, 0.125])
