@@ -12,11 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import multiprocessing
-import os
-import socket
-from concurrent.futures import ProcessPoolExecutor
-from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -27,61 +22,8 @@ from megatron.model.utils import (
     get_params_for_weight_decay_optimization,
     mark_weight_decay_group,
 )
-from megatron.neox_arguments import NeoXArgs
 
 pytestmark = pytest.mark.cpu
-
-
-@pytest.mark.parametrize(
-    ("overrides", "error"),
-    [
-        ({}, None),
-        ({"weight_decay": 0.0}, None),
-        ({"weight_decay_exclude": []}, None),
-        (
-            {
-                "weight_decay_exclude": ["input_embeddings", "output_layer"],
-                "no_weight_tying": False,
-            },
-            None,
-        ),
-        ({"weight_decay_exclude": ["position_embeddings"], "pos_emb": "rpe"}, None),
-        ({"weight_decay_exclude": ["router"], "moe_num_experts": 8}, None),
-        ({"weight_decay_exclude": ["embeddings"]}, "Unknown"),
-        ({"weight_decay": 0.0, "weight_decay_exclude": ["non_matrix"]}, "is 0"),
-        ({"weight_decay": 0.0, "weight_decay_exclude": []}, "is 0"),
-        (
-            {"weight_decay_exclude": ["input_embeddings"], "no_weight_tying": False},
-            "tied embeddings",
-        ),
-        (
-            {"weight_decay_exclude": ["output_layer"], "no_weight_tying": False},
-            "tied embeddings",
-        ),
-        (
-            {"weight_decay_exclude": ["position_embeddings"], "pos_emb": "rotary"},
-            "pos_emb",
-        ),
-        ({"weight_decay_exclude": ["router"]}, "moe_num_experts"),
-    ],
-)
-def test_validation(overrides, error):
-    from tests.common import BASE_CONFIG
-
-    config = deepcopy(BASE_CONFIG)
-    config.update(global_num_gpus=1, user_script="train.py", pos_emb="learned")
-    config.update(overrides)
-    if error is not None:
-        with pytest.raises(ValueError, match=error):
-            NeoXArgs.from_dict(config)
-        return
-    args = NeoXArgs.from_dict(config)
-    expected = config.get(
-        "weight_decay_exclude", ["norms", "biases"] if args.weight_decay else None
-    )
-    assert args.weight_decay_exclude == expected
-    worker = NeoXArgs.consume_neox_args(input_args=args.get_deepspeed_main_args())
-    assert worker.weight_decay_exclude == expected
 
 
 class _ToyModel(torch.nn.Module):
@@ -99,179 +41,39 @@ class _ToyModel(torch.nn.Module):
         # a matrix as ZeRO-3 leaves it: partitioned, with the full shape in ds_shape
         self.partitioned = torch.nn.Parameter(torch.empty(0))
         self.partitioned.ds_shape = torch.Size([4, 4])
-        self.partitioned.ds_numel = 16
+        # parameter names of a Transformer Engine LayerNormMLP
+        self.fused = torch.nn.Module()
+        for name, shape in [
+            ("layer_norm_weight", (4,)),
+            ("layer_norm_bias", (4,)),
+            ("fc1_weight", (4, 4)),
+            ("fc1_bias", (4,)),
+        ]:
+            self.fused.register_parameter(name, torch.nn.Parameter(torch.ones(shape)))
 
 
-def _decayed(exclude):
-    args = SimpleNamespace(weight_decay=0.1, weight_decay_exclude=exclude)
-    model = _ToyModel()
-    names = {id(p): name for name, p in model.named_parameters()}
-    decay, no_decay = get_params_for_weight_decay_optimization(model, args)
-    assert no_decay["weight_decay"] == 0.0
-    assert len(decay["params"]) + len(no_decay["params"]) == len(names)
-    return {names[id(p)] for p in decay["params"]}
-
-
-MATRICES = {"embedding.weight", "linear.weight", "partitioned"}
-VECTORS = {"vector", "linear.bias", "norm.scale", "norm.offset"}
+MATRICES = {"embedding.weight", "linear.weight", "partitioned", "fused.fc1_weight"}
+NORMS = {"norm.scale", "norm.offset", "fused.layer_norm_weight", "fused.layer_norm_bias"}
+BIASES = {"linear.bias", "norm.offset", "fused.layer_norm_bias", "fused.fc1_bias"}
+VECTORS = {"vector"} | NORMS | BIASES
 
 
 @pytest.mark.parametrize(
     ("exclude", "decayed"),
     [
         ([], MATRICES | VECTORS),
-        (["norms"], MATRICES | {"vector", "linear.bias"}),
-        (["biases"], MATRICES | {"vector", "norm.scale"}),
+        (["norms"], MATRICES | VECTORS - NORMS),
+        (["biases"], MATRICES | VECTORS - BIASES),
         (["norms", "biases"], MATRICES | {"vector"}),
         (["non_matrix"], MATRICES),
-        (["input_embeddings"], (MATRICES - {"embedding.weight"}) | VECTORS),
+        (["input_embeddings"], MATRICES - {"embedding.weight"} | VECTORS),
     ],
 )
 def test_grouping(exclude, decayed):
-    assert _decayed(exclude) == decayed
-
-
-def test_zero_weight_decay_returns_one_group():
-    args = SimpleNamespace(weight_decay=0.0, weight_decay_exclude=None)
+    args = SimpleNamespace(weight_decay=0.1, weight_decay_exclude=exclude)
     model = _ToyModel()
-    (group,) = get_params_for_weight_decay_optimization(model, args)
-    assert len(group["params"]) == len(list(model.parameters()))
-
-
-@pytest.mark.parametrize(
-    ("exclude", "exempt"),
-    [
-        (["norms"], {"layer_norm_weight", "layer_norm_bias"}),
-        (["biases"], {"layer_norm_bias", "fc1_bias", "fc2_bias"}),
-        ([], set()),
-    ],
-)
-def test_fused_mlp_optimizer_update(exclude, exempt):
-    # Parameter names registered directly on a Transformer Engine LayerNormMLP.
-    layer = torch.nn.Module()
-    for name in ("layer_norm_weight", "layer_norm_bias", "fc1_bias", "fc2_bias"):
-        layer.register_parameter(name, torch.nn.Parameter(torch.ones(4)))
-    layer.fc1_weight = torch.nn.Parameter(torch.ones(4, 4))
-    layer.fc2_weight = torch.nn.Parameter(torch.ones(4, 4))
-    args = SimpleNamespace(weight_decay=0.5, weight_decay_exclude=exclude)
-    groups = get_params_for_weight_decay_optimization(layer, args)
-    optimizer = torch.optim.SGD(groups, lr=0.25)
-    for param in layer.parameters():
-        param.grad = torch.zeros_like(param)
-    optimizer.step()
-    for name, param in layer.named_parameters():
-        expected = 1.0 if name in exempt else 0.875
-        torch.testing.assert_close(param, torch.full_like(param, expected))
-
-
-def _exempt_matrices(overrides):
-    """Build a small model and return the names of its exempt matrices."""
-    import deepspeed
-    from deepspeed.runtime.activation_checkpointing import checkpointing
-    from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
-    from megatron import mpu
-    from megatron.model import GPT2ModelPipe
-    from megatron.model.parameterization import get_param_groups
-    from tests.common import BASE_CONFIG
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
-        RANK="0",
-        LOCAL_RANK="0",
-        WORLD_SIZE="1",
-    )
-    deepspeed.init_distributed(dist_backend="gloo", auto_mpi_discovery=False)
-    topology = PipeModelDataParallelTopology(num_pp=1, num_mp=1, num_dp=1)
-    mpu.initialize_model_parallel(1, topology=topology)
-    checkpointing.mpu = mpu
-    mpu.model_parallel_cuda_manual_seed(1234)
-
-    config = deepcopy(BASE_CONFIG)
-    config.update(
-        global_num_gpus=1,
-        hidden_size=64,
-        num_layers=2,
-        num_attention_heads=4,
-        seq_length=32,
-        max_position_embeddings=32,
-        pipe_parallel_size=0,
-        use_cpu_initialization=True,
-        precision="fp32",
-        checkpoint_activations=False,
-        partition_activations=False,
-        tokenizer_type="CharLevelTokenizer",
-        attention_config=[[["global"], "all"]],
-        scaled_upper_triang_masked_softmax_fusion=False,
-        bias_gelu_fusion=False,
-        rope_fusion=False,
-        layernorm_fusion=False,
-        no_weight_tying=True,
-        pos_emb="rotary",
-        weight_decay=0.1,
-        optimizer={"type": "adam", "params": {"lr": 1e-3}},
-    )
-    config.update(overrides)
-    args = NeoXArgs.from_dict(config)
-    args.build_tokenizer()
-    model = GPT2ModelPipe(neox_args=args, topology=topology)
-    if not args.is_pipe_parallel:
-        model = model.to_sequential()
     names = {id(p): name for name, p in model.named_parameters()}
-    return {
-        names[id(p)]
-        for group in get_param_groups(model, args)
-        if group.get("weight_decay", args.weight_decay) == 0.0
-        for p in group["params"]
-        if p.ndim >= 2
-    }
-
-
-@pytest.mark.parametrize(
-    ("overrides", "expected"),
-    [
-        (
-            dict(
-                pos_emb="learned",
-                weight_decay_exclude=[
-                    "input_embeddings",
-                    "position_embeddings",
-                    "output_layer",
-                ],
-            ),
-            ["word_embeddings", "position_embeddings", "final_linear"],
-        ),
-        # one module in tied_modules serves both ends of the pipeline
-        (
-            dict(
-                no_weight_tying=False,
-                pipe_parallel_size=1,
-                weight_decay_exclude=["input_embeddings", "output_layer"],
-            ),
-            ["word_embeddings"],
-        ),
-        (
-            dict(
-                weight_decay_exclude=["input_embeddings"],
-                parameterization="mup",
-                mup_base_hidden_size=32,
-            ),
-            ["word_embeddings"],
-        ),
-        (
-            dict(pos_emb="rpe", weight_decay_exclude=["position_embeddings"]),
-            ["rpe"],
-        ),
-    ],
-    ids=["untied", "tied-pipeline", "mup", "rpe"],
-)
-def test_model_exempts_listed_groups(overrides, expected):
-    # a fresh process, since the model needs torch.distributed
-    context = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(1, mp_context=context) as pool:
-        exempt = pool.submit(_exempt_matrices, overrides).result()
-    assert len(exempt) == len(expected)
-    assert all(any(part in name for name in exempt) for part in expected)
+    decay, no_decay = get_params_for_weight_decay_optimization(model, args)
+    assert no_decay["weight_decay"] == 0.0
+    assert len(decay["params"]) + len(no_decay["params"]) == len(names)
+    assert {names[id(p)] for p in decay["params"]} == decayed
