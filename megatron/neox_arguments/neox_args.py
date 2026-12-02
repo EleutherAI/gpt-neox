@@ -46,6 +46,20 @@ def normalize_attention_bias(value):
     )
 
 
+def reuses_keys_as_values(attention_k_eq_v, sliding_window):
+    """
+    Whether an attention layer reuses its keys as values under `attention_k_eq_v`.
+    `sliding_window` says whether that layer uses sliding window attention.
+    """
+    if attention_k_eq_v not in ("none", "global", "all"):
+        raise ValueError(
+            f"Invalid attention_k_eq_v={attention_k_eq_v!r}. Expected 'none', 'global' or 'all'."
+        )
+    return attention_k_eq_v == "all" or (
+        attention_k_eq_v == "global" and not sliding_window
+    )
+
+
 def get_git_commit_hash():
     """Gets the git commit hash of your current repo (if it exists)"""
     try:
@@ -151,6 +165,22 @@ class NeoXArgsModel(NeoXArgsTemplate):
     If set to 1, will perform multi-query attention.
 
     Must be < num_attention_heads and divide num_attention_heads evenly.
+    """
+
+    attention_k_eq_v: Literal["none", "global", "all"] = "none"
+    """
+    Reuse the key projection's output as the values ("values=keys") on selected
+    attention layers, as on the global attention layers of Gemma 4 12B, 26B A4B and
+    31B (HF's `attention_k_eq_v`). Those layers have no V projection: the fused Q/K/V
+    projection outputs only Q and K, and V is K's projection output, taken before Q/K
+    normalization and rotary embeddings. The key weights get gradients through both
+    the keys and the values. Choose from:
+        - "none": every attention layer projects V.
+        - "global": attention layers without sliding window attention.
+          `sliding_window_width` applies to every attention layer, so this selects
+          every layer when it is unset and is rejected when it is set.
+        - "all": every attention layer.
+    Not supported with `te_mha` or `te_fp8_mha`, which project V internally.
     """
 
     seq_length: int = None
