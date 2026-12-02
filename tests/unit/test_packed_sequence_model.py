@@ -72,6 +72,7 @@ def _make_flash_attention(mode, num_heads=2, head_dim=16):
         hidden_size_per_attention_head=head_dim,
         hidden_size_per_partition=num_heads * head_dim,
         use_qk_norm=False,
+        use_v_norm=False,
         use_cache=False,
         use_flash_attention=True,
         use_triton=False,
