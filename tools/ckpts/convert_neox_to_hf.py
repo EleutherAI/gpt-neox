@@ -383,13 +383,9 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
 
         if architecture == "mistral":
             # mistral-specific options
-            args.update(
-                {
-                    "sliding_window": get_key(
-                        neox_config, "sliding-window-width", 4096
-                    ),
-                }
-            )
+            # HF's sliding_window counts the current token, and NeoX's width does not
+            width = get_key(neox_config, "sliding-window-width")
+            args.update({"sliding_window": width + 1 if width is not None else None})
             hf_config = MistralConfig(**args)
         elif architecture == "llama":
             hf_config = LlamaConfig(attention_bias=bias_mode == "all", **args)

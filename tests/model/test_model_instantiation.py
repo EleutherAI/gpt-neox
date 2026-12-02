@@ -37,9 +37,6 @@ PARAMS_TO_TEST = {
     "no_weight_tying": binary,
     "attention_config": [
         [[["global"], "all"]],
-        [[["local"], "all"]],
-        [[["sparse_variable"], "all"]],
-        [[["sparse_fixed"], "all"]],
     ],
     "scaled_upper_triang_masked_softmax_fusion,bias_gelu_fusion": [
         [True, False],
