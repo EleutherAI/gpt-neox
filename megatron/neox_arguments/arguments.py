@@ -184,6 +184,7 @@ DEPRECATED_ARGS = {
     "clip_grad": "gradient_clipping",
     "sparse_attention": None,
     "sparsity_config": None,
+    "te_fp8_wgrad": None,
     "deepscale": None,
     "use_mup": None,
     "save_base_shapes": None,

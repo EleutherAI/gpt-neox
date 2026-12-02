@@ -636,12 +636,6 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Hybrid uses E4M3 during forward pass, E5M2 during backward pass.
     """
 
-    te_fp8_wgrad: bool = True
-    """
-    Set to False to compute weight gradients in higher precision with TE 1.12.
-    TE 2.21 requires True when te_fp8_mha enables delayed scaling.
-    """
-
     te_fp8_amax_history_len: int = 1
     """
     The length of the amax history window used for scaling factor computation.

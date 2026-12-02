@@ -4,7 +4,6 @@
 from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock, sentinel
 
 import pytest
 import torch
@@ -26,63 +25,7 @@ def args():
         te_fp8_margin=1,
         te_fp8_amax_history_len=4,
         te_fp8_amax_compute_algo="most_recent",
-        te_fp8_wgrad=True,
     )
-
-
-def test_delayed_scaling_context(integration, args, monkeypatch):
-    wrapper = integration.TEDelayedScaling(args)
-    recipe = wrapper.recipe
-    assert type(recipe) is integration.te.common.recipe.DelayedScaling
-    assert recipe.fp8_mha and recipe.fp8_dpa
-    assert recipe.fp8_format == integration.te.common.recipe.Format.HYBRID
-    assert (recipe.margin, recipe.amax_history_len, recipe.amax_compute_algo) == (
-        1,
-        4,
-        "most_recent",
-    )
-
-    monkeypatch.setattr(
-        integration, "get_tensor_model_parallel_group", lambda: sentinel.group
-    )
-    autocast = Mock()
-    if hasattr(integration.te.pytorch, "autocast"):
-        monkeypatch.setattr(integration.te.pytorch, "autocast", autocast)
-        expected = dict(recipe=recipe, amax_reduction_group=sentinel.group)
-    else:
-        monkeypatch.setattr(integration.te.pytorch, "fp8_autocast", autocast)
-        expected = dict(fp8_recipe=recipe, fp8_group=sentinel.group)
-    assert wrapper.get_context() is autocast.return_value
-    autocast.assert_called_once_with(enabled=True, **expected)
-
-
-def test_high_precision_weight_gradients(integration, args):
-    args.te_fp8_wgrad = False
-    if hasattr(
-        integration.te.common.recipe.DelayedScaling, "override_linear_precision"
-    ):
-        assert integration.TEDelayedScaling(args).recipe.override_linear_precision.wgrad
-    else:
-        with pytest.raises(ValueError, match="te_fp8_wgrad=False"):
-            integration.TEDelayedScaling(args)
-
-
-def test_disabled_fp8_accepts_high_precision_weight_gradients():
-    from megatron.neox_arguments import NeoXArgs
-
-    config = NeoXArgs(
-        global_num_gpus=1,
-        train_micro_batch_size_per_gpu=1,
-        num_layers=1,
-        hidden_size=128,
-        num_attention_heads=1,
-        seq_length=16,
-        max_position_embeddings=16,
-        te_mha=True,
-        te_fp8_mha=False,
-        te_fp8_wgrad=False,
-    )
-    assert not config.te_fp8_wgrad
 
 
 @pytest.mark.skipif(

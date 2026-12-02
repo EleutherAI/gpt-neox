@@ -623,18 +623,6 @@ class TEDelayedScaling:
         else:
             raise ValueError("E4M3 and HYBRID are the only supported FP8 formats.")
 
-        precision_kwargs = {}
-        if not neox_args.te_fp8_wgrad:
-            if not hasattr(
-                te.common.recipe.DelayedScaling, "override_linear_precision"
-            ):
-                raise ValueError(
-                    "te_fp8_wgrad=False requires Transformer Engine support for "
-                    "high-precision weight gradients with delayed scaling. "
-                    "Set te_fp8_wgrad=True or use the TE 1.12 image."
-                )
-            precision_kwargs["override_linear_precision"] = (False, False, True)
-
         self.recipe = te.common.recipe.DelayedScaling(
             margin=neox_args.te_fp8_margin,
             fp8_format=fp8_format,
@@ -642,20 +630,14 @@ class TEDelayedScaling:
             amax_history_len=neox_args.te_fp8_amax_history_len,
             fp8_dpa=neox_args.te_fp8_mha,
             fp8_mha=neox_args.te_fp8_mha,
-            **precision_kwargs,
         )
 
     def get_context(self, block=None):
         # Keep process groups out of the recipe serialized by TE checkpoints.
         group = get_tensor_model_parallel_group()
-        if hasattr(te.pytorch, "autocast"):
-            autocast = te.pytorch.autocast(
-                enabled=True, recipe=self.recipe, amax_reduction_group=group
-            )
-        else:
-            autocast = te.pytorch.fp8_autocast(
-                enabled=True, fp8_recipe=self.recipe, fp8_group=group
-            )
+        autocast = te.pytorch.autocast(
+            enabled=True, recipe=self.recipe, amax_reduction_group=group
+        )
         checkpoint = _fp8_recompute_state.get()
         if checkpoint is None or block is None:
             return autocast

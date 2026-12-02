@@ -23,7 +23,6 @@
    "te_layernorm_mlp": true,
    "te_mha": true,
    "te_fp8_format": "hybrid",
-   "te_fp8_wgrad": true,
    "te_fp8_amax_history_len": 1,
    "te_fp8_amax_compute_algo": "most_recent",
    "te_fp8_margin": 0,

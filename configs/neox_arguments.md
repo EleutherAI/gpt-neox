@@ -866,13 +866,6 @@ Model Arguments
     Controls the FP8 data format used during forward and backward pass by TransformerEngine.
     Hybrid uses E4M3 during forward pass, E5M2 during backward pass.
 
-- **te_fp8_wgrad**: bool
-
-    Default = True
-
-    Set to False to compute weight gradients in higher precision with TE 1.12.
-    TE 2.21 requires True when te_fp8_mha enables delayed scaling.
-
 - **te_fp8_amax_history_len**: int
 
     Default = 1
