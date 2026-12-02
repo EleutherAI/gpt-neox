@@ -313,7 +313,8 @@ Model Arguments
 
     Default = None
 
-    description of the used precision, either one of fp16 or fp32 (and in the future bf16).
+    Numerical precision used for training. Supported values are fp16, fp32, and
+    bfloat16. When omitted, fp16.enabled or bf16.enabled can select the precision.
 
 - **num_layers**: int
 
@@ -375,7 +376,8 @@ Model Arguments
 
     Default = None
 
-    Width of the attention sliding window. Only supported with Flash Attention 2.
+    Number of earlier tokens each token attends to in sliding window attention. HF's
+    `sliding_window` also counts the current token, so it is this value plus one.
 
 - **max_position_embeddings**: int
 
@@ -512,42 +514,16 @@ Model Arguments
     The first item in the list specifies the attention type(s), and should be a list of strings. The second item
     specifies the number of times to repeat those attention types in the full list.
 
-    attention type choices:  [global, local, sparse_fixed, sparse_variable, bslongformer, bigbird, "gmlp", "amlp", "flash", "mamba", "rwkv"]
+    attention type choices:  [global, "gmlp", "amlp", "flash", "mamba", "rwkv"]
 
     So a 12 layer network with only global attention could be specified like:
         [[[`global`], 12]]
 
-    or a 12 layer network with alternating global / local like:
-        [[[`global`, `local`], 6]]
+    or a 12 layer network with alternating global / flash like:
+        [[[`global`, `flash`], 6]]
 
     If none is specified, this defaults to
         [[[`global`], n_layers]]
-
-- **sparsity_config**: dict
-
-    Default = None
-
-    Sparsity configuration dict as defined in https://www.deepspeed.ai/docs/config-json/#sparse-attention
-
-    Note that since neox is autoregressive, attention is always "unidirectional" and `horizontal_global_attention` is
-    always false.
-
-    The main difference between our sparsity config and deepspeed's is that `mode` is ignored - since it is instead
-    specified in attention_config defining each layer.
-
-    An example config is given below:
-          "sparsity_config": {
-            "block": 16,
-            "different_layout_per_head": true,
-            "num_local_blocks": 4,
-            "num_global_blocks": 1,
-            "num_different_global_patterns": 4,
-            "num_random_blocks": 0,
-            "local_window_blocks": [4],
-            "global_block_indices": [0],
-            "global_block_end_indices": None,
-            "num_sliding_window_blocks": 3
-          }
 
 - **num_unique_layers**: int
 
@@ -663,9 +639,8 @@ Model Arguments
 
     Apply soft_clip to attention probabilities using
     ``clip((zeta - gamma) * softmax(logits) + gamma, 0, 1)``. This is supported
-    by global attention and aMLP tiny attention, but not by Flash, Transformer
-    Engine, or sparse attention backends. When false, the zeta and gamma
-    arguments are ignored.
+    by global attention and aMLP tiny attention, but not by Flash or Transformer
+    Engine. When false, the zeta and gamma arguments are ignored.
 
 - **attn_softmax_clipping_zeta**: float
 
@@ -694,6 +669,15 @@ Model Arguments
     Default = 10000
 
     Base for rotary positional embedding
+
+- **rope_scaling**: dict
+
+    Default = None
+
+    RoPE frequency scaling, written as in a HF config.json, e.g.
+    {"rope_type": "linear", "factor": 4.0} or {"rope_type": "llama3", "factor": 8.0,
+    "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}.
+    None uses plain RoPE.
 
 - **rotary_save_freqs_buffer**: bool
 
@@ -1203,7 +1187,6 @@ Text Generation arguments
     Default = False
 
     During generation recompute all attention instead of using previously computed keys/values.
-    Should be set to true for sparse attention models
 
 - **eval_results_prefix**: str
 
@@ -1234,6 +1217,12 @@ Tokenizer Arguments
     Default = GPT2BPETokenizer
 
     Type of tokenizer to use - should be one of ["GPT2BPETokenizer", "HFTokenizer", "HFGPT2Tokenizer", "SPMTokenizer", "CharLevelTokenizer", "TiktokenTokenizer"]
+
+- **tokenizer_eod_token**: str
+
+    Default = None
+
+    End-of-document token for HFTokenizer and SPMTokenizer when the vocab has no "<|endoftext|>", e.g. "<|end_of_text|>" for Llama 3.
 
 - **padded_vocab_size**: int
 
@@ -1812,37 +1801,6 @@ Training Arguments
 
     Partition Activations across GPUs before checkpointing.
 
-- **hysteresis**: int
-
-    Default = 2
-
-    hysteresis for dynamic loss scaling
-
-- **dynamic_loss_scale**: bool
-
-    Default = None
-
-    flag indicating whether dynamic loss scale is used
-
-- **loss_scale**: float
-
-    Default = None
-
-    Static loss scaling, positive power of 2
-    values can improve fp16 convergence. If None, dynamic loss scaling is used.
-
-- **loss_scale_window**: float
-
-    Default = 1000.0
-
-    Window over which to raise/lower dynamic scale.
-
-- **min_scale**: float
-
-    Default = 1.0
-
-    Minimum loss scale for dynamic loss scale.
-
 - **char_level_ppl**: bool
 
     Default = False
@@ -1918,9 +1876,8 @@ Training Arguments
 
 ## NeoXArgsDeepspeedConfig
 
-Args for deepspeed config
-Every argument included here will be included in deepspeed config json
-As of Mar 8 2023, up to date compared to https://www.deepspeed.ai/docs/config-json/
+Arguments forwarded to the DeepSpeed configuration. The mixed-precision schemas
+match the EleutherAI DeeperSpeed revision pinned by this repository.
 
 - **deepspeed**: bool
 
@@ -1994,17 +1951,29 @@ As of Mar 8 2023, up to date compared to https://www.deepspeed.ai/docs/config-js
 
     Default = None
 
-    Configuration for using mixed precision/FP16 training that leverages NVIDIA’s Apex package.
+    DeepSpeed FP16 settings. FP16 can be selected with top-level
+    ``precision: fp16`` or, when ``precision`` is omitted, with
+    ``fp16.enabled=True``. Supported keys and their effective defaults are:
+    ``enabled=True``, ``auto_cast=False``, ``loss_scale=0``,
+    ``initial_scale_power=16``, ``loss_scale_window=1000``, ``hysteresis=2``,
+    ``consecutive_hysteresis=False``, ``min_loss_scale=1``, and
+    ``fp16_master_weights_and_grads=False``.
 
-    Dictionary options as described in Deepspeed documentation: https://www.deepspeed.ai/docs/config-json/#fp16-training-options
+    See ``configs/README.md`` for the exact behavior and optimizer-path limits
+    of each option.
 
 - **bf16**: dict
 
     Default = None
 
-    Configuration for using bfloat16 floating-point format as an alternative to FP16. BFLOAT16 requires hardware support (e.g., NVIDIA A100).
+    DeepSpeed BF16 settings. BF16 can be selected with top-level
+    ``precision: bfloat16`` or, when ``precision`` is omitted, with
+    ``bf16.enabled=True``. Supported keys and their effective defaults are
+    ``enabled=True`` and ``immediate_grad_update=False``. BF16 does not use loss
+    scaling. BF16 requires hardware support such as NVIDIA A100.
 
-    Dictionary options as described in Deepspeed documentation: https://www.deepspeed.ai/docs/config-json/#bfloat16-training-options
+    See ``configs/README.md`` for the exact behavior and optimizer-path limits
+    of each option.
 
 - **amp**: dict
 

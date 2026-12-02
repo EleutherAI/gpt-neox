@@ -13,34 +13,10 @@
 # limitations under the License.
 
 from setuptools import setup, find_packages
-from torch.utils import cpp_extension
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 from pathlib import Path
-import subprocess
-
-
-def _get_cuda_bare_metal_version(cuda_dir):
-    raw_output = subprocess.check_output(
-        [cuda_dir + "/bin/nvcc", "-V"], universal_newlines=True
-    )
-    output = raw_output.split()
-    release_idx = output.index("release") + 1
-    release = output[release_idx].split(".")
-    bare_metal_major = release[0]
-    bare_metal_minor = release[1][0]
-
-    return raw_output, bare_metal_major, bare_metal_minor
-
 
 srcpath = Path(__file__).parent.absolute()
-cc_flag = []
-_, bare_metal_major, _ = _get_cuda_bare_metal_version(cpp_extension.CUDA_HOME)
-# CUDA 13 dropped sm_70. Let PyTorch select targets from TORCH_CUDA_ARCH_LIST
-# (or the visible GPUs) on that toolkit.
-if int(bare_metal_major) < 13:
-    cc_flag.extend(["-gencode", "arch=compute_70,code=sm_70"])
-    if int(bare_metal_major) >= 11:
-        cc_flag.extend(["-gencode", "arch=compute_80,code=sm_80"])
 
 nvcc_flags = [
     "-O3",
@@ -50,10 +26,10 @@ nvcc_flags = [
     "--expt-relaxed-constexpr",
     "--expt-extended-lambda",
 ]
-cuda_ext_args = {"cxx": ["-O3"], "nvcc": nvcc_flags + cc_flag}
+cuda_ext_args = {"cxx": ["-O3"], "nvcc": nvcc_flags}
 layernorm_cuda_args = {
     "cxx": ["-O3"],
-    "nvcc": nvcc_flags + cc_flag + ["-maxrregcount=50"],
+    "nvcc": nvcc_flags + ["-maxrregcount=50"],
 }
 setup(
     name="fused_kernels",

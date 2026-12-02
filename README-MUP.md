@@ -1,49 +1,25 @@
-# How to use Mup (https://github.com/microsoft/mup)
+# μP and CompleteP
 
-## Add mup neox args to your config
+μP ([Tensor Programs V](https://arxiv.org/abs/2203.03466)) scales initialization, forward multipliers and learning rates with model width, so hyperparameters tuned on a narrow base model transfer to wider models. CompleteP ([arXiv:2505.01618](https://arxiv.org/abs/2505.01618)) also scales them with depth. NeoX implements both directly. It no longer uses the `mup` package or base shapes files.
+
+## Configuration
 
 ```
-# mup
+"parameterization": "mup",      # "sp" (the default), "mup" or "completep"
+"mup_base_hidden_size": 256,    # hidden size of the base model you tune
 
-"use-mup": true,
-
-"save-base-shapes": false, # this only needs to be enabled once in order to generate the base-shapes-file on each rank
-
-"base-shapes-file": "base-shapes", # load base shapes from this file
-
-"coord-check": false, # generate coord check plots to verify mup's implementation in neox
-
-# mup hp search
-
-"mup-init-scale": 1.0,
-
-"mup-attn-temp": 1.0,
-
-"mup-output-temp": 1.0,
-
-"mup-embedding-mult": 1.0,
-
-"mup-rp-embedding-mult": 1.0,
+# CompleteP also needs the base depth
+# "mup_base_num_layers": 8,
+# "completep_alpha": 1.0,       # 1.0 is CompleteP, 0.5 is depth-μP
 ```
 
-## Generate base shapes
+`mup_attn_temp`, `mup_output_temp`, `mup_embedding_mult` and `mup_rp_embedding_mult` are multipliers to tune on the base model. `mup_independent_weight_decay` scales the weight decay of hidden weight matrices so that the product of learning rate and weight decay stays constant across width. [configs/neox_arguments.md](configs/neox_arguments.md) describes each option.
 
-1. Set use-mup to true
-2. Set save-base-shapes to true
-3. Run once. gpt-neox will instantiate a base model and a delta model, then save one file per rank named <base-shapes-file>.<rank>. gpt-neox will exit immediately.
-4. Set save-base-shapes to false
+## Coordinate check
 
-## Generate coord check plots (optional)
+Set `coord_check: true` and run once. NeoX trains models of six widths, from 8 to 256 times `num_attention_heads`, for four steps each. It writes the mean absolute output of every module at every step to `coord_check.<rank>.csv` and exits. Under μP, each module's values stay about the same across widths. Under `sp`, they grow with width.
 
-1. Keep use-mup true
-2. Set coord-check to true
-3. Run once. gpt-neox will output jpg images similar to https://github.com/microsoft/mutransformers/blob/main/README.md#coord-check. gpt-neox will exit immediately
-4. Set coord-check to false
+## Hyperparameter transfer
 
-## Tune mup hyperparameters and LR
-
-The values under `mup hp search` were added and correspond to appendix F.4 from https://arxiv.org/pdf/2203.03466.pdf. These and LR are tuned with a random search using the scaled-up config (tested with 6-7B.yml) but with hidden-size set to the value from the scaled-down config (125M.yml).
-
-## Transfer
-
-With the best LR set and the best mup HPs set, revert the value of hidden-size in the scaled-up config and run again.
+1. Tune the learning rate and the multipliers on the base model, whose `hidden_size` equals `mup_base_hidden_size`. For CompleteP, its `num_layers` also equals `mup_base_num_layers`.
+2. Keep those values and the `mup_base_*` options, and set `hidden_size` and `num_layers` to the target model's.

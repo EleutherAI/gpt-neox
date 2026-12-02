@@ -20,42 +20,16 @@
 
 import os
 import pathlib
-import subprocess
 import sys
 import torch
 from torch.utils import cpp_extension
 
-# Older toolkits use the explicit targets below. CUDA 13+ uses PyTorch's
-# target list for both packaged and JIT builds.
-if torch.version.cuda is None or int(torch.version.cuda.split(".", 1)[0]) < 13:
-    os.environ["TORCH_CUDA_ARCH_LIST"] = ""
+# An empty arch list makes cpp_extension build for the visible GPUs, which keeps
+# the compile command, and so the cached build, the same across runs.
+os.environ["TORCH_CUDA_ARCH_LIST"] = ""
 
 
 def load(neox_args=None):
-
-    cc_flag = []
-    if torch.version.hip is None:
-        _, bare_metal_major, bare_metal_minor = _get_cuda_bare_metal_version(
-            cpp_extension.CUDA_HOME
-        )
-        # CUDA 13+ uses PyTorch's architecture selection, as in setup.py.
-        if int(bare_metal_major) < 13:
-            cc_flag.extend(["-gencode", "arch=compute_70,code=sm_70"])
-        if 11 <= int(bare_metal_major) < 13:
-            cc_flag.append("-gencode")
-            cc_flag.append("arch=compute_80,code=sm_80")
-            if int(bare_metal_minor) >= 1:
-                cc_flag.append("-gencode")
-                cc_flag.append("arch=compute_86,code=sm_86")
-            elif int(bare_metal_minor) >= 4:
-                cc_flag.append("-gencode")
-                cc_flag.append("arch=compute_87,code=sm_87")
-            elif int(bare_metal_minor) >= 8:
-                cc_flag.append("-gencode")
-                cc_flag.append("arch=compute_89,code=sm_89")
-        if int(bare_metal_major) == 12:
-            cc_flag.append("-gencode")
-            cc_flag.append("arch=compute_90,code=sm_90")
 
     # Build path
     srcpath = pathlib.Path(__file__).parent.absolute()
@@ -70,9 +44,9 @@ def load(neox_args=None):
         name, sources, extra_cuda_flags, extra_include_paths
     ):
         if torch.version.hip is not None:
-            extra_cuda_cflags = ["-O3"] + extra_cuda_flags + cc_flag
+            extra_cuda_cflags = ["-O3"] + extra_cuda_flags
         else:
-            extra_cuda_cflags = ["-O3", "--use_fast_math"] + extra_cuda_flags + cc_flag
+            extra_cuda_cflags = ["-O3", "--use_fast_math"] + extra_cuda_flags
 
         module = cpp_extension.load(
             name=name,
@@ -141,19 +115,6 @@ def load(neox_args=None):
         extra_cuda_flags,
         extra_include_paths,
     )
-
-
-def _get_cuda_bare_metal_version(cuda_dir):
-    raw_output = subprocess.check_output(
-        [cuda_dir + "/bin/nvcc", "-V"], universal_newlines=True
-    )
-    output = raw_output.split()
-    release_idx = output.index("release") + 1
-    release = output[release_idx].split(".")
-    bare_metal_major = release[0]
-    bare_metal_minor = release[1][0]
-
-    return raw_output, bare_metal_major, bare_metal_minor
 
 
 def _get_build_path(neox_args=None):

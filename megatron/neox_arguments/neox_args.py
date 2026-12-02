@@ -28,11 +28,6 @@ except ImportError:
 
 ATTENTION_TYPE_CHOICES = [
     "global",
-    "local",
-    "sparse_fixed",
-    "sparse_variable",
-    "bigbird",
-    "bslongformer",
     "gmlp",
     "amlp",
     "flash",
@@ -111,7 +106,8 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     precision: Literal["fp16", "fp32", "bfloat16"] = None
     """
-    description of the used precision, either one of fp16 or fp32 (and in the future bf16).
+    Numerical precision used for training. Supported values are fp16, fp32, and
+    bfloat16. When omitted, fp16.enabled or bf16.enabled can select the precision.
     """
 
     num_layers: int = None
@@ -164,7 +160,8 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     sliding_window_width: int = None
     """
-    Width of the attention sliding window. Only supported with Flash Attention 2.
+    Number of earlier tokens each token attends to in sliding window attention. HF's
+    `sliding_window` also counts the current token, so it is this value plus one.
     """
 
     max_position_embeddings: int = None
@@ -300,42 +297,16 @@ class NeoXArgsModel(NeoXArgsTemplate):
     The first item in the list specifies the attention type(s), and should be a list of strings. The second item
     specifies the number of times to repeat those attention types in the full list.
 
-    attention type choices:  [global, local, sparse_fixed, sparse_variable, bslongformer, bigbird, "gmlp", "amlp", "flash", "mamba", "rwkv"]
+    attention type choices:  [global, "gmlp", "amlp", "flash", "mamba", "rwkv"]
 
     So a 12 layer network with only global attention could be specified like:
         [[[`global`], 12]]
 
-    or a 12 layer network with alternating global / local like:
-        [[[`global`, `local`], 6]]
+    or a 12 layer network with alternating global / flash like:
+        [[[`global`, `flash`], 6]]
 
     If none is specified, this defaults to
         [[[`global`], n_layers]]
-    """
-
-    sparsity_config: dict = None
-
-    """
-    Sparsity configuration dict as defined in https://www.deepspeed.ai/docs/config-json/#sparse-attention
-
-    Note that since neox is autoregressive, attention is always "unidirectional" and `horizontal_global_attention` is
-    always false.
-
-    The main difference between our sparsity config and deepspeed's is that `mode` is ignored - since it is instead
-    specified in attention_config defining each layer.
-
-    An example config is given below:
-          "sparsity_config": {
-            "block": 16,
-            "different_layout_per_head": true,
-            "num_local_blocks": 4,
-            "num_global_blocks": 1,
-            "num_different_global_patterns": 4,
-            "num_random_blocks": 0,
-            "local_window_blocks": [4],
-            "global_block_indices": [0],
-            "global_block_end_indices": None,
-            "num_sliding_window_blocks": 3
-          }
     """
 
     num_unique_layers: int = None
@@ -444,9 +415,8 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     Apply soft_clip to attention probabilities using
     ``clip((zeta - gamma) * softmax(logits) + gamma, 0, 1)``. This is supported
-    by global attention and aMLP tiny attention, but not by Flash, Transformer
-    Engine, or sparse attention backends. When false, the zeta and gamma
-    arguments are ignored.
+    by global attention and aMLP tiny attention, but not by Flash or Transformer
+    Engine. When false, the zeta and gamma arguments are ignored.
     """
 
     attn_softmax_clipping_zeta: float = 1.03
@@ -471,6 +441,14 @@ class NeoXArgsModel(NeoXArgsTemplate):
     rotary_emb_base: int = 10000
     """
     Base for rotary positional embedding
+    """
+
+    rope_scaling: dict = None
+    """
+    RoPE frequency scaling, written as in a HF config.json, e.g.
+    {"rope_type": "linear", "factor": 4.0} or {"rope_type": "llama3", "factor": 8.0,
+    "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}.
+    None uses plain RoPE.
     """
 
     rotary_save_freqs_buffer: bool = False
@@ -1088,6 +1066,11 @@ class NeoXArgsTokenizer(NeoXArgsTemplate):
     Type of tokenizer to use - should be one of ["GPT2BPETokenizer", "HFTokenizer", "HFGPT2Tokenizer", "SPMTokenizer", "CharLevelTokenizer", "TiktokenTokenizer"]
     """
 
+    tokenizer_eod_token: str = None
+    """
+    End-of-document token for HFTokenizer and SPMTokenizer when the vocab has no "<|endoftext|>", e.g. "<|end_of_text|>" for Llama 3.
+    """
+
     padded_vocab_size: int = None
     """
     Total (padded) vocabulary size of tokenizer. Configured after launching of training,
@@ -1574,32 +1557,6 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Partition Activations across GPUs before checkpointing.
     """
 
-    hysteresis: int = 2
-    """
-    hysteresis for dynamic loss scaling
-    """
-
-    dynamic_loss_scale: bool = None
-    """
-    flag indicating whether dynamic loss scale is used
-    """
-
-    loss_scale: float = None
-    """
-    Static loss scaling, positive power of 2
-    values can improve fp16 convergence. If None, dynamic loss scaling is used.
-    """
-
-    loss_scale_window: float = 1000.0
-    """
-    Window over which to raise/lower dynamic scale.
-    """
-
-    min_scale: float = 1.0
-    """
-    Minimum loss scale for dynamic loss scale.
-    """
-
     char_level_ppl: bool = False
     """
     Whether to calculate character level perplexity as well as token level perplexity. (may incur a time cost)
@@ -1728,7 +1685,6 @@ class NeoXArgsTextgen(NeoXArgsTemplate):
     recompute: bool = False
     """
     During generation recompute all attention instead of using previously computed keys/values.
-    Should be set to true for sparse attention models
     """
 
     eval_results_prefix: str = ""

@@ -114,6 +114,11 @@ def get_args(input_args=None):
         action="store_true",
         help="Append an <eod> token to the end of a document.",
     )
+    group.add_argument(
+        "--eod-token",
+        dest="tokenizer_eod_token",
+        help="End-of-document token when the vocab has no <|endoftext|>.",
+    )
     group.add_argument("--ftfy", action="store_true", help="Use ftfy to clean text")
     group = parser.add_argument_group(title="output data")
     group.add_argument(
@@ -174,6 +179,8 @@ def main(input_args=None):
     args = get_args(input_args)
     encoder = Encoder(args)
     tokenizer = build_tokenizer(args)
+    if args.append_eod and tokenizer.eod is None:
+        raise ValueError("The vocab has no <|endoftext|>. Set --eod-token.")
     print(f"Vocab size: {tokenizer.vocab_size}")
     print(f"Output prefix: {args.output_prefix}")
 

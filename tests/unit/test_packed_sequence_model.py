@@ -75,7 +75,6 @@ def _make_flash_attention(mode, num_heads=2, head_dim=16):
         use_cache=False,
         use_flash_attention=True,
         use_triton=False,
-        sparse=False,
         dropout_p=0.0,
         sliding_window_width=1 if mode == "sliding-window" else None,
         pos_emb="alibi" if mode == "alibi" else "none",
@@ -93,6 +92,9 @@ def _make_flash_attention(mode, num_heads=2, head_dim=16):
             attention.rotary_ndims or head_dim, max_seq_len=5, precision=torch.float16
         )
     return attention
+
+
+pytestmark = pytest.mark.unforked
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
