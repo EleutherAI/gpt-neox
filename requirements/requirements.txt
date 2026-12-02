@@ -8,7 +8,6 @@ lm_eval>=0.4.13,<0.5
 mpi4py>=3.0.3
 numpy<2.0
 packaging
-peft==0.9.0
 pybind11>=2.6.2
 regex
 # sentencepiece 0.2.3 needs protobuf 7.36.1 or newer, and requirements-wandb.txt pins 4.25.8
@@ -16,5 +15,5 @@ sentencepiece<0.2.3
 six
 tiktoken>=0.1.2
 tokenizers>=0.12.1
-transformers==4.51.3
+transformers==5.25.0
 typing_extensions>=4.13
