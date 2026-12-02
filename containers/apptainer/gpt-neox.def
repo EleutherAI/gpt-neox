@@ -61,7 +61,12 @@ From: {{ PYTORCH_IMAGE }}
     chmod a+x /usr/local/mpi/bin/mpirun
 
     # User account
-    useradd --create-home --uid 1000 --shell /bin/bash mchorse
+    # Prefer UID 1000 for bind mounts, but Ubuntu 24.04 images already use it.
+    if getent passwd 1000 >/dev/null; then
+        useradd --create-home --shell /bin/bash mchorse
+    else
+        useradd --create-home --shell /bin/bash --uid 1000 mchorse
+    fi
     usermod -aG sudo mchorse
     echo "mchorse ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
 

@@ -19,7 +19,7 @@ lm_dataformat = {git = "https://github.com/EleutherAI/lm_dataformat.git", rev = 
 lm_eval = ">=0.4.13,<0.5"
 datasets = "<3.0.0"
 mpi4py = "^3.0.3"
-numpy = "<2.0"
+numpy = "*"
 packaging = "*"
 pybind11 = "^2.6.2"
 regex = "*"
