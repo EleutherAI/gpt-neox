@@ -1,22 +1,21 @@
 # Parameters used for text generation
 # Make sure `load` is specified somewhere else
 {
-  # Text generation: input-file, unconditional, or interactive.
-  # precompute is a separate indexed-dataset mode.
+  # Text gen type: `input-file`, `unconditional` or `interactive`
   "text_gen_type": "unconditional",
 
-  # Token budgets count new tokens, not the prompt.
+  # Params for all
   "maximum_tokens": 102,
-  "temperature": 1.0,  # Positive enables sampling; 0 is greedy and ignores the filters below.
-  # top_k runs before top_p. The values below leave scores unchanged.
+  "prompt_end": "\n",
+  "temperature": 1.0,
+  "top_p": 0.0,
   "top_k": 0,
-  "top_p": 1.0,  # No nucleus filtering (legacy 0.0 also disables it).
-  "recompute": false,  # Reuse the KV cache.
+  "recompute": false,
 
   # `unconditional`: samples
   "num_samples": 10,
 
-  "prompt_end": "\n",  # Prompt delimiter in input-file and interactive modes.
-  "sample_input_file": "sample_input.txt",  # Used only in input-file mode.
-  "sample_output_file": "sample_output.txt",  # Overwritten with JSONL in input-file and unconditional modes.
+  # input/output file
+  "sample_input_file": "sample_input.txt",
+  "sample_output_file": "sample_output.txt",
 }

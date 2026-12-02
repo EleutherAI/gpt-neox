@@ -25,23 +25,6 @@ from megatron.model.utils import SequentialWrapper
 pytestmark = pytest.mark.cpu
 
 
-def test_oversize_top_k_uses_full_vocab_and_still_applies_top_p():
-    logits = torch.tensor([[1.0, 2.0]])
-    with pytest.warns(UserWarning, match=r"top_k=99.*truncating top_k to 2"):
-        result = generation.filter_logits(logits, top_k=99, top_p=0.5)
-    torch.testing.assert_close(result, torch.tensor([[-float("inf"), 2.0]]))
-
-
-def test_overlong_row_is_only_truncated_when_requested():
-    rows = [[1], [2, 3, 4]]
-    with pytest.raises(ValueError, match="3 tokens.*2 tokens"):
-        generation.pad_batch(rows, pad_id=0, pad_len=2)
-    assert rows == [[1], [2, 3, 4]]
-    assert generation.pad_batch(rows, pad_id=0, pad_len=2, truncate=True) == (
-        [[1, 0], [2, 3]], [1, 2]
-    )
-
-
 @pytest.fixture
 def args(monkeypatch):
     # A single rank needs no communication.

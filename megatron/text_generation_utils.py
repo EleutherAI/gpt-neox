@@ -14,7 +14,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Utilities for generating text."""
 
 import copy
@@ -22,8 +21,6 @@ import json
 import math
 import os
 import time
-from contextlib import ExitStack
-from functools import partial
 from typing import List, Union
 
 import numpy as np
@@ -35,26 +32,11 @@ from megatron import mpu
 from megatron.utils import get_ltor_masks_and_position_ids, is_mp_rank_0
 from megatron.data.indexed_dataset import make_builder, make_dataset
 from megatron.mpu.mappings import gather_from_model_parallel_region
-from megatron.neox_arguments.sampling import (
-    cap_top_k,
-    sampling_options_from_config,
-    validate_generation_options,
-    validate_sampling_options,
-)
 
 
 def get_batch(neox_args, context_tokens: torch.Tensor):
-    """
-    Generate a batch, attention mask, and position IDs on the context tokens' device.
-
-    neox_args: NeoXArgs.
-    context_tokens: torch tensor with dimensions [batch, context_size]
-
-    returns: tuple of torch tensors (tokens, attention_mask, position_ids)
-    """
-
+    """Return (tokens, attention_mask, position_ids) on the tokens' device."""
     tokens = context_tokens.contiguous()
-    # Get the attention mask and position ids.
     attention_mask, _, position_ids = get_ltor_masks_and_position_ids(
         data=tokens,
         eod_token=neox_args.tokenizer.eod,
@@ -125,43 +107,21 @@ def _broadcast_tp_prompt_batch(context_tokens, pad_id, seq_length, device):
     return tokens, payload[:, 0].clone()
 
 
-def filter_logits(logits, top_k=0, top_p=1.0, filter_value=-float("Inf")):
-    """Filter [batch, vocabulary] logits and return the tensor, modified in place.
+def filter_logits(logits, top_k=0, top_p=0.0, filter_value=-float("Inf")):
+    """Apply top_k, then top_p, to [batch, vocabulary] logits in place, as HF does.
 
-    Excluded scores are set to filter_value (default -inf). As in Hugging Face
-    Transformers, top_k runs before top_p. stream_tokens applies temperature
-    before calling the filters; this standalone function does not apply it.
-
-    top_k: Keep the k highest scores, including ties; zero disables. Values
-        above the supplied vocabulary width are capped with a warning.
-    top_p: Keep the shortest high-probability prefix reaching this mass.
-        Both one and legacy zero disable nucleus filtering.
-
-    The original top-k/top-p filtering code was adapted from Hugging Face:
-    https://medium.com/huggingface/how-to-build-a-state-of-the-art-conversational-ai-with-transfer-learning-2d818ac26313
+    top_k keeps the k highest scores, including ties, and 0 disables it. top_p keeps
+    the smallest set of tokens whose probability reaches top_p, and 0 and 1 disable it.
     """
-
-    validate_sampling_options(dict(top_k=top_k, top_p=top_p))
-    top_k = cap_top_k(top_k, logits.size(-1))
-    return _apply_logits_filters(
-        logits, top_k=top_k, top_p=top_p, filter_value=filter_value
-    )
-
-
-def _apply_logits_filters(logits, *, top_k, top_p, filter_value=-float("Inf")):
-    """Apply already-validated filters; called once per decode step."""
-
     if 0 < top_k < logits.size(-1):
-        # Remove all tokens with a probability less than the
-        # last token of the top-k
         indices_to_remove = logits < torch.topk(logits, top_k)[0][..., -1, None]
         logits[indices_to_remove] = filter_value
 
     if 0.0 < top_p < 1.0:
-        # HF removes the least likely tail, including a tail of mass exactly 1 - p.
+        # Remove the least likely tokens whose total probability is at most 1 - top_p.
         sorted_logits, sorted_indices = torch.sort(logits, dim=-1)
         remove = sorted_logits.softmax(dim=-1).cumsum(dim=-1) <= 1.0 - top_p
-        remove[..., -1] = False  # Keep at least one token even at rounding limits.
+        remove[..., -1] = False  # Always keep the most likely token.
         logits.masked_fill_(remove.scatter(-1, sorted_indices, remove), filter_value)
 
     return logits
@@ -251,37 +211,7 @@ def _generated_stop_mask(stop_tokens, tokens, end, generation_start):
     return matched
 
 
-def stop_tokens_in_completion(
-    stop_tokens, context_tokens, batch_index, current_index, *, generation_start=0
-):
-    """Check one row through current_index (inclusive); optionally exclude its prompt."""
-    return _generated_stop_mask(
-        stop_tokens, context_tokens[batch_index], current_index + 1, generation_start
-    ).item()
-
-
-def _scale_sampling_logits(logits, temperature):
-    """Return FP32 scores, shifting rows only at the FP32 scaling limit."""
-    fp32 = torch.finfo(torch.float32)
-    if temperature == 1.0 and logits.dtype != torch.float64:
-        return logits.float()
-    # A valid Python float can round to zero (or infinity) as an FP32 divisor.
-    wide = logits.dtype == torch.float64 or not fp32.tiny <= temperature <= fp32.max
-    scores = logits.to(torch.float64 if wide else torch.float32)
-    limit = fp32.max * temperature
-    if torch.finfo(logits.dtype).max > limit:
-        # If a row's maximum reaches the FP32 scaling limit, first subtract it.
-        # Softmax and all sampling filters are invariant to this row-wise shift.
-        peak = scores.amax(dim=-1, keepdim=True)
-        scores = scores - torch.where(peak.abs() >= limit, peak, 0.0)
-    if temperature < torch.finfo(torch.float64).tiny:
-        # Even the reciprocal of the divisor can overflow FP64. Two normal
-        # divisors keep a tied maximum at zero rather than producing 0 * inf.
-        root = math.sqrt(temperature)
-        return ((scores / root) / root).float()
-    return (scores / temperature).float()
-
-
+@torch.no_grad()
 def stream_tokens(
     neox_args,
     model,
@@ -291,126 +221,34 @@ def stream_tokens(
     recompute: bool = False,
     temperature: float = 0.0,
     top_k: int = 0,
-    top_p: float = 1.0,
+    top_p: float = 0.0,
     stop_tokens=None,
 ):
-    """Yield one decode step at a time for a batch of unpadded token-ID lists.
+    """Generate tokens for a batch of prompts, yielding after each decode step.
 
-    Decoding runs without gradients; each yield restores the caller's grad mode.
+    context_tokens: unpadded lists of token IDs. With pipeline parallelism, global rank 0
+        supplies them, and otherwise tensor-parallel rank 0 does.
+    maximum_tokens: number of decode steps, counted from the shortest prompt. None fills
+        the context window.
+    temperature: 0 is greedy and ignores top_k and top_p. A positive value samples.
+    stop_tokens: a list of token IDs, or a list of such lists. A match must lie wholly
+        in the generated text.
 
-    Supply at least one prompt with at least one token in each row. The engine
-    must be in inference mode with use_cache=not recompute. Exhaust or close
-    the iterator before reusing it on the same engine. All participating ranks
-    must enter the call. For pipeline generation, global rank zero supplies
-    the batch; otherwise each tensor-parallel group's rank zero supplies it.
-    Peers may pass an empty batch; TP ranks must still use the same decoding
-    options. Pipeline stages receive the same selected IDs and requested scores.
-    An owner's prompt longer than seq_length raises ValueError on every
-    participating rank in that group before running a forward for that batch.
-    Exhausting or closing the iterator also releases the pipeline's cached
-    activation shapes so the next ordinary batch can use its own sequence length.
-
-    maximum_tokens limits forward steps from the shortest prompt, so longer
-    rows can receive fewer tokens. None uses the space left by the longest
-    prompt. stop_tokens may be one list of IDs or a list of such lists; a match
-    must be wholly generated.
-    The native completion includes the full matched sequence, but excludes EOS.
-    Temperature zero is greedy; a positive temperature samples. See filter_logits
-    for the filters.
-
-    Each yield is (tokens, start, end, scores, done). tokens is the padded
-    prompt-and-completion buffer; start and end are per-row inclusive indices
-    for the returned completion. end is -1 until a non-EOS token is emitted.
-    done marks EOS or a matched stop sequence, not budget exhaustion. Once a
-    row is done its end index does not advance. These tensors can be updated
-    by later steps; clone them to retain a snapshot.
-
-    If neox_args.return_logits is enabled, scores has shape [steps_so_far,
-    padded_vocab_size] and describes batch row zero only, including terminal
-    decisions. Sampling scores also reflect temperature and filtering.
-    Otherwise scores is None.
+    yields: (tokens, start index, end index, scores, done). Indices are per row and
+    inclusive, and end stays -1 until a row emits a non-EOS token. scores holds one row
+    per step for batch item 0 if neox_args.return_logits, and is None otherwise. done
+    marks EOS or a stop sequence.
     """
-
-    stream = _prepare_token_stream(
-        neox_args,
-        model,
-        eos_token_id=eos_token_id,
-        recompute=recompute,
-        stop_tokens=stop_tokens,
-        maximum_tokens=maximum_tokens,
-        temperature=temperature,
-        top_k=top_k,
-        top_p=top_p,
-    )
-    return stream(context_tokens)
-
-
-def _prepare_token_stream(
-    neox_args, model, *, recompute, eos_token_id=None, stop_tokens=None, **options
-):
-    """Validate an independent Python or eval request once, before its first prompt."""
-    validate_generation_options(options)
-    return _bind_token_stream(
-        neox_args,
-        model,
-        recompute=recompute,
-        eos_token_id=eos_token_id,
-        stop_tokens=stop_tokens,
-        **options,
-    )
-
-
-def _bind_token_stream(
-    neox_args,
-    model,
-    *,
-    recompute,
-    maximum_tokens,
-    temperature,
-    eos_token_id=None,
-    stop_tokens=None,
-    **filters,
-):
-    """Bind already-validated settings; only the vocabulary bound needs the model."""
-    if temperature > 0 and filters["top_k"]:
-        filters["top_k"] = cap_top_k(filters["top_k"], neox_args.padded_vocab_size)
-    return partial(
-        _stream_tokens,
-        neox_args,
-        model,
-        eos_token_id=eos_token_id,
-        recompute=recompute,
-        stop_tokens=stop_tokens,
-        maximum_tokens=maximum_tokens,
-        temperature=temperature,
-        filters=filters,
-    )
-
-
-@torch.no_grad()
-def _stream_tokens(
-    neox_args,
-    model,
-    context_tokens,
-    *,
-    eos_token_id,
-    recompute,
-    stop_tokens,
-    maximum_tokens,
-    temperature,
-    filters,
-):
     model.eval()
 
     if neox_args.is_pipe_parallel:
-        # Synchronize the ragged batch once, before padding: a peer need not
-        # know the number or lengths of prompts (e.g. interactive generation).
+        # Every stage needs the prompts, and only global rank 0 has them.
         request = [context_tokens, stop_tokens]
         torch.distributed.broadcast_object_list(request, src=0)
         context_tokens, stop_tokens = request
 
-    decode_tp_size = mpu.get_model_parallel_world_size()
-    if not neox_args.is_pipe_parallel and decode_tp_size > 1:
+    tp_size = mpu.get_model_parallel_world_size()
+    if not neox_args.is_pipe_parallel and tp_size > 1:
         context_tokens, token_generation_start_index = _broadcast_tp_prompt_batch(
             context_tokens, neox_args.tokenizer.eod, neox_args.seq_length, model.device
         )
@@ -429,10 +267,8 @@ def _stream_tokens(
             context_tokens.new_tensor(group) for group in stop_tokens if group
         ]
 
-    # get attention mask / position ids
     context_tokens, attention_mask, position_ids = get_batch(neox_args, context_tokens)
 
-    # set variables
     if eos_token_id is None:
         eos_token_id = neox_args.tokenizer.eod
     if maximum_tokens is None:
@@ -441,8 +277,8 @@ def _stream_tokens(
         )
     batch_size = context_tokens.size(0)
 
-    # PipelineEngine synchronizes the entire job at each forward. Share even
-    # the EOS decision across replicas so no stage leaves that collective early.
+    # One rank samples and broadcasts, so all ranks keep the same tokens. With
+    # pipeline parallelism, every rank joins each forward, so the broadcast spans the job.
     if neox_args.is_pipe_parallel:
         sample_src = model.grid.stage_to_global(model.num_stages - 1, data=0, model=0)
         sample_group = None
@@ -450,58 +286,37 @@ def _stream_tokens(
     else:
         sample_src = mpu.get_model_parallel_src_rank()
         sample_group = mpu.get_model_parallel_group()
-        sample_here = decode_tp_size == 1 or mpu.get_model_parallel_rank() == 0
-    greedy = temperature == 0.0
+        sample_here = tp_size == 1 or mpu.get_model_parallel_rank() == 0
 
-    # get the context_index at which generation is to start
-    # we start generation at the position where the smallest context ends
+    # Generation starts where the shortest prompt ends.
     token_index_to_generate = token_generation_start_index.min().item()
     first_token_index_to_generate = token_index_to_generate
     last_token_index_to_generate = min(
-        neox_args.seq_length
-        - 1,  # never generate more than the model's sequence length
-        token_index_to_generate + maximum_tokens - 1,
+        neox_args.seq_length - 1, token_index_to_generate + maximum_tokens - 1
     )
     max_steps = last_token_index_to_generate - first_token_index_to_generate + 1
 
-    with ExitStack() as cleanup:
-        # Release this rank's cache on exhaustion, explicit close, or a forward error.
-        cleanup.callback(model.module.clear_cache)
-        if neox_args.is_pipe_parallel and max_steps > 0:
-            # The next train_batch/eval_batch must not reuse a one-token receive buffer.
-            cleanup.callback(model.reset_activation_shape)
-        # initialize generation variables
-        state_is_done = context_tokens.new_zeros(batch_size, dtype=torch.bool)
-        token_generation_end_index = context_tokens.new_full((batch_size,), -1)
-        generation_logits = (
-            # Yield only the executed prefix below. A serialized tensor view
-            # can also include its backing storage, so don't leave the tail uninitialized.
-            torch.zeros(
-                max_steps,
-                neox_args.padded_vocab_size,
-                device=context_tokens.device,
-                dtype=torch.float32,
-            )
-            if neox_args.return_logits
-            else None
+    state_is_done = context_tokens.new_zeros(batch_size, dtype=torch.bool)
+    token_generation_end_index = context_tokens.new_full((batch_size,), -1)
+    generation_logits = (
+        context_tokens.new_zeros(
+            (max_steps, neox_args.padded_vocab_size), dtype=torch.float32
         )
+        if neox_args.return_logits
+        else None
+    )
 
+    try:
         while token_index_to_generate <= last_token_index_to_generate:
-            # A full-context forward must never append to an earlier prefix.
+            # A full-context forward must not append to the cache of an earlier prompt.
             if recompute or token_index_to_generate == first_token_index_to_generate:
                 model.module.clear_cache()
-            if recompute:  # recompute all tokens
-                model_inputs = (
-                    context_tokens,
-                    position_ids,
-                    attention_mask,
-                )
+            if recompute:
+                model_inputs = (context_tokens, position_ids, attention_mask)
                 logits = forward_model(model, model_inputs, neox_args.is_pipe_parallel)
-                if logits is not None:  # if pipe parallel, not all ranks return logits
-                    generated_token_logits = logits[
-                        :, token_index_to_generate - 1, :
-                    ]  # [bs, seq, vocab_size] -> [bs, vocab_size]
-            else:  # use kv cache
+                if logits is not None:  # only the last pipeline stage returns logits
+                    generated_token_logits = logits[:, token_index_to_generate - 1, :]
+            else:
                 if token_index_to_generate == first_token_index_to_generate:
                     tokens_to_use = context_tokens[:, :token_index_to_generate]
                     positions_to_use = position_ids[:, :token_index_to_generate]
@@ -512,49 +327,43 @@ def _stream_tokens(
                     positions_to_use = position_ids[
                         :, token_index_to_generate - 1
                     ].view(batch_size, -1)
-
+                # The mask rows for the new queries, over every position so far.
+                query_start = token_index_to_generate - tokens_to_use.size(1)
                 model_inputs = (
-                    tokens_to_use,  # input_ids
-                    positions_to_use,  # position_ids
+                    tokens_to_use,
+                    positions_to_use,
                     attention_mask[
                         ...,
-                        token_index_to_generate
-                        - tokens_to_use.size(1) : token_index_to_generate,
+                        query_start:token_index_to_generate,
                         :token_index_to_generate,
                     ],
                 )
-
                 logits = forward_model(model, model_inputs, neox_args.is_pipe_parallel)
-                if logits is not None:  # if pipe parallel, not all ranks return logits
-                    generated_token_logits = (
-                        logits[:, -1].view(batch_size, -1).contiguous()
-                    )  # [bs, seq, vocab_size] -> [bs, vocab_size]
+                if logits is not None:
+                    generated_token_logits = logits[:, -1].view(batch_size, -1)
 
             step = token_index_to_generate - first_token_index_to_generate
             if logits is not None:
-                if decode_tp_size > 1:
+                if tp_size > 1:
                     generated_token_logits = _gather_generation_logits(
-                        generated_token_logits,
-                        neox_args.padded_vocab_size,
-                        decode_tp_size,
+                        generated_token_logits, neox_args.padded_vocab_size, tp_size
                     )
-                if not greedy:
-                    generated_token_logits = _scale_sampling_logits(
-                        generated_token_logits, temperature
-                    )
-                    generated_token_logits = _apply_logits_filters(
-                        generated_token_logits, **filters
+                if temperature > 0:
+                    generated_token_logits = filter_logits(
+                        generated_token_logits.float() / temperature,
+                        top_k=top_k,
+                        top_p=top_p,
                     )
                 if sample_here:
-                    if greedy:
-                        generated_tokens = generated_token_logits.argmax(dim=-1)
-                    else:
+                    if temperature > 0:
                         probabilities = F.softmax(generated_token_logits, dim=-1)
                         generated_tokens = torch.multinomial(probabilities, 1).view(-1)
+                    else:
+                        generated_tokens = generated_token_logits.argmax(dim=-1)
                 if neox_args.return_logits:
                     generation_logits[step] = generated_token_logits[0]
 
-            if neox_args.is_pipe_parallel or decode_tp_size > 1:
+            if neox_args.is_pipe_parallel or tp_size > 1:
                 if not sample_here:
                     generated_tokens = context_tokens.new_empty(batch_size)
                 torch.distributed.broadcast(
@@ -563,27 +372,24 @@ def _stream_tokens(
             if neox_args.is_pipe_parallel and neox_args.return_logits:
                 torch.distributed.broadcast(generation_logits[step], src=sample_src)
 
-            # determine if state has started for each batch item
-            state_started = (
-                token_generation_start_index <= token_index_to_generate
-            )  # check which batch items have been started
-
-            # switch out padding tokens for generated tokens
+            # Rows whose prompt has ended take the generated token.
+            state_started = token_generation_start_index <= token_index_to_generate
             context_tokens[:, token_index_to_generate] = switch(
                 context_tokens[:, token_index_to_generate].view(-1),
                 generated_tokens,
                 state_started,
             )
 
-            # EOS is not text. An explicit stop, on the other hand, must be
-            # complete in the decoded text so lm-eval can strip the delimiter.
-            eos = state_started & (generated_tokens == eos_token_id)
-            state_is_done = state_is_done | eos
+            # EOS ends a row without joining its text. A stop sequence stays in the
+            # text, so lm-eval can find and strip it.
+            state_is_done = state_is_done | (
+                state_started & (generated_tokens == eos_token_id)
+            )
             token_generation_end_index[
                 state_started & ~state_is_done
             ] = token_index_to_generate
             if stop_tokens:
-                state_is_done |= _generated_stop_mask(
+                state_is_done = state_is_done | _generated_stop_mask(
                     stop_tokens,
                     context_tokens,
                     token_index_to_generate + 1,
@@ -591,11 +397,16 @@ def _stream_tokens(
                 )
 
             token_index_to_generate += 1
-
             scores = generation_logits[: step + 1] if neox_args.return_logits else None
             yield context_tokens, token_generation_start_index, token_generation_end_index, scores, state_is_done
             if torch.all(state_is_done):
                 break
+    finally:
+        # Runs when the caller finishes, closes the generator, or a forward fails.
+        model.module.clear_cache()
+        if neox_args.is_pipe_parallel and max_steps > 0:
+            # Training batches must not reuse the one-token pipeline buffers.
+            model.reset_activation_shape()
 
 
 def generate_samples_from_prompt(
@@ -607,82 +418,47 @@ def generate_samples_from_prompt(
     recompute: bool = False,
     temperature: float = 0.0,
     top_k: int = 0,
-    top_p: float = 1.0,
+    top_p: float = 0.0,
     stop_tokens=None,
 ):
-    """Generate one completion per text prompt, sequentially and in input order.
+    """Generate one completion per prompt, in order. See stream_tokens for the options.
 
-    text may be a string or a list of strings. An empty string starts from EOS.
-    See stream_tokens for decoding settings, cache setup and stop semantics.
-
-    Returns a list of records on the prompt owner (global rank zero with
-    pipeline parallelism, otherwise tensor-parallel rank zero); peers return [].
-    Each record contains context, text (completion only, or None), length in
-    tokens, finished, message and duration_seconds. Immediate EOS is a normal
-    finish: text and message are None. If return_logits is enabled, logits
-    contains one processed score row per executed step, including EOS; zero
-    steps produces an empty list.
+    returns: on the rank that owns the prompts (global rank 0 with pipeline parallelism,
+    otherwise tensor-parallel rank 0), a list of dicts with context, text, length,
+    finished, message, duration_seconds and, with return_logits, logits. Other ranks
+    return [].
     """
-    generate = _prompt_generator(
-        neox_args,
-        model,
-        eos_token_id=eos_token_id,
-        recompute=recompute,
-        stop_tokens=stop_tokens,
-        maximum_tokens=maximum_tokens,
-        temperature=temperature,
-        top_k=top_k,
-        top_p=top_p,
-    )
-    return generate(text)
-
-
-def _prompt_generator(neox_args, model, *, eos_token_id=None, **options):
     if eos_token_id is None:
         eos_token_id = neox_args.tokenizer.eod
-    stream = _prepare_token_stream(
-        neox_args, model, eos_token_id=eos_token_id, **options
-    )
-    return partial(_generate_prompts, neox_args, model, eos_token_id, stream)
-
-
-def _generate_prompts(neox_args, model, eos_token_id, stream, text):
     assert isinstance(text, (str, list)), "Text should be in string or list form"
     if isinstance(text, str):
         text = [text]
-    input_count = len(text)
-    input_pos = 0
     owns_prompts = (
         torch.distributed.get_rank() == 0
         if neox_args.is_pipe_parallel
         else is_mp_rank_0()
     )
 
-    # generate completions
     generated_texts = []
+    input_pos = 0
     while True:
-        model.module.clear_cache()  # clear kv cache between prompts
         start_time = time.time()
-        # Tokenize text, and check whether we should terminate process
         terminate_runs = 0
         if not owns_prompts:
-            context_tokens = [eos_token_id]  # replaced by the prompt owner's tokens
-        elif input_pos == input_count:
+            context_tokens = [eos_token_id]  # replaced by the owner's prompt
+        elif input_pos == len(text):
             terminate_runs = 1
         else:
             raw_text = text[input_pos]
             input_pos += 1
-
             if raw_text == "":
                 context_tokens = [eos_token_id]
             else:
                 context_tokens = neox_args.tokenizer.tokenize(raw_text)
-            context_length = len(context_tokens)
-
-            if context_length >= (neox_args.seq_length // 2):
+            if len(context_tokens) >= neox_args.seq_length // 2:
                 print_rank_0(
                     "\nWarning! Context length",
-                    context_length,
+                    len(context_tokens),
                     "\nPlease give smaller context (e.g. half of the "
                     "max sequence length)!",
                 )
@@ -693,15 +469,25 @@ def _generate_prompts(neox_args, model, eos_token_id, stream, text):
             return generated_texts
 
         last_step = None
-        for last_step in stream([context_tokens]):
-            pass  # finish generation and use all results below
+        for last_step in stream_tokens(
+            neox_args=neox_args,
+            model=model,
+            context_tokens=[context_tokens],
+            eos_token_id=eos_token_id,
+            maximum_tokens=maximum_tokens,
+            recompute=recompute,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            stop_tokens=stop_tokens,
+        ):
+            pass
 
         if not owns_prompts:
             continue
         generated_tokens, finished, scores = [], False, None
         if last_step is not None:
             tokens, start, end, scores, done = last_step
-            # This wrapper streams one prompt at a time.
             generated_tokens = tokens[0, start.item() : end.item() + 1].tolist()
             finished = done.item()
 
@@ -725,8 +511,6 @@ def _generate_prompts(neox_args, model, eos_token_id, stream, text):
             data["logits"] = scores.tolist() if scores is not None else []
         generated_texts.append(data)
 
-    return generated_texts
-
 
 def generate_samples_input_from_file(
     neox_args,
@@ -739,42 +523,23 @@ def generate_samples_input_from_file(
     recompute: bool = False,
     temperature: float = 0.0,
     top_k: int = 0,
-    top_p: float = 1.0,
+    top_p: float = 0.0,
 ):
-    """Generate one record per nonempty prompt in a UTF-8 file.
+    """Generate a completion for each prompt in input_file, split at prompt_end.
 
-    Split input_file at prompt_end (newline by default), strip whitespace, and
-    process the remaining prompts in order as in generate_samples_from_prompt.
-    Global rank zero overwrites output_file with JSONL. If this Python argument
-    is None, the filename is input_file + ".output.jsonl". Returns the same list
-    of records as generate_samples_from_prompt on the prompt owner, [] on peers.
+    Global rank 0 writes the results to output_file as JSONL (default:
+    input_file + ".output.jsonl"). Returns the list from generate_samples_from_prompt.
     """
-    generate = _prompt_generator(
-        neox_args,
-        model,
-        eos_token_id=eos_token_id,
-        maximum_tokens=maximum_tokens,
-        recompute=recompute,
-        temperature=temperature,
-        top_k=top_k,
-        top_p=top_p,
-    )
-    return _generate_from_file(generate, input_file, output_file, prompt_end)
-
-
-def _generate_from_file(generate, input_file, output_file, prompt_end):
     print_rank_0(
         "generate_samples_input_from_file() loading input from {}".format(input_file)
     )
     with open(input_file, "r", encoding="utf-8") as f:
-        prompts = f.read()
-        prompts = prompts.split(prompt_end)
+        prompts = f.read().split(prompt_end)
     prompts = [p.strip() for p in prompts]
     prompts = [p for p in prompts if len(p) > 0]
     print_rank_0(
         "generate_samples_input_from_file() prompts loaded: {}".format(len(prompts))
     )
-
     if output_file is None:
         output_file = str(input_file) + ".output.jsonl"
         print_rank_0(
@@ -784,8 +549,17 @@ def _generate_from_file(generate, input_file, output_file, prompt_end):
         )
 
     print_rank_0("generate_samples_input_from_file() generating...")
-    generated_texts = generate(prompts)
-
+    generated_texts = generate_samples_from_prompt(
+        neox_args=neox_args,
+        model=model,
+        text=prompts,
+        eos_token_id=eos_token_id,
+        maximum_tokens=maximum_tokens,
+        recompute=recompute,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+    )
     if torch.distributed.get_rank() == 0:
         with open(output_file, "w") as f_out:
             for item in generated_texts:
@@ -804,19 +578,19 @@ def generate_samples_unconditional(
     recompute: bool = False,
     temperature: float = 0.0,
     top_k: int = 0,
-    top_p: float = 1.0,
+    top_p: float = 0.0,
 ):
-    """Generate number_of_samples completions from an EOS seed, sequentially.
+    """Generate number_of_samples completions from an empty prompt.
 
-    number_of_samples must be positive. Return the records described by
-    generate_samples_from_prompt on the prompt owner and [] on peers. If
-    output_file is supplied, global rank zero overwrites it with one JSON
-    record per completion.
+    If output_file is given, global rank 0 writes the results to it as JSONL.
+    Returns the list from generate_samples_from_prompt.
     """
-
-    generate = _prompt_generator(
-        neox_args,
-        model,
+    print_rank_0("generate_samples_unconditional() generating...")
+    assert number_of_samples > 0, "number_of_samples must be > 0"
+    generated_texts = generate_samples_from_prompt(
+        neox_args=neox_args,
+        model=model,
+        text=["" for _ in range(number_of_samples)],
         eos_token_id=eos_token_id,
         maximum_tokens=maximum_tokens,
         recompute=recompute,
@@ -824,13 +598,6 @@ def generate_samples_unconditional(
         top_k=top_k,
         top_p=top_p,
     )
-    return _generate_unconditional(generate, number_of_samples, output_file)
-
-
-def _generate_unconditional(generate, number_of_samples, output_file):
-    print_rank_0("generate_samples_unconditional() generating...")
-    assert number_of_samples > 0, "number_of_samples must be > 0"
-    generated_texts = generate([""] * number_of_samples)
     if output_file is not None and torch.distributed.get_rank() == 0:
         with open(output_file, "w") as f_out:
             for item in generated_texts:
@@ -848,33 +615,17 @@ def generate_samples_interactive(
     recompute: bool = False,
     temperature: float = 0.0,
     top_k: int = 0,
-    top_p: float = 1.0,
+    top_p: float = 0.0,
 ):
-    """Read terminal prompts on global rank zero and print the growing completion.
+    """Read prompts on global rank 0 and print each completion as it grows.
 
-    prompt_end delimits each prompt (newline by default). All ranks participate
-    in decoding; EOF ends the session. Returns None and does not write a file.
-    See stream_tokens for the decoding options.
+    prompt_end ends a prompt (newline by default), and EOF ends the session.
+    See stream_tokens for the options.
     """
-
-    stream = _prepare_token_stream(
-        neox_args,
-        model,
-        eos_token_id=eos_token_id,
-        recompute=recompute,
-        maximum_tokens=maximum_tokens,
-        temperature=temperature,
-        top_k=top_k,
-        top_p=top_p,
-    )
-    return _generate_interactive(neox_args, stream, prompt_end)
-
-
-def _generate_interactive(neox_args, stream, prompt_end):
     reader = torch.distributed.get_rank() == 0
     first_prompt = True
     while True:
-        prompt = [None]  # None signals all stages to exit together.
+        prompt = [None]  # None tells every rank to stop
         if reader:
             try:
                 if not first_prompt:
@@ -904,7 +655,17 @@ def _generate_interactive(neox_args, stream, prompt_end):
             batch_token_generation_end_index,
             batch_generated_token_logits,
             is_done,
-        ) in stream(prompt):
+        ) in stream_tokens(
+            neox_args=neox_args,
+            model=model,
+            context_tokens=prompt,
+            eos_token_id=eos_token_id,
+            maximum_tokens=maximum_tokens,
+            recompute=recompute,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+        ):
             if reader:
                 generated_tokens = (
                     batch_context_tokens[0]
@@ -919,45 +680,6 @@ def _generate_interactive(neox_args, stream, prompt_end):
                 )
                 generated_text = neox_args.tokenizer.detokenize(generated_tokens)
                 print_rank_0("Generated Text: " + generated_text)
-
-
-def generate_from_config(neox_args, model):
-    """Run the CLI mode using only the options validated by NeoXArgs at load time."""
-    mode = neox_args.text_gen_type
-    if mode == "precompute":
-        return precompute_logits(neox_args, model)
-    if mode not in ("interactive", "input-file", "unconditional"):
-        raise ValueError(
-            f"`text_gen_type` either not specified or not recognised: {mode}"
-        )
-    stream = _bind_token_stream(
-        neox_args,
-        model,
-        recompute=neox_args.recompute,
-        **sampling_options_from_config(neox_args),
-    )
-    if mode == "interactive":
-        return _generate_interactive(neox_args, stream, neox_args.prompt_end)
-    generate = partial(
-        _generate_prompts, neox_args, model, neox_args.tokenizer.eod, stream
-    )
-    if mode == "input-file":
-        assert neox_args.sample_input_file is not None
-        print_rank_0(
-            f"Generating samples from input file {neox_args.sample_input_file}"
-        )
-        return _generate_from_file(
-            generate,
-            neox_args.sample_input_file,
-            neox_args.sample_output_file,
-            neox_args.prompt_end,
-        )
-    print_rank_0(
-        f"Generating samples unconditionally and saving results to {neox_args.sample_output_file}"
-    )
-    return _generate_unconditional(
-        generate, neox_args.num_samples, neox_args.sample_output_file
-    )
 
 
 def get_logp(logits, labels, force_fp32=False):

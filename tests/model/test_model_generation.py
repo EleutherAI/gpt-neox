@@ -21,12 +21,10 @@ to run in order to perform follow up tests. Joining in one test reduces runtime 
 
 
 import os
-import json
 from contextlib import closing
 from datetime import timedelta
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -169,60 +167,6 @@ def _fixed_generation_model(tp_size, pp_size, tied, *, training=False):
     return args, model
 
 
-def _check_pipeline_io(args, model, rank, tmpdir):
-    from megatron.text_generation_utils import (
-        generate_samples_input_from_file,
-        generate_samples_interactive,
-        generate_samples_unconditional,
-    )
-
-    source, dest = tmpdir / "prompts.txt", tmpdir / "out.jsonl"
-    if rank == 0:
-        source.write_text("AB\nABCDEFGH\nCD\n")
-    torch.distributed.barrier()
-    args.return_logits = True
-    model.module.inference_mode(use_cache=True)
-    for generate, opts in (
-        (generate_samples_input_from_file, dict(input_file=source)),
-        (generate_samples_unconditional, dict(number_of_samples=2)),
-    ):
-        # Count actual opens for writing, including opens that truncate a file.
-        with patch("builtins.open", wraps=open) as opened:
-            records = generate(
-                args,
-                model,
-                output_file=dest,
-                eos_token_id=400,
-                maximum_tokens=4,
-                **opts,
-            )
-        writers = [c for c in opened.call_args_list if c.args[:2] == (dest, "w")]
-        assert len(writers) == (1 if rank == 0 else 0)
-        if rank == 0:
-            assert len(records) == (
-                3 if generate is generate_samples_input_from_file else 2
-            )
-            assert [
-                json.loads(line) for line in dest.read_text().splitlines()
-            ] == records
-            for record in records:
-                if record["context"] == "ABCDEFGH":
-                    assert record["logits"] == [] and not record["finished"]
-                    continue
-                assert record["finished"] and record["length"] == 0
-                assert (
-                    len(record["logits"]) == 1
-                )  # only the EOS decision, not the budget
-                assert record["logits"][0][400] == 10
-        else:
-            assert records == []
-    # Only rank zero reads stdin; EOF must release all stages.
-    replies = ["AB", EOFError()] if rank == 0 else []
-    with patch("builtins.input", side_effect=replies) as stdin, patch("os.system"):
-        generate_samples_interactive(args, model, maximum_tokens=2, eos_token_id=400)
-    assert stdin.call_count == (2 if rank == 0 else 0)
-
-
 def _init_generation_ranks(rank, tmpdir, world_size):
     import deepspeed
 
@@ -240,10 +184,7 @@ def _init_generation_ranks(rank, tmpdir, world_size):
 
 def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
     from megatron import mpu
-    from megatron.text_generation_utils import (
-        generate_samples_from_prompt,
-        stream_tokens,
-    )
+    from megatron.text_generation_utils import stream_tokens
 
     _init_generation_ranks(rank, tmpdir, world_size)
     reference = {}
@@ -253,15 +194,6 @@ def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
         ):
             reference_layout = (pp_size, tp_size) == (0, 1)
             args, model = _fixed_generation_model(tp_size, pp_size, tied)
-            if not pp_size and tp_size > 1 and not tied:
-                # Both NCCL ranks must reject the owner's text prompt, then
-                # continue with the valid requests below on the same engine.
-                with pytest.raises(
-                    ValueError, match=r"9 tokens.*seq_length \(8 tokens\)"
-                ):
-                    generate_samples_from_prompt(
-                        args, model, "X" * 9 if rank == 0 else []
-                    )
             sampler = (
                 model.grid.stage_to_global(pp_size - 1, data=0, model=0)
                 if pp_size
@@ -324,8 +256,6 @@ def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
                 tokens, start, end, _, done = steps[-1]
                 assert len(steps) == 2 and done.item()
                 assert tokens[0, start.item() : end.item() + 1].tolist() == [400, 400]
-            if pp_size and not tied:
-                _check_pipeline_io(args, model, rank, tmpdir)
             mpu.destroy_model_parallel()
     finally:
         torch.distributed.destroy_process_group()

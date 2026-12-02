@@ -1117,9 +1117,8 @@ Text Generation arguments
 
     Default = None
 
-    Generation mode: `input-file`, `unconditional`, or `interactive`.
-    If omitted, a sample_input_file selects input-file mode; otherwise generation is unconditional.
-    `precompute` is a separate mode that writes indexed-dataset log probabilities.
+    How to generate text/sample the model.
+    Options: `unconditional`, `input-file`, `interactive`, `precompute`
 
 - **precompute_model_name**: str
 
@@ -1131,65 +1130,63 @@ Text Generation arguments
 
     Default = 0.0
 
-    Zero selects greedy decoding and ignores sampling filters. Positive values
-    enable sampling and scale the logits before filtering (1 leaves them unchanged).
+    0 is greedy decoding, which ignores top_k and top_p. A positive value samples from
+    the logits divided by the temperature.
 
 - **top_p**: float
 
-    Default = 1.0
+    Default = 0.0
 
-    Nucleus sampling: keep the smallest high-probability prefix reaching top_p.
-    Both 1 (default) and 0 (legacy NeoX) disable this filter.
+    Nucleus sampling: keep the smallest set of tokens whose probability reaches top_p.
+    0 and 1 both disable it.
 
 - **top_k**: int
 
     Default = 0
 
-    Keep the k highest-scoring tokens, including ties; 0 disables the filter. When sampling, values above the padded vocabulary size are capped with a warning.
+    Keep the k highest-scoring tokens, including ties. 0 disables it.
 
 - **return_logits**: bool
 
     Default = False
 
-    Return processed scores (not raw model logits) for batch item zero, one row per
-    executed decode step, including the EOS decision. When sampling, scores also
-    include temperature scaling and filtering.
+    Return the scores of batch item 0, one row per decode step, after temperature and filtering.
 
 - **maximum_tokens**: int
 
     Default = 64
 
-    Maximum number of new token decisions per prompt, subject to the space left in the context window. Zero performs no decode steps.
+    maximum number of tokens to be generated
 
 - **prompt_end**: str
 
     Default = '\n'
 
-    Delimiter between input-file prompts or at the end of an interactive prompt. Defaults to newline.
+    a single prompt's end. Defaults to newline
 
 - **sample_input_file**: str
 
     Default = None
 
-    UTF-8 prompt file for input-file mode. Prompts are split on prompt_end, stripped of surrounding whitespace, and empty entries are skipped.
+    Get input from file instead of interactive mode, each line is an input.
 
 - **sample_output_file**: str
 
     Default = samples.txt
 
-    JSONL destination for input-file or unconditional generation. Global rank zero overwrites the file.
+    Output file
 
 - **num_samples**: int
 
     Default = 1
 
-    Number of completions in unconditional mode. Must be positive.
+    Number of samples to generate unconditionally, defaults to 1 and interactive conditional sampling
 
 - **recompute**: bool
 
     Default = False
 
-    False reuses cached attention keys/values during generation. True recomputes the full sequence at every step.
+    During generation recompute all attention instead of using previously computed keys/values.
 
 - **eval_results_prefix**: str
 
