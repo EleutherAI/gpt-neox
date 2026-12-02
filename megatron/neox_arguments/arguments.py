@@ -296,6 +296,65 @@ def _validate_qk_norm_args(
         )
 
 
+DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases")
+WEIGHT_DECAY_EXCLUDE_GROUPS = (
+    *DEFAULT_WEIGHT_DECAY_EXCLUSIONS,
+    "input_embeddings",
+    "position_embeddings",
+    "output_layer",
+    "router",
+    "non_matrix",
+)
+
+
+def _validate_weight_decay_args(
+    weight_decay,
+    weight_decay_exclude,
+    no_weight_tying,
+    pos_emb,
+    moe_num_experts,
+):
+    """Validate the weight decay exemption options before model construction."""
+    if weight_decay_exclude is None:
+        return
+    if weight_decay == 0:
+        raise ValueError(
+            "`weight_decay_exclude` cannot be set when `weight_decay` is 0."
+        )
+
+    exclude = weight_decay_exclude
+    unknown = [group for group in exclude if group not in WEIGHT_DECAY_EXCLUDE_GROUPS]
+    if unknown:
+        raise ValueError(
+            f"Unknown `weight_decay_exclude` group(s) {unknown}; choose from "
+            + ", ".join(repr(group) for group in WEIGHT_DECAY_EXCLUDE_GROUPS)
+            + "."
+        )
+
+    if not no_weight_tying and ("input_embeddings" in exclude) != (
+        "output_layer" in exclude
+    ):
+        raise ValueError(
+            "With tied embeddings (`no_weight_tying: false`) the input embedding "
+            "and the output layer are the same tensor, so exempting one exempts "
+            "the other. List both 'input_embeddings' and 'output_layer' in "
+            "`weight_decay_exclude`, or neither."
+        )
+
+    if "position_embeddings" in exclude and pos_emb not in ("learned", "rpe"):
+        raise ValueError(
+            "`weight_decay_exclude: ['position_embeddings']` requires learned "
+            f"position parameters (`pos_emb: learned` or `rpe`), but `pos_emb` is "
+            f"{pos_emb!r}."
+        )
+
+    if "router" in exclude and moe_num_experts <= 1:
+        raise ValueError(
+            "`weight_decay_exclude: ['router']` requires a mixture-of-experts "
+            "model (`moe_num_experts` > 1)."
+        )
+
+
 def _reject_renamed_args(config):
     if "use_qk_layernorm" in config:
         raise ValueError(
@@ -1263,6 +1322,8 @@ class NeoXArgs(*BASE_CLASSES):
             raise ke
 
         # optimizer and scheduler
+        if self.weight_decay_exclude is None and self.weight_decay != 0:
+            self.weight_decay_exclude = list(DEFAULT_WEIGHT_DECAY_EXCLUSIONS)
         opt_params = self.optimizer or {
             "type": OPT_DEFAULT,
             "params": OPT_PARAMS_DEFAULTS,
@@ -1528,6 +1589,15 @@ class NeoXArgs(*BASE_CLASSES):
         if not self.deepspeed:
             return False
 
+        for name, valid in (
+            ("temperature", self.temperature >= 0),
+            ("top_k", self.top_k >= 0),
+            ("top_p", 0 <= self.top_p <= 1),
+            ("maximum_tokens", self.maximum_tokens >= 0),
+        ):
+            if not valid:
+                raise ValueError(f"{name} is out of range: {getattr(self, name)}")
+
         if self.attn_softmax_clipping:
             if self.attn_softmax_clipping_zeta < 1.0:
                 raise ValueError(
@@ -1615,6 +1685,14 @@ class NeoXArgs(*BASE_CLASSES):
             num_kv_heads=self.num_kv_heads,
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
+        )
+
+        _validate_weight_decay_args(
+            weight_decay=self.weight_decay,
+            weight_decay_exclude=self.weight_decay_exclude,
+            no_weight_tying=self.no_weight_tying,
+            pos_emb=self.pos_emb,
+            moe_num_experts=self.moe_num_experts,
         )
 
         if self.seq_length is not None:

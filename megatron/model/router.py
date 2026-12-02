@@ -19,6 +19,7 @@ import torch
 
 from megatron.neox_arguments.arguments import NeoXArgs
 from megatron.mpu import get_model_parallel_group, get_model_parallel_rank
+from megatron.model.utils import mark_weight_decay_group
 
 
 class SinkhornRouter(torch.nn.Module):
@@ -58,6 +59,7 @@ class SinkhornRouter(torch.nn.Module):
             dtype=neox_args.params_dtype,
             device=torch.cuda.current_device(),
         )
+        mark_weight_decay_group(self.layer.parameters(), "router")
         init_method(self.layer.weight)
 
     def sinkhorn(self, cost: torch.Tensor, tol: float = 0.0001, max_iter=3):
@@ -211,6 +213,7 @@ class TopKTokenChoiceRouter(torch.nn.Module):
             dtype=neox_args.params_dtype,
             device=torch.cuda.current_device(),
         )
+        mark_weight_decay_group(self.layer.parameters(), "router")
         init_method(self.layer.weight)
 
     def jitter(self, x):

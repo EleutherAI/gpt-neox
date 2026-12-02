@@ -1125,25 +1125,27 @@ Text Generation arguments
 
     Default = 0.0
 
-    exponential scaling output distribution ("higher == more risk")
+    0 is greedy decoding, which ignores top_k and top_p. A positive value samples from
+    the logits divided by the temperature.
 
 - **top_p**: float
 
     Default = 0.0
 
-    Top-p (nucleus) sampling chooses from the smallest possible set of tokens whose cumulative probability exceeds the probability top_p.
+    Nucleus sampling: keep the smallest set of tokens whose probability reaches top_p.
+    0 and 1 both disable it.
 
 - **top_k**: int
 
     Default = 0
 
-    integer between 0 and the models vocab size. Filters out any logits with a probability less than that of the top_kth token.
+    Keep the k highest-scoring tokens, including ties. 0 disables it.
 
 - **return_logits**: bool
 
     Default = False
 
-    Boolean for whether to return the logits for generated tokens
+    Return the scores of batch item 0, one row per decode step, after temperature and filtering.
 
 - **maximum_tokens**: int
 
@@ -1744,6 +1746,38 @@ Training Arguments
     Default = 0.1
 
     Weight decay coefficient for L2 regularization.
+
+- **weight_decay_exclude**: typing.Optional[list]
+
+    Default = None
+
+    Groups of parameters that receive zero weight decay. Setting this option requires
+    nonzero `weight_decay`. When decay is enabled, the default is `["norms", "biases"]`.
+    An explicit list replaces the default. A parameter is exempt if it matches any
+    selected group.
+
+    - `norms` selects learned normalization scales and offsets, including those in fused layers.
+    - `biases` selects bias terms in linear, normalization, and other layers, including fused layers.
+    - `non_matrix` selects every scalar and 1-D parameter using its original shape.
+      This includes ordinary norm scales and bias vectors.
+    - `input_embeddings` selects token and token-type embedding tables.
+    - `position_embeddings` selects learned absolute position embeddings (`pos_emb: learned`)
+      and relative-position bias tables (`pos_emb: rpe`).
+    - `output_layer` selects the final output projection or reward-model head.
+    - `router` selects mixture-of-experts gating weights (`moe_num_experts > 1`).
+
+    With untied weights, use `["norms", "biases", "input_embeddings"]` to add token
+    embeddings to the default exemptions. With `["input_embeddings"]` alone, norms
+    and biases are eligible for decay. With tied weights (`no_weight_tying: false`),
+    the input embedding and output layer share one tensor. List both `input_embeddings`
+    and `output_layer` to exempt it, or omit both.
+
+    An empty list (`[]`) applies the configured decay to every eligible parameter.
+    Parameters marked `_no_weight_decay` in code, such as Mamba's `A_log` and `D`,
+    are always exempt.
+
+    Changing the list changes the optimizer's parameter groups, so a run that resumes
+    from a checkpoint saved with a different list needs `no_load_optim: true`.
 
 - **checkpoint_activations**: bool
 
