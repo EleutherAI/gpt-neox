@@ -55,6 +55,7 @@ from megatron.model.fused_bias_dropout import (
     bias_dropout_add_fused_train,
     bias_dropout_add_fused_inference,
 )
+from megatron.neox_arguments.neox_args import reuses_keys_as_values
 
 try:
     from flash_attn.ops.activations import swiglu
@@ -491,6 +492,12 @@ class ParallelSelfAttention(nn.Module):
         self.qk_norm_name = neox_args.qk_norm or neox_args.norm
 
         self.sliding_window_width = neox_args.sliding_window_width
+        # With keys reused as values there is no V projection: V is K's projection
+        # output, before QK normalization and rotary embeddings.
+        self.keys_as_values = reuses_keys_as_values(
+            neox_args.attention_k_eq_v,
+            sliding_window=self.sliding_window_width is not None,
+        )
 
         if (
             not neox_args.num_kv_heads
@@ -563,26 +570,19 @@ class ParallelSelfAttention(nn.Module):
             "qkv": (True, False),
         }[neox_args.use_bias_in_attn_linear]
 
-        if not self.gqa:
-            # Strided linear layer.
-            self.query_key_value = ColumnParallelLinear(
-                neox_args=neox_args,
-                input_size=neox_args.hidden_size,
-                output_size=3 * neox_args.hidden_size,
-                gather_output=False,
-                init_method=init_method,
-                bias=qkv_bias,
-            )
-        else:
-            # QKV proj is smaller if we are using GQA / MQA
-            self.query_key_value = ColumnParallelLinear(
-                neox_args=neox_args,
-                input_size=neox_args.hidden_size,
-                output_size=neox_args.hidden_size + 2 * self.kv_hidden_size,
-                gather_output=False,
-                init_method=init_method,
-                bias=qkv_bias,
-            )
+        # Q, then K and V (just K with keys reused as values), each of size
+        # kv_hidden_size. Without GQA / MQA that is hidden_size, and the layer is
+        # strided: each head's Q, K and V sit next to each other.
+        self.num_kv_projections = 1 if self.keys_as_values else 2
+        self.query_key_value = ColumnParallelLinear(
+            neox_args=neox_args,
+            input_size=neox_args.hidden_size,
+            output_size=neox_args.hidden_size
+            + self.num_kv_projections * self.kv_hidden_size,
+            gather_output=False,
+            init_method=init_method,
+            bias=qkv_bias,
+        )
 
         self.norm_factor, coeff = _get_attention_scaling(
             hidden_size_per_attention_head=self.hidden_size_per_attention_head,
@@ -1012,19 +1012,19 @@ class ParallelSelfAttention(nn.Module):
         # detailing the intermediate sizes of tensors at each reshape.
 
         # pass through projection: [sq, b, h] --> [sq, b, ((np + 2 * kvp) * hn)]
+        # (with keys reused as values, 2 becomes 1 here and below)
         mixed_x_layer, _ = self.query_key_value(hidden_states)
 
         # split the last dim, so that the first (q head * head dim) dimensions go to Q,
         # the last smaller 2 * (kv head * head dim) each divided between K and V separately
-        split_sizes = (
-            self.num_attention_heads_per_partition
-            * self.hidden_size_per_attention_head,
-            self.num_kv_heads_per_partition * self.hidden_size_per_attention_head,
-            self.num_kv_heads_per_partition * self.hidden_size_per_attention_head,
-        )
+        split_sizes = [
+            self.num_attention_heads_per_partition * self.hidden_size_per_attention_head
+        ] + [
+            self.num_kv_heads_per_partition * self.hidden_size_per_attention_head
+        ] * self.num_kv_projections
 
         # [sq, b, ((np + 2 * kvp) * hn)] --> 1 x [sq, b, np * hn] , 2 x [sq, b, kvp * hn]
-        (query_layer, key_layer, value_layer) = [
+        projections = [
             x.contiguous()
             for x in torch.split(
                 mixed_x_layer,
@@ -1032,6 +1032,7 @@ class ParallelSelfAttention(nn.Module):
                 dim=mixed_x_layer.dim() - 1,
             )
         ]
+        query_layer, key_layer = projections[:2]
 
         # reshape Q to proper output shape (last dim = correct full "real" head size again)
         # [sq, b, np * hn] --> [sq, b, np, hn]
@@ -1055,7 +1056,10 @@ class ParallelSelfAttention(nn.Module):
 
         key_layer = key_layer.view(*new_kv_shape)
 
-        value_layer = value_layer.view(*new_kv_shape)
+        # V is K's projection output, before QK norm and rotary embeddings
+        value_layer = (
+            key_layer if self.keys_as_values else projections[2].view(*new_kv_shape)
+        )
 
         # QK norm before repeating KV heads
         query_layer, key_layer = self.qk_norm(query_layer, key_layer)
@@ -1105,19 +1109,25 @@ class ParallelSelfAttention(nn.Module):
         if not self.gqa:
             # QKV projection for MHA.
 
+            # With keys reused as values, there is no V and 3 becomes 2 below.
+            num_projections = 1 + self.num_kv_projections
+
             # Attention heads [sq, b, h] --> [sq, b, (np * 3 * hn)]
             mixed_x_layer, _ = self.query_key_value(hidden_states)
             # [sq, b, (np * 3 * hn)] --> [sq, b, np, 3 * hn]
             new_tensor_shape = mixed_x_layer.size()[:-1] + (
                 self.num_attention_heads_per_partition,
-                3 * self.hidden_size_per_attention_head,
+                num_projections * self.hidden_size_per_attention_head,
             )
             mixed_x_layer = mixed_x_layer.view(*new_tensor_shape)
 
             # [sq, b, np, 3 * hn] --> 3 [sq, b, np, hn]
-            (query_layer, key_layer, value_layer) = mpu.split_tensor_along_last_dim(
-                mixed_x_layer, 3
+            projections = mpu.split_tensor_along_last_dim(
+                mixed_x_layer, num_projections
             )
+            query_layer, key_layer = projections[:2]
+            # V is K's projection output, before QK norm and rotary embeddings
+            value_layer = key_layer if self.keys_as_values else projections[2]
             query_layer, key_layer = self.qk_norm(query_layer, key_layer)
         else:
             # Grouped Query Attention (GQA) - specific logic for performing QKV proj
