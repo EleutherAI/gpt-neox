@@ -63,30 +63,40 @@ class EvalHarnessAdapter(TemplateLM):
         return self.tokenizer.tokenize(string)
 
     def generate_until(self, requests, disable_tqdm=False):
-        self.model.module.inference_mode(use_cache=True)
-        res = []
-        for context, gen_kwargs in tqdm(
-            [req.args for req in requests], disable=disable_tqdm or not self.is_main
-        ):
-            kwargs = dict(gen_kwargs)
-            until = kwargs.pop("until", None) or []
-            if isinstance(until, str):
-                until = [until]
-            max_gen_toks = kwargs.pop("max_gen_toks", self.max_gen_toks)
-            kwargs.pop("do_sample", None)
-            cont = self.generate(
-                text=context,
-                stop_tokens=[self.tok_encode(s) for s in until] or None,
-                recompute=self.neox_args.recompute,
-                maximum_tokens=max_gen_toks,
-                **kwargs,
+        self.model.module.inference_mode(use_cache=not self.neox_args.recompute)
+        try:
+            return [
+                self._generate_until(*req.args)
+                for req in tqdm(requests, disable=disable_tqdm or not self.is_main)
+            ]
+        finally:
+            self.model.module.train_mode()
+
+    def _generate_until(self, context, gen_kwargs):
+        kwargs = dict(gen_kwargs)
+        until = kwargs.pop("until", None) or []
+        if isinstance(until, str):
+            until = [until]
+        # As in HF, a missing or false do_sample is greedy
+        do_sample = kwargs.pop("do_sample", False)
+        if not do_sample:
+            kwargs["temperature"] = 0.0
+        elif kwargs.setdefault("temperature", 1.0) == 0.0:
+            raise ValueError(
+                "do_sample=True requires a positive temperature; use do_sample=False for greedy decoding"
             )
-            s = (cont[0]["text"] or "") if cont else ""
-            for term in until:
-                s = s.split(term)[0]
-            res.append(s)
-        self.model.module.train_mode()
-        return res
+        cont = self.generate(
+            text=context,
+            stop_tokens=[self.tok_encode(s) for s in until if s] or None,
+            recompute=self.neox_args.recompute,
+            maximum_tokens=kwargs.pop("max_gen_toks", self.max_gen_toks),
+            **kwargs,
+        )
+        text = (cont[0]["text"] or "") if cont else ""
+        # Cut at the earliest stop string. Cutting one string at a time can leave
+        # part of another, e.g. "3" then "23" in "123".
+        ends = [text.find(s) for s in until if s and s in text]
+        return text[: min(ends, default=len(text))]
 
     def loglikelihood_rolling(self, requests, disable_tqdm=False):
         windows, counts = [], []

@@ -21,7 +21,13 @@ to run in order to perform follow up tests. Joining in one test reduces runtime 
 
 
 import os
+from contextlib import closing
+from datetime import timedelta
+from itertools import product
+from types import SimpleNamespace
+
 import pytest
+import torch
 from tests.common import DistributedTest, binary, model_setup, parametrize
 
 PARAMS_TO_TEST = {
@@ -84,9 +90,237 @@ class run_generate_test_class(DistributedTest):
             top_p=args_loaded.top_p,
         )
 
-        # outputs only get generated on mp rank 0
-        if is_mp_rank_0():
+        # Only the prompt owner returns records.
+        owner = (
+            torch.distributed.get_rank() == 0
+            if args_loaded.is_pipe_parallel
+            else is_mp_rank_0()
+        )
+        if owner:
             assert len(output) == len(prompts)
             for prompt, out in zip(prompts, output):
                 assert prompt == out["context"]
                 assert len(out["text"]) > 0
+        else:
+            assert output == []
+
+
+def _fixed_generation_model(tp_size, pp_size, tied, *, training=False):
+    from megatron import mpu
+    from megatron.initialize import initialize_megatron
+    from megatron.model.transformer import NormPipe, ParallelLinearPipe
+    from megatron.model.word_embeddings import EmbeddingPipe
+    from megatron.neox_arguments import NeoXArgs
+    from megatron.training import setup_model_and_optimizer
+
+    args = NeoXArgs.from_dict(
+        dict(
+            num_gpus=torch.distributed.get_world_size(),
+            global_num_gpus=torch.distributed.get_world_size(),
+            pipe_parallel_size=pp_size,
+            model_parallel_size=tp_size,
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            seq_length=8,
+            max_position_embeddings=10,
+            no_weight_tying=not tied,
+            norm="layernorm",
+            pos_emb="learned",
+            opt_pos_emb_offset=2 if tied else 0,
+            precision="fp32",
+            tokenizer_type="CharLevelTokenizer",
+            no_load_optim=not training,
+            optimizer={"type": "Adam", "params": {"lr": 0.001}} if training else None,
+            train_micro_batch_size_per_gpu=1,
+            train_iters=3 if training else 1,
+        )
+    )
+    args.configure_distributed_args()
+    args.build_tokenizer()
+    initialize_megatron(args)
+    model, *_ = setup_model_and_optimizer(args, use_cache=not training)
+    # Identical global weights for all layouts. The greedy winner is always 400,
+    # and the score of 263 reveals whether cached position IDs restart.
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        for layer in model.module.modules():
+            if isinstance(layer, NormPipe):
+                layer.norm.bias[0] = layer.norm.weight[1] = 1
+            if isinstance(layer, EmbeddingPipe):
+                pos = layer.position_embeddings.weight
+                pos[::2, 1], pos[1::2, 1] = -1, 1
+                if not tied:
+                    continue
+                weight = layer.word_embeddings.weight
+            elif isinstance(layer, ParallelLinearPipe):
+                weight = layer.final_linear.weight
+            else:
+                continue
+            start = mpu.get_model_parallel_rank() * weight.size(0)
+            for token, score in [(5, 2), (263, 3), (400, 10)]:
+                if start <= token < start + weight.size(0):
+                    weight[token - start, 0] = score
+                    if token == 263:
+                        weight[token - start, 1] = 0.05
+    return args, model
+
+
+def _init_generation_ranks(rank, tmpdir, world_size):
+    import deepspeed
+
+    os.environ.update(LOCAL_RANK=str(rank), RANK=str(rank), WORLD_SIZE=str(world_size))
+    torch.cuda.set_device(rank)
+    deepspeed.init_distributed(
+        dist_backend="nccl",
+        auto_mpi_discovery=False,
+        init_method=(tmpdir / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=90),
+    )
+
+
+def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
+    from megatron import mpu
+    from megatron.text_generation_utils import stream_tokens
+
+    _init_generation_ranks(rank, tmpdir, world_size)
+    reference = {}
+    try:
+        for (pp_size, tp_size), tied in product(
+            ((0, 1), (target_pp, target_tp)), (False, True)
+        ):
+            reference_layout = (pp_size, tp_size) == (0, 1)
+            args, model = _fixed_generation_model(tp_size, pp_size, tied)
+            sampler = (
+                model.grid.stage_to_global(pp_size - 1, data=0, model=0)
+                if pp_size
+                else 0
+            )
+            for recompute, sample, scores in product((False, True), repeat=3):
+                model.module.inference_mode(use_cache=not recompute)
+                args.return_logits = scores
+                # A non-source rank must not draw from its own RNG.
+                torch.cuda.manual_seed(
+                    123 if reference_layout or rank == sampler else 456
+                )
+                rng_before = torch.cuda.get_rng_state()
+                options = dict(temperature=1.0 if sample else 0.0, top_k=2, top_p=0.95)
+                steps = list(
+                    stream_tokens(
+                        args,
+                        model,
+                        [[81, 90], [65, 66]] if not pp_size or rank == 0 else [],
+                        eos_token_id=5,
+                        maximum_tokens=4,
+                        recompute=recompute,
+                        **options,
+                    )
+                )
+                tokens, _, _, logits, done = steps[-1]
+                ids = tokens[:, 2:6].tolist()
+                assert len(steps) == 4 and not done.any()
+                if not sample:
+                    assert ids == [[400] * 4] * 2
+                if not sample or (not reference_layout and rank != sampler):
+                    assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+                key = (tied, recompute, sample, scores)
+                if not scores:
+                    assert logits is None
+                if reference_layout:
+                    reference[key] = (ids, logits.cpu() if scores else None)
+                else:
+                    expected_ids, expected_logits = reference[key]
+                    assert ids == expected_ids
+                    if scores:
+                        assert logits.shape == (4, 512)
+                        torch.testing.assert_close(logits.cpu(), expected_logits)
+                        if not sample:
+                            assert logits[0, 263] != logits[1, 263]
+            if not reference_layout and not tied:
+                # A stop on the second generated token must have the same
+                # inclusive end on every rank, even when that ID is on a TP shard.
+                model.module.inference_mode(use_cache=True)
+                steps = list(
+                    stream_tokens(
+                        args,
+                        model,
+                        [[81]] if not pp_size or rank == 0 else [],
+                        eos_token_id=5,
+                        maximum_tokens=3,
+                        stop_tokens=[[400, 400]],
+                    )
+                )
+                tokens, start, end, _, done = steps[-1]
+                assert len(steps) == 2 and done.item()
+                assert tokens[0, start.item() : end.item() + 1].tolist() == [400, 400]
+            mpu.destroy_model_parallel()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_non_pipeline_tp_generation_matches_single_rank(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_parallel_generation, args=(tmp_path, 0, 2, 2), nprocs=2
+    )
+
+
+def _check_pipeline_generation_handoff(rank, tmpdir):
+    from eval_tasks.eval_adapter import EvalHarnessAdapter
+    from megatron.text_generation_utils import stream_tokens
+    from megatron.training import forward_step
+
+    _init_generation_ranks(rank, tmpdir, world_size=2)
+    try:
+        args, model = _fixed_generation_model(1, 2, False, training=True)
+        # A full training sequence plus its shifted next-token label.
+        text = torch.arange(1, args.seq_length + 2, device=model.device).unsqueeze(0)
+
+        def batch():
+            return iter([{"text": text}])
+
+        start_step = model.global_steps
+        assert model.train_batch(batch()).isfinite().all()
+        model.eval()
+        adapter = EvalHarnessAdapter(model, forward_step, args)
+        adapter.generate_until(
+            [SimpleNamespace(args=("hi", {"max_gen_toks": 3}))]
+        )
+        model.train()
+        assert model.train_batch(batch()).isfinite().all()
+        assert model.global_steps == start_step + 2
+
+        # Closing after an incremental forward must also leave a normal
+        # pipeline eval_batch with the same loss as before generation.
+        expected_loss = model.eval_batch(batch()).detach().clone()
+        model.module.inference_mode(use_cache=True)
+        stream = stream_tokens(args, model, [[81, 90]], maximum_tokens=3)
+        with closing(stream):
+            next(stream)
+            next(stream)
+        model.module.train_mode()
+        torch.testing.assert_close(model.eval_batch(batch()), expected_loss)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_pipeline_generation_handoff(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_pipeline_generation_handoff, args=(tmp_path,), nprocs=2
+    )
+
+
+@pytest.mark.parametrize("pp,tp,dp", [(2, 1, 1), (1, 2, 1), (1, 1, 2), (2, 2, 1)])
+def test_pipeline_generation_matches_single_rank(tmp_path, pp, tp, dp):
+    world_size = pp * tp * dp
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"requires {world_size} CUDA devices")
+    torch.multiprocessing.spawn(
+        _check_parallel_generation,
+        args=(tmp_path, pp, tp, world_size),
+        nprocs=world_size,
+    )

@@ -1588,6 +1588,15 @@ class NeoXArgs(*BASE_CLASSES):
         if not self.deepspeed:
             return False
 
+        for name, valid in (
+            ("temperature", self.temperature >= 0),
+            ("top_k", self.top_k >= 0),
+            ("top_p", 0 <= self.top_p <= 1),
+            ("maximum_tokens", self.maximum_tokens >= 0),
+        ):
+            if not valid:
+                raise ValueError(f"{name} is out of range: {getattr(self, name)}")
+
         if self.attn_softmax_clipping:
             if self.attn_softmax_clipping_zeta < 1.0:
                 raise ValueError(

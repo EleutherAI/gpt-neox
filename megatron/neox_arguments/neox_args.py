@@ -1668,22 +1668,24 @@ class NeoXArgsTextgen(NeoXArgsTemplate):
 
     temperature: float = 0.0
     """
-    exponential scaling output distribution ("higher == more risk")
+    0 is greedy decoding, which ignores top_k and top_p. A positive value samples from
+    the logits divided by the temperature.
     """
 
     top_p: float = 0.0
     """
-    Top-p (nucleus) sampling chooses from the smallest possible set of tokens whose cumulative probability exceeds the probability top_p.
+    Nucleus sampling: keep the smallest set of tokens whose probability reaches top_p.
+    0 and 1 both disable it.
     """
 
     top_k: int = 0
     """
-    integer between 0 and the models vocab size. Filters out any logits with a probability less than that of the top_kth token.
+    Keep the k highest-scoring tokens, including ties. 0 disables it.
     """
 
     return_logits: bool = False
     """
-    Boolean for whether to return the logits for generated tokens
+    Return the scores of batch item 0, one row per decode step, after temperature and filtering.
     """
 
     maximum_tokens: int = 64
