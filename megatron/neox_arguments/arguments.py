@@ -1751,6 +1751,23 @@ class NeoXArgs(*BASE_CLASSES):
                 raise ValueError(error_message)
                 return False
 
+        if self.alibi_slope_scale <= 0:
+            error_message = (
+                f"{FAIL}"
+                + self.__class__.__name__
+                + f".validate_values() alibi_slope_scale must be greater than 0, got {self.alibi_slope_scale}."
+            )
+            logging.error(error_message)
+            raise ValueError(error_message)
+        if self.alibi_slope_scale != 1.0 and self.pos_emb != "alibi":
+            error_message = (
+                f"{FAIL}"
+                + self.__class__.__name__
+                + f".validate_values() alibi_slope_scale only applies with pos_emb='alibi', got pos_emb='{self.pos_emb}'."
+            )
+            logging.error(error_message)
+            raise ValueError(error_message)
+
         if self.fp16_lm_cross_entropy and self.precision != "fp16":
             error_message = (
                 f"{FAIL}"

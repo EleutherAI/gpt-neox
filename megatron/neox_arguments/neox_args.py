@@ -269,6 +269,16 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Type of positional embedding to use - choose from 'learned', 'rotary', 'sinusoidal', 'rpe', 'none'
     """
 
+    alibi_slope_scale: float = 1.0
+    """
+    Multiply the ALiBi slopes by this value, in the non-flash, flash-attn and
+    Triton attention paths alike. Only used with pos_emb: "alibi", and the value
+    must be positive. Falcon-RW adds its ALiBi bias before scaling the attention
+    scores by 1 / sqrt(head_dim), so its effective slopes are the standard ones
+    divided by sqrt(head_dim): set this to 1 / sqrt(head_dim) (0.125 for
+    Falcon-RW 1B and 7B, whose head_dim is 64).
+    """
+
     rpe_num_buckets: int = 32
     """
     T5 relative positional encoding number of buckets, default 32.
