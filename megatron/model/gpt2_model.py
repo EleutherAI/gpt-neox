@@ -43,6 +43,7 @@ from megatron.model.transformer import (
     ParallelLinearPipe,
     parallel_lm_logits,
     ParallelLinear,
+    softcap_final_logits,
 )
 from megatron.model.gmlp import GMLPBlock
 from megatron.model.rwkv.v6 import RWKVResidualLayerPipe
@@ -346,7 +347,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 self.parallel_output,
                 seq_parallel=self.neox_args.sequence_parallel,
             )
-            return logits
+            return softcap_final_logits(logits, self.neox_args.final_logit_softcapping)
 
         if weight_tying:
             self.specs.append(
