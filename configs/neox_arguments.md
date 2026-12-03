@@ -2212,11 +2212,11 @@ Every argument included here will be passed as command line argument to deepspee
 
     IP address of node 0, will be inferred via 'hostname -I' if not specified.
 
-- **launcher**: typing.Literal['pdsh', 'openmpi', 'mvapich', 'slurm']
+- **launcher**: typing.Literal['pdsh', 'openmpi', 'mvapich', 'slurm', 'torchrun']
 
     Default = pdsh
 
-    Launcher backend for multi-node training. Options currently include PDSH, OpenMPI, MVAPICH.
+    DeeperSpeed launcher backend. Use torchrun to launch one agent per node locally or under Slurm.
 
 - **autotuning_run**: str
 

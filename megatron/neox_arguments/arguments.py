@@ -1105,7 +1105,8 @@ class NeoXArgs(*BASE_CLASSES):
 
             mpi_discovery()
 
-        if self.deepspeed_slurm:
+        # Slurm task IDs identify agents when torchrun spawns the workers.
+        if self.deepspeed_slurm and self.launcher != "torchrun":
             os.environ["LOCAL_RANK"] = os.environ["SLURM_LOCALID"]
             os.environ["RANK"] = os.environ["SLURM_PROCID"]
             os.environ["WORLD_SIZE"] = (
