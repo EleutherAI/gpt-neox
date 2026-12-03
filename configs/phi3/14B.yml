@@ -1,0 +1,43 @@
+# Based on https://huggingface.co/microsoft/Phi-3-medium-4k-instruct/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (10)
+  "model_parallel_size": 1,
+  # The Phi-3 tokenizer (Llama 2 plus 11 special tokens) has 32,011 tokens. Pads
+  # the vocab to 32,064 rows, the HF embedding size (see #1396), for
+  # model_parallel_size 1 and 2.
+  "make_vocab_size_divisible_by": 167,
+
+  # model settings
+  "num_layers": 40,
+  "hidden_size": 5120,
+  "intermediate_size": 53760, # 17920*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 40, # head_dim 128
+  "num_kv_heads": 10,
+  "seq_length": 4096,
+  "max_position_embeddings": 4096,
+  "sliding_window_width": 2047,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 10000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 40]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/Phi-3-medium-4k-instruct/tokenizer.json",
+
+  "init_method_std": 0.02
+}
