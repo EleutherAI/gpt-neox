@@ -82,3 +82,9 @@ def test_convert_pipeline_checkpoint(tmp_path, num_layers):
             assert torch.equal(
                 hf_state[f"gpt_neox.layers.{i}.{hf_key}"], block[neox_key]
             ), (i, neox_key)
+
+
+@pytest.mark.cpu
+def test_export_rejects_proportional_rope():
+    with pytest.raises(NotImplementedError, match="rotary_proportional"):
+        convert_neox_to_hf.create_config({"rotary-proportional": True})

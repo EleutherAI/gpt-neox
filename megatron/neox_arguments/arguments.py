@@ -1663,6 +1663,19 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(error_message)
             return False
 
+        if self.rotary_proportional:
+            if self.pos_emb != "rotary":
+                raise ValueError("`rotary_proportional` requires `pos_emb: rotary`.")
+            if not 0 < self.rotary_pct < 1:
+                raise ValueError("`rotary_proportional` requires 0 < rotary_pct < 1.")
+            head_dim = self.hidden_size // self.num_attention_heads
+            rotary_dim = int(head_dim * self.rotary_pct)
+            if rotary_dim == 0 or rotary_dim % 2:
+                raise ValueError(
+                    "`rotary_proportional` requires a positive, even rotated width, "
+                    f"but int({head_dim} * {self.rotary_pct}) = {rotary_dim}."
+                )
+
         if self.use_bias_in_attn_linear == "qkv" and (self.te_mha or self.te_fp8_mha):
             raise ValueError(
                 "`use_bias_in_attn_linear='qkv'` is not supported with `te_mha`/"

@@ -629,6 +629,11 @@ class ParallelSelfAttention(nn.Module):
                 precision=neox_args.params_dtype,
                 save_inv_freqs=neox_args.rotary_save_freqs_buffer,
                 rope_scaling=neox_args.rope_scaling,
+                frequency_dim=(
+                    self.hidden_size_per_attention_head
+                    if neox_args.rotary_proportional
+                    else dim
+                ),
             )
         else:
             self.rotary_emb = None
