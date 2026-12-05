@@ -419,9 +419,19 @@ def _get_attention_scaling(
     apply_query_key_layer_scaling,
     mup,
     mup_attn_temp,
+    attention_softmax_scale=None,
 ):
+    if mup and attention_softmax_scale is not None:
+        raise ValueError(
+            "attention_softmax_scale is not supported with mup or completep"
+        )
+
     coeff = None
-    norm_factor = math.sqrt(hidden_size_per_attention_head)
+    if attention_softmax_scale is not None:
+        # Q * K^T is divided by norm_factor, so this multiplies it by the scale.
+        norm_factor = 1.0 / attention_softmax_scale
+    else:
+        norm_factor = math.sqrt(hidden_size_per_attention_head)
 
     if apply_query_key_layer_scaling:
         coeff = max(1, layer_number)
@@ -590,14 +600,19 @@ class ParallelSelfAttention(nn.Module):
             apply_query_key_layer_scaling=self.apply_query_key_layer_scaling,
             mup=neox_args.parameterization != "sp",
             mup_attn_temp=neox_args.mup_attn_temp,
+            attention_softmax_scale=neox_args.attention_softmax_scale,
         )
         # Flash Attention applies one score scale, which defaults to 1/sqrt(head_dim).
-        # μP and CompleteP use 1/(head_dim * mup_attn_temp) instead.
-        self.flash_softmax_scale = (
-            None
-            if neox_args.parameterization == "sp"
-            else (coeff if coeff is not None else 1.0) / self.norm_factor
-        )
+        # attention_softmax_scale replaces it, and μP and CompleteP use
+        # 1/(head_dim * mup_attn_temp) instead.
+        if neox_args.attention_softmax_scale is not None:
+            self.flash_softmax_scale = float(neox_args.attention_softmax_scale)
+        elif neox_args.parameterization == "sp":
+            self.flash_softmax_scale = None
+        else:
+            self.flash_softmax_scale = (
+                coeff if coeff is not None else 1.0
+            ) / self.norm_factor
 
         self.rpe = rpe
 
@@ -725,6 +740,9 @@ class ParallelSelfAttention(nn.Module):
         )
 
         # Raw attention scores. [b * np, sq, sk]
+        # The score scale is applied in this matmul, before any later change to the
+        # scores, as in Flash Attention. With apply_query_key_layer_scaling the scores
+        # are also divided by the layer number here, and the softmax multiplies it back.
         matmul_result = torch.baddbmm(
             matmul_result,
             query_layer.transpose(0, 1),  # [b * np, sq, hn]

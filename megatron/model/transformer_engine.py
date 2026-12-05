@@ -398,6 +398,31 @@ class TERowParallelLinear(te.pytorch.Linear):
         return output, None
 
 
+_TE_ATTENTION_BACKENDS = ("flash_attention", "fused_attention", "unfused_attention")
+
+
+def _set_te_softmax_scale(core_attention, softmax_scale):
+    """
+    Set the score scale of Transformer Engine's DotProductAttention.
+
+    TE's MultiheadAttention builds its DotProductAttention without passing
+    `softmax_scale`, which copies the default 1 / sqrt(head_dim) into each of its
+    attention backends at construction. The backends read it at every forward pass.
+    """
+    backends = [getattr(core_attention, name, None) for name in _TE_ATTENTION_BACKENDS]
+    if any(not hasattr(backend, "softmax_scale") for backend in backends):
+        raise NotImplementedError(
+            "attention_softmax_scale is not supported with te_mha/te_fp8_mha on this "
+            "Transformer Engine version: its DotProductAttention does not have the "
+            "expected per-backend softmax_scale."
+        )
+    for backend in backends:
+        backend.softmax_scale = softmax_scale
+    if hasattr(core_attention, "softmax_scale"):
+        # Newer TE versions also keep it here and use it to pick a backend.
+        core_attention.softmax_scale = softmax_scale
+
+
 class TEMultiheadAttention(te.pytorch.MultiheadAttention):
     """
     Wrapper for the Transformer-Engine's `MultiheadAttention` layer that also
@@ -483,6 +508,11 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
             qkv_format="sbhd",
             fuse_qkv_params=True,
         )
+
+        if neox_args.attention_softmax_scale is not None:
+            _set_te_softmax_scale(
+                self.core_attention, float(neox_args.attention_softmax_scale)
+            )
 
         self.rope_emb = None
         if neox_args.pos_emb == "rotary":
