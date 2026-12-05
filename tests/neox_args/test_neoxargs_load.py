@@ -98,6 +98,36 @@ def test_config_rejects_invalid_sampling_before_model_setup(name, value):
         )
 
 
+def load_with_rotary_save_freqs_buffer(tmp_path, yaml_value):
+    from megatron.neox_arguments import NeoXArgs
+
+    override = tmp_path / "rotary_save_freqs_buffer.yml"
+    override.write_text(f"rotary_save_freqs_buffer: {yaml_value}\n")
+    return NeoXArgs.from_ymls(
+        get_configs_with_path(["125M.yml", "local_setup.yml", "cpu_mock_config.yml"])
+        + [str(override)],
+        overwrite_values={"log_dir": None},
+    )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("yaml_value,expected", [("false", False), ("true", True)])
+def test_yaml_bool_loads_for_bool_field(tmp_path, yaml_value, expected):
+    args = load_with_rotary_save_freqs_buffer(tmp_path, yaml_value)
+    assert args.rotary_save_freqs_buffer is expected
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("yaml_value", ['"false"', "1"])
+def test_non_bool_for_bool_field_reports_field_and_type(tmp_path, caplog, yaml_value):
+    """Regression test for #1592: this used to raise an AttributeError."""
+    with pytest.raises(ValueError, match="types cannot be validated"):
+        load_with_rotary_save_freqs_buffer(tmp_path, yaml_value)
+
+    assert "rotary_save_freqs_buffer" in caplog.text
+    assert "instead of '<class 'bool'>'" in caplog.text
+
+
 @pytest.mark.cpu
 def test_clip_grad_with_gradient_clipping_raises():
     from megatron.neox_arguments import NeoXArgs
