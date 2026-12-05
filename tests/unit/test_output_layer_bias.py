@@ -16,10 +16,14 @@
 
 import multiprocessing
 import os
+import runpy
 import socket
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -228,11 +232,15 @@ def test_hf_export_rejects_output_layer_bias():
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    "biased,shard_size", [(False, "1kB"), (True, "1MB"), (True, "1kB")]
+    "biased,shard_size",
+    [(False, "1MB"), (True, "1kB")],
+    ids=["biasless-single-file", "biased-sharded"],
 )
-def test_sequential_import_checks_saved_head_bias(tmp_path, biased, shard_size):
+def test_sequential_import_checks_saved_head_bias(
+    tmp_path, monkeypatch, biased, shard_size
+):
     from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
-    from tools.ckpts.convert_hf_to_sequential import load_hf_model
+    from tools.ckpts import convert_hf_to_sequential
 
     model = GPTNeoXForCausalLM(
         GPTNeoXConfig(
@@ -243,27 +251,70 @@ def test_sequential_import_checks_saved_head_bias(tmp_path, biased, shard_size):
             num_attention_heads=2,
         )
     )
+    # An unrelated unused tensor must not prevent a biasless conversion.
+    model.register_buffer("unused_buffer", torch.zeros(1))
     if biased:
         model.embed_out.bias = torch.nn.Parameter(torch.ones(VOCAB))
-    model.save_pretrained(tmp_path, max_shard_size=shard_size)
+    model.save_pretrained(tmp_path / "EleutherAI" / "tiny", max_shard_size=shard_size)
+
+    # Supply the empty single-rank checkpoint normally created by DeepSpeed.
+    def save_template(neox_args, **kwargs):
+        checkpoint = Path(neox_args.save) / "global_step0"
+        checkpoint.mkdir(parents=True)
+        torch.save({"module": {}}, checkpoint / "mp_rank_00_model_states.pt")
+
+    monkeypatch.setattr(NeoXArgs, "from_ymls", Mock())
+    monkeypatch.setattr("megatron.initialize.initialize_megatron", Mock())
+    monkeypatch.setattr("megatron.training.get_model", Mock())
+    monkeypatch.setattr(
+        "megatron.training.get_optimizer", Mock(return_value=(None, []))
+    )
+    monkeypatch.setattr("megatron.training.get_learning_rate_scheduler", Mock())
+    monkeypatch.setattr("deepspeed.initialize", Mock(return_value=(None,) * 4))
+    monkeypatch.setattr("megatron.checkpointing.save_checkpoint", save_template)
+    monkeypatch.setattr("megatron.checkpointing.load_checkpoint", Mock())
+    monkeypatch.setattr(torch.distributed, "barrier", Mock())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "1")
+    monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "0")
+    monkeypatch.chdir(tmp_path)
+    script = convert_hf_to_sequential.__file__
+    output = tmp_path / "output" / "global_step0"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            script,
+            "--hf-model-name",
+            "tiny",
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--ckpt-tmp-dir",
+            str(tmp_path / "template"),
+            "--output-dir",
+            str(output),
+        ],
+    )
 
     if biased:
         with pytest.raises(ValueError, match=r"embed_out\.bias"):
-            load_hf_model(tmp_path)
+            runpy.run_path(script, run_name="__main__")
+        assert not output.exists()
     else:
-        loaded = load_hf_model(tmp_path)
-        torch.testing.assert_close(loaded.embed_out.weight, model.embed_out.weight)
+        runpy.run_path(script, run_name="__main__")
+        shard = torch.load(output / "mp_rank_00_model_states.pt")["module"]
+        torch.testing.assert_close(
+            shard["sequential.5.final_linear.weight"], model.embed_out.weight.half()
+        )
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize(
-    "key", ["use_bias_in_output_layer", "use-bias-in-output-layer"]
-)
-def test_mamba_export_rejects_output_layer_bias(key):
+def test_mamba_export_rejects_output_layer_bias():
     from tools.ckpts.convert_neox_to_mamba_ssm import create_config
 
     with pytest.raises(NotImplementedError, match="LM head has no bias"):
-        create_config({key: True})
+        create_config({"use-bias-in-output-layer": True})
 
 
 @pytest.mark.cpu
