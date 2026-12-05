@@ -32,7 +32,10 @@ from importlib.metadata import version
 from .norms import get_norm
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
-from megatron.model.parameterization import output_multiplier, residual_multiplier
+from megatron.model.parameterization import (
+    output_multiplier,
+    residual_branch_multiplier,
+)
 from megatron.model.activations import get_activation
 from megatron.model.utils import (
     exists,
@@ -1239,6 +1242,12 @@ def _scale_branch(output, bias, multiplier):
     return output * multiplier, None if bias is None else bias * multiplier
 
 
+def _scale_stream(residual, multiplier):
+    if multiplier == 1.0:
+        return residual
+    return residual * multiplier
+
+
 class ParallelTransformerLayer(nn.Module):
     """A single transformer layer.
 
@@ -1272,7 +1281,8 @@ class ParallelTransformerLayer(nn.Module):
         self.bias_dropout_fusion = neox_args.bias_dropout_fusion
         self.gpt_j_residual = neox_args.gpt_j_residual
         self.gpt_j_tied = neox_args.gpt_j_tied
-        self.residual_multiplier = residual_multiplier(neox_args)
+        self.residual_branch_multiplier = residual_branch_multiplier(neox_args)
+        self.residual_stream_multiplier = neox_args.residual_stream_multiplier
         self.activation = neox_args.activation
         self.num_experts = (
             neox_args.moe_num_experts
@@ -1439,7 +1449,7 @@ class ParallelTransformerLayer(nn.Module):
                     attention_output, presents = attention_output
                     self.layer_past = presents
                 attention_output, attention_bias = _scale_branch(
-                    attention_output, attention_bias, self.residual_multiplier
+                    attention_output, attention_bias, self.residual_branch_multiplier
                 )
 
                 if attention_bias is not None:
@@ -1458,7 +1468,7 @@ class ParallelTransformerLayer(nn.Module):
                 # mlp operator
                 mlp_output, mlp_bias = self.mlp(x2)
                 mlp_output, mlp_bias = _scale_branch(
-                    mlp_output, mlp_bias, self.residual_multiplier
+                    mlp_output, mlp_bias, self.residual_branch_multiplier
                 )
                 if mlp_bias is not None:
                     with torch.enable_grad() if not self.eval else nullcontext():
@@ -1477,13 +1487,17 @@ class ParallelTransformerLayer(nn.Module):
                 # Each TP rank added its row-parallel biases above, so with TP the stored
                 # biases are per-rank shares of the layer's bias (the HF converters split
                 # and sum them)
-                output = residual + self.reduce(output)
+                output = _scale_stream(
+                    residual, self.residual_stream_multiplier
+                ) + self.reduce(output)
             else:
                 # pseudocode:
                 # x = x + attn(ln1(x))
                 # x = x + mlp(ln2(x))
+                # with the skip connections (x) scaled by residual_stream_multiplier
+                # and the branches by residual_branch_multiplier
 
-                residual = x
+                residual = _scale_stream(x, self.residual_stream_multiplier)
 
                 # x = x + attn(ln1(x))
                 attention_output, attention_bias = self.attention(
@@ -1499,7 +1513,7 @@ class ParallelTransformerLayer(nn.Module):
                     attention_output, presents = attention_output
                     self.layer_past = presents
                 attention_output, attention_bias = _scale_branch(
-                    attention_output, attention_bias, self.residual_multiplier
+                    attention_output, attention_bias, self.residual_branch_multiplier
                 )
                 with torch.enable_grad() if not self.eval else nullcontext():
                     if attention_bias is not None:
@@ -1533,19 +1547,22 @@ class ParallelTransformerLayer(nn.Module):
                 # call signatures of both dense and MoE are the same
                 mlp_output, mlp_bias = self.mlp(layernorm_output)
                 mlp_output, mlp_bias = _scale_branch(
-                    mlp_output, mlp_bias, self.residual_multiplier
+                    mlp_output, mlp_bias, self.residual_branch_multiplier
+                )
+                residual = _scale_stream(
+                    attention_output, self.residual_stream_multiplier
                 )
 
                 with torch.enable_grad() if not self.eval else nullcontext():
                     if mlp_bias == None or (self.num_experts > 1):
                         # No dropout either
                         assert mlp_bias is None
-                        output = mlp_output + attention_output
+                        output = mlp_output + residual
                     else:
                         output = bias_dropout_fn(
                             mlp_output,
-                            bias=mlp_bias.expand_as(attention_output),
-                            residual=attention_output,
+                            bias=mlp_bias.expand_as(residual),
+                            residual=residual,
                             prob=self.hidden_dropout,
                         )
 
