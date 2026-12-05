@@ -23,6 +23,13 @@ options:
 
 ## HuggingFace Scripts
 
+### `hf_convert.py` (new)
+Import and export for any HF family with a spec in `hf_conversion/archs/` (currently GPT-NeoX, Llama, Mistral), at any tensor-parallel size and in either checkpoint layout. See [`hf_conversion/README.md`](hf_conversion/README.md). The scripts below still work.
+```
+python tools/ckpts/hf_convert.py export --architecture llama --config my_model.yml --input_dir ckpts/global_step1000 --output_dir hf_model
+python tools/ckpts/hf_convert.py import --model meta-llama/Llama-3.2-1B --output_dir ckpts/llama32_1b --tp 2
+```
+
 ### `convert_hf_to_sequential.py`
 A script for converting publicly available Huggingface (HF) checkpoints to NeoX format.
 

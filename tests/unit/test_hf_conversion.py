@@ -1,0 +1,487 @@
+# Copyright (c) 2026, EleutherAI
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for tools/ckpts/hf_conversion. CPU-only; tiny random models, no downloads."""
+
+import os
+
+import pytest
+import torch
+import transformers
+
+from tools.ckpts.hf_conversion import (
+    NeoXConfig,
+    UnmappedWeightsError,
+    UnsupportedConfigError,
+    export_to_hf,
+    get_spec,
+    import_from_hf,
+)
+from tools.ckpts.hf_conversion import checkpoint as ckpt
+from tools.ckpts.hf_conversion import config as config_module
+from tools.ckpts.hf_conversion.spec import (
+    InterleavedQKV,
+    Split,
+    UnrepresentableWeightsError,
+    Zeros,
+)
+
+pytestmark = pytest.mark.cpu
+
+BASE = dict(
+    vocab_size=64,
+    hidden_size=32,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    intermediate_size=48,
+    max_position_embeddings=64,
+)
+
+MODELS = {
+    "neox": (
+        transformers.GPTNeoXConfig,
+        dict(rotary_pct=0.5, tie_word_embeddings=False),
+    ),
+    "neox-parallel-residual-nobias": (
+        transformers.GPTNeoXConfig,
+        dict(
+            use_parallel_residual=True, attention_bias=False, tie_word_embeddings=False
+        ),
+    ),
+    "neox-tied": (transformers.GPTNeoXConfig, dict(tie_word_embeddings=True)),
+    "llama-mha": (transformers.LlamaConfig, dict(tie_word_embeddings=False)),
+    "llama-gqa-tied": (
+        transformers.LlamaConfig,
+        dict(num_key_value_heads=2, tie_word_embeddings=True),
+    ),
+    "llama-biases": (
+        transformers.LlamaConfig,
+        dict(
+            num_key_value_heads=2,
+            attention_bias=True,
+            mlp_bias=True,
+            tie_word_embeddings=False,
+        ),
+    ),
+    "llama-rope-scaling": (
+        transformers.LlamaConfig,
+        dict(
+            rope_theta=500000.0,
+            rope_scaling={
+                "rope_type": "llama3",
+                "factor": 8.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 16,
+            },
+            tie_word_embeddings=False,
+        ),
+    ),
+    "mistral": (
+        transformers.MistralConfig,
+        dict(num_key_value_heads=1, sliding_window=8, tie_word_embeddings=False),
+    ),
+}
+
+
+def make_hf_model(name, model_class=transformers.AutoModelForCausalLM, **overrides):
+    config_class, extra = MODELS[name]
+    config = config_class(**{**BASE, **extra, **overrides})
+    torch.manual_seed(0)
+    model = model_class.from_config(config)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(std=0.2)  # randomise biases and norms too, which init to 0 / 1
+    return model.eval()
+
+
+def roundtrip(tmp_path, hf_model, tp, layout):
+    src = tmp_path / "hf_src"
+    hf_model.save_pretrained(src)
+    hf_model.name_or_path = str(src)
+    neox_dir = tmp_path / "neox"
+    neox_args = import_from_hf(
+        str(src), str(neox_dir), tp=tp, layout=layout, save_tokenizer=False
+    )
+    cfg = NeoXConfig.from_yaml(str(neox_dir / "neox_config.yml"))
+    out = tmp_path / "hf_out"
+    arch = get_spec(hf_model.config.architectures[0]).name
+    export_to_hf(str(neox_dir / "global_step0"), cfg, str(out), arch)
+    return neox_args, out
+
+
+def assert_same_model(original, out_dir):
+    # Reload the source too, so both sides go through the same loading path
+    # (an in-memory .to(bfloat16) also casts the rotary buffers).
+    original = type(original).from_pretrained(original.name_or_path, torch_dtype="auto")
+    reloaded, info = type(original).from_pretrained(
+        out_dir, output_loading_info=True, torch_dtype="auto"
+    )
+    assert not any(info.values()), info
+    a, b = original.state_dict(), reloaded.state_dict()
+    assert a.keys() == b.keys()
+    for k in a:
+        assert torch.equal(a[k], b[k]), k
+    # Same weights; the logits also check the config mapping (eps, rope, window...)
+    ids = torch.randint(0, original.config.vocab_size, (2, 24))
+    with torch.no_grad():
+        torch.testing.assert_close(
+            original(ids).logits, reloaded(ids).logits, rtol=0, atol=0
+        )
+
+
+@pytest.mark.parametrize("layout", ["sequential", "pipeline"])
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("name", list(MODELS))
+def test_roundtrip_hf_neox_hf(tmp_path, name, tp, layout):
+    model = make_hf_model(name)
+    model.config.architectures = [type(model).__name__]
+    _, out = roundtrip(tmp_path, model, tp, layout)
+    assert_same_model(model, out)
+
+
+def test_checkpoint_files_match_layout(tmp_path):
+    model = make_hf_model("llama-gqa-tied")
+    model.save_pretrained(tmp_path / "src")
+    import_from_hf(
+        str(tmp_path / "src"),
+        str(tmp_path / "pipe"),
+        tp=2,
+        layout="pipeline",
+        save_tokenizer=False,
+    )
+    files = sorted(os.listdir(tmp_path / "pipe" / "global_step0"))
+    # embedding, 2 layers, final norm; tied, so no output layer file
+    assert [f for f in files if f.startswith("layer_")] == [
+        f"layer_{i:02}-model_{r:02}-model_states.pt"
+        for i in (0, 2, 3, 5)
+        for r in (0, 1)
+    ]
+    assert (tmp_path / "pipe" / "latest").read_text() == "global_step0"
+
+
+def test_sequence_classification_roundtrip(tmp_path):
+    model = make_hf_model(
+        "llama-gqa-tied",
+        transformers.AutoModelForSequenceClassification,
+        num_labels=1,
+        pad_token_id=0,
+    )
+    model.config.architectures = [type(model).__name__]
+    neox_args, out = roundtrip(tmp_path, model, tp=2, layout="sequential")
+    assert neox_args["train_impl"] == "rm"
+    # The pad id isn't in NeoX's config; the CLI's --pad-token-id sets it.
+    hf_config = transformers.AutoConfig.from_pretrained(out)
+    hf_config.pad_token_id = 0
+    hf_config.save_pretrained(out)
+    assert_same_model(model, out)
+
+
+def test_vocab_not_divisible_by_tp_is_padded(tmp_path):
+    model = make_hf_model("llama-mha", vocab_size=63)
+    model.config.architectures = [type(model).__name__]
+    neox_args, out = roundtrip(tmp_path, model, tp=2, layout="sequential")
+    assert neox_args["make_vocab_size_divisible_by"] == 32
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(out)
+    assert reloaded.config.vocab_size == 64
+    emb = reloaded.model.embed_tokens.weight
+    assert torch.equal(emb[:63], model.model.embed_tokens.weight)
+    assert not emb[63].any()
+
+
+def test_bf16_checkpoint_keeps_dtype(tmp_path):
+    model = make_hf_model("llama-mha").to(torch.bfloat16)
+    model.config.architectures = [type(model).__name__]
+    neox_args, out = roundtrip(tmp_path, model, tp=1, layout="sequential")
+    assert neox_args["precision"] == "bfloat16"
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(
+        out, torch_dtype="auto"
+    )
+    assert reloaded.dtype == torch.bfloat16
+    assert_same_model(model, out)
+
+
+# The guard against features an HF class can't hold
+
+
+def neox_llama_config(**overrides):
+    values = dict(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        intermediate_size=3 * 44,
+        norm="rmsnorm",
+        pos_emb="rotary",
+        activation="swiglu",
+        use_bias_in_attn_linear="none",
+        use_bias_in_mlp=False,
+        no_weight_tying=True,
+        max_position_embeddings=64,
+    )
+    values.update(overrides)
+    return NeoXConfig(values)
+
+
+def test_guard_accepts_a_plain_llama_config():
+    get_spec("llama").check(neox_llama_config())
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"use_qk_norm": True},
+        {"parameterization": "mup"},
+        {"gpt_j_residual": True},
+        {"sliding_window_width": 128},  # Mistral can, Llama can't
+        {"moe_num_experts": 8},
+        {"output_layer_parallelism": "row"},
+    ],
+)
+def test_guard_rejects_unhandled_features(override):
+    with pytest.raises(UnsupportedConfigError, match=next(iter(override))):
+        get_spec("llama").check(neox_llama_config(**override))
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"norm": "layernorm"},
+        {"activation": "gelu"},
+        {"pos_emb": "alibi"},
+        {"attention_config": [[["mamba"], 2]]},
+    ],
+)
+def test_spec_rejects_values_it_cannot_export(override):
+    with pytest.raises(UnsupportedConfigError):
+        get_spec("llama").check(neox_llama_config(**override))
+
+
+def test_new_model_args_are_guarded_until_classified(monkeypatch):
+    # Stand-in for a field newly added to NeoXArgsModel, e.g. an output logit scale
+    monkeypatch.setattr(
+        config_module, "GUARDED_ARGS", config_module.GUARDED_ARGS | {"logit_scale"}
+    )
+    monkeypatch.setitem(config_module.NEOX_DEFAULTS, "logit_scale", 1.0)
+    get_spec("llama").check(neox_llama_config(logit_scale=1.0))
+    with pytest.raises(UnsupportedConfigError, match="logit_scale"):
+        get_spec("llama").check(neox_llama_config(logit_scale=0.0625))
+
+
+def test_every_listed_arg_is_a_real_neox_arg():
+    listed = (
+        config_module.NO_MATH_ARGS
+        | set(config_module.DEPENDENT_ARGS)
+        | set(config_module.DEPENDENT_ARGS.values())
+        | config_module.CORE_ARGS
+        | config_module.EXTRA_GUARDED_ARGS
+    )
+    for spec_name in ("neox", "llama", "mistral"):
+        listed |= get_spec(spec_name).handled_args
+    assert listed <= set(config_module.NEOX_DEFAULTS), listed - set(
+        config_module.NEOX_DEFAULTS
+    )
+
+
+def test_export_rejects_weights_it_does_not_map(tmp_path):
+    model = make_hf_model("llama-mha")
+    model.save_pretrained(tmp_path / "src")
+    import_from_hf(str(tmp_path / "src"), str(tmp_path / "neox"), save_tokenizer=False)
+    path = tmp_path / "neox" / "global_step0" / "mp_rank_00_model_states.pt"
+    state = torch.load(path, weights_only=False)
+    state["module"]["sequential.2.attention.q_layernorm.scale"] = torch.ones(8)
+    torch.save(state, path)
+    cfg = NeoXConfig.from_yaml(str(tmp_path / "neox" / "neox_config.yml"))
+    with pytest.raises(UnmappedWeightsError, match="q_layernorm"):
+        export_to_hf(
+            str(tmp_path / "neox" / "global_step0"), cfg, str(tmp_path / "out"), "llama"
+        )
+
+
+def test_import_rejects_weights_it_does_not_map(tmp_path):
+    from tools.ckpts.hf_conversion import hf_to_neox_modules
+
+    model = make_hf_model("llama-mha")
+    state = dict(model.state_dict())
+    state["model.layers.0.self_attn.q_norm.weight"] = torch.ones(8)
+    with pytest.raises(UnmappedWeightsError, match="q_norm"):
+        hf_to_neox_modules(model.config, state, get_spec("llama"))
+
+
+def test_qkv_only_bias_exports_with_a_zero_output_bias(tmp_path):
+    model = make_hf_model("llama-biases")
+    model.save_pretrained(tmp_path / "src")
+    import_from_hf(str(tmp_path / "src"), str(tmp_path / "neox"), save_tokenizer=False)
+    path = tmp_path / "neox" / "global_step0" / "mp_rank_00_model_states.pt"
+    state = torch.load(path, weights_only=False)
+    for i in (2, 3):
+        del state["module"][f"sequential.{i}.attention.dense.bias"]
+    torch.save(state, path)
+    cfg = NeoXConfig.from_yaml(str(tmp_path / "neox" / "neox_config.yml"))
+    cfg.values["use_bias_in_attn_linear"] = "qkv"
+    export_to_hf(
+        str(tmp_path / "neox" / "global_step0"), cfg, str(tmp_path / "out"), "llama"
+    )
+    out = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "out")
+    assert out.config.attention_bias
+    assert not out.model.layers[0].self_attn.o_proj.bias.any()
+    assert torch.equal(
+        out.model.layers[0].self_attn.q_proj.bias,
+        model.model.layers[0].self_attn.q_proj.bias,
+    )
+
+
+# Codecs and shard handling
+
+
+def test_codecs_roundtrip():
+    t = torch.randn(4 * 3 * 8, 5)
+    codec = InterleavedQKV(head_dim=8)
+    q, k, v = codec.to_hf(t)
+    assert q.shape == (32, 5)
+    assert torch.equal(codec.to_neox([q, k, v]), t)
+    split = Split((6, 2, 2))
+    assert torch.equal(split.to_neox(split.to_hf(t[:10])), t[:10])
+    with pytest.raises(UnrepresentableWeightsError):
+        Zeros((3,)).to_neox([torch.ones(3)])
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_fused_column_shards_hold_a_slice_of_each_part(tp):
+    from tools.ckpts.hf_conversion.spec import column
+
+    p = column("qkv", ("q", "k", "v"), parts=(8, 4, 4))
+    full = torch.arange(16.0)
+    shards = ckpt.split(full, p, tp, parallel_residual=False)
+    # rank r holds [Q_r; K_r; V_r]
+    assert torch.equal(shards[0][: 8 // tp], full[: 8 // tp])
+    assert torch.equal(shards[0][8 // tp : 8 // tp + 4 // tp], full[8 : 8 + 4 // tp])
+    assert torch.equal(ckpt.merge(shards, p, parallel_residual=False), full)
+
+
+def test_row_bias_is_summed_with_parallel_residual():
+    from tools.ckpts.hf_conversion.spec import row_bias
+
+    p = row_bias("mlp.linear2.bias", "b")
+    full = torch.randn(6)
+    shards = ckpt.split(full, p, 2, parallel_residual=True)
+    assert torch.equal(shards[0], full / 2)
+    assert torch.equal(ckpt.merge(shards, p, parallel_residual=True), full)
+
+
+def test_canonicalize_old_and_transformer_engine_names():
+    w = {k: torch.randn(2) for k in ("a", "b", "c")}
+    legacy = ckpt.canonicalize(
+        {"mlp.dense_h_to_4h.weight": w["a"], "mlp.dense_4h_to_h.bias": w["b"]},
+        "layernorm",
+    )
+    assert set(legacy) == {"mlp.linear1.weight", "mlp.linear2.bias"}
+    te = ckpt.canonicalize(
+        {
+            "attention.qkv.weight": w["a"],
+            "attention.proj.bias": w["b"],
+            "mlp.fc1_weight": w["c"],
+            "mlp.layer_norm_weight": w["a"],
+            "input_layernorm.norm.weight": w["b"],
+        },
+        "te_rmsnorm",
+    )
+    assert set(te) == {
+        "attention.query_key_value.weight",
+        "attention.dense.bias",
+        "mlp.linear1.weight",
+        "post_attention_layernorm.scale",
+        "input_layernorm.scale",
+    }
+    llama_legacy = ckpt.canonicalize(
+        {"mlp.w1.weight": w["a"], "mlp.w3.weight": w["b"]}, "rmsnorm"
+    )
+    assert torch.equal(llama_legacy["mlp.linear1.weight"], torch.cat([w["b"], w["a"]]))
+
+
+# Parity with the existing exporter, convert_neox_to_hf.py
+
+PARITY_CASES = [
+    ("neox", "neox", 1, "sequential"),
+    ("neox", "neox", 2, "pipeline"),
+    ("neox-parallel-residual-nobias", "neox", 2, "sequential"),
+    ("llama-mha", "llama", 2, "sequential"),
+    ("llama-gqa-tied", "llama", 2, "pipeline"),
+    ("mistral", "mistral", 2, "sequential"),
+]
+
+
+@pytest.mark.parametrize("name,arch,tp,layout", PARITY_CASES)
+def test_matches_convert_neox_to_hf(tmp_path, name, arch, tp, layout):
+    old = pytest.importorskip("tools.ckpts.convert_neox_to_hf")
+    model = make_hf_model(name, vocab_size=512)  # CharLevelTokenizer's vocab
+    model.save_pretrained(tmp_path / "src")
+    neox_args = import_from_hf(
+        str(tmp_path / "src"),
+        str(tmp_path / "neox"),
+        tp=tp,
+        layout=layout,
+        save_tokenizer=False,
+    )
+    neox_args["tokenizer_type"] = "CharLevelTokenizer"
+    ckpt_dir = str(tmp_path / "neox" / "global_step0")
+
+    old_model = old.convert(
+        ckpt_dir,
+        dict(neox_args),
+        str(tmp_path / "old"),
+        sequential=layout == "sequential",
+        precision="fp32",
+        architecture=arch,
+    )
+    export_to_hf(ckpt_dir, NeoXConfig(neox_args), str(tmp_path / "new"), arch)
+    new_model = type(old_model).from_pretrained(tmp_path / "new")
+
+    old_state, new_state = old_model.state_dict(), new_model.state_dict()
+    assert old_state.keys() == new_state.keys()
+    for k in old_state:
+        assert torch.equal(old_state[k], new_state[k]), k
+    for field in (
+        "hidden_size",
+        "intermediate_size",
+        "num_attention_heads",
+        "vocab_size",
+        "tie_word_embeddings",
+        "max_position_embeddings",
+    ):
+        assert getattr(old_model.config, field) == getattr(
+            new_model.config, field
+        ), field
+
+
+def test_generated_config_uses_neox_types(tmp_path):
+    # HF's rope_theta is a float; NeoX's rotary_emb_base is an int, and
+    # NeoXArgs.validate_types() rejects a float there.
+    model = make_hf_model("llama-rope-scaling")
+    model.save_pretrained(tmp_path / "src")
+    neox_args = import_from_hf(
+        str(tmp_path / "src"), str(tmp_path / "neox"), save_tokenizer=False
+    )
+    assert (
+        type(neox_args["rotary_emb_base"]) is int
+        and neox_args["rotary_emb_base"] == 500000
+    )
+    for key, value in neox_args.items():
+        expected = config_module.NEOX_TYPES.get(key)
+        if (
+            value is None
+            or expected in (None, float)
+            or hasattr(expected, "__origin__")
+        ):
+            continue
+        assert type(value) is expected, (key, value, expected)
