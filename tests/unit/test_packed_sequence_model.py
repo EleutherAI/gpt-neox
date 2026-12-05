@@ -75,6 +75,7 @@ def _make_flash_attention(mode, num_heads=2, head_dim=16):
         use_v_norm=False,
         use_cache=False,
         use_flash_attention=True,
+        flash_softmax_scale=None,
         use_triton=False,
         dropout_p=0.0,
         sliding_window_width=1 if mode == "sliding-window" else None,

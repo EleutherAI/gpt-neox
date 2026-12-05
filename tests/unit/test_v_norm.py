@@ -14,6 +14,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -21,6 +22,7 @@ import torch.nn.functional as F
 
 import megatron.model.transformer as transformer
 from megatron import mpu
+from megatron.checkpointing import load_checkpoint, save_ds_checkpoint
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.norms import NonParametricRMSNorm, RMSNorm, ScaleNorm, get_norm
 from megatron.model.transformer import (
@@ -179,6 +181,70 @@ def test_non_parametric_rmsnorm_is_accepted_wherever_a_norm_type_is():
         qk_norm="non_parametric_rmsnorm",
     )
     assert args.norm == args.qk_norm == "non_parametric_rmsnorm"
+
+
+@pytest.fixture
+def checkpoint_model(monkeypatch):
+    """Keep DeepSpeed client state in memory while exercising NeoX's save/load paths."""
+    model = Mock()
+
+    def save(path, tag, client_state):
+        model.load_checkpoint.return_value = (tag, client_state)
+
+    model.save_checkpoint.side_effect = save
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
+    return model
+
+
+@pytest.mark.parametrize("name", ["qk_norm", "v_norm"])
+def test_checkpoint_checks_effective_attention_norm(name, checkpoint_model):
+    enabled = f"use_{name}"
+    layout = f"{name}_type"
+    settings = {enabled: True, "norm": "non_parametric_rmsnorm"}
+    saved = _neox_args(**settings, no_save_rng=True)
+    save_ds_checkpoint(1, checkpoint_model, saved)
+
+    def resume(overrides):
+        requested = _neox_args(**{**settings, **overrides}, no_load_rng=True)
+        return load_checkpoint(requested, checkpoint_model, None, None)
+
+    assert resume({name: saved.norm}) == 1  # Explicit and inherited are equivalent.
+    if name == "qk_norm":
+        assert resume({"qk_norm_separate": True}) == 1  # No weights to share.
+    for change in (
+        {enabled: False},
+        {name: "non_parametric_layernorm"},
+        {layout: "across_heads"},
+        {"rms_norm_epsilon": 0.01},
+    ):
+        with pytest.raises(ValueError, match=name):
+            resume(change)
+
+    across_heads = {layout: "across_heads"}
+    save_ds_checkpoint(
+        1, checkpoint_model, _neox_args(**settings, **across_heads, no_save_rng=True)
+    )
+    with pytest.raises(ValueError, match=name):
+        resume({**across_heads, f"{name}_across_tp": True})
+
+    save_ds_checkpoint(1, checkpoint_model, _neox_args(no_save_rng=True))
+    with pytest.raises(ValueError, match=name):
+        resume({})
+
+    _, state = checkpoint_model.load_checkpoint.return_value
+    del state["attention_norms"]  # Legacy checkpoints predate this metadata.
+    assert resume({}) == 1
+
+
+def test_checkpoint_checks_learned_qk_norm_sharing(checkpoint_model):
+    save_ds_checkpoint(
+        1, checkpoint_model, _neox_args(use_qk_norm=True, no_save_rng=True)
+    )
+    requested = _neox_args(use_qk_norm=True, qk_norm_separate=True, no_load_rng=True)
+    with pytest.raises(ValueError, match="qk_norm.*separate"):
+        load_checkpoint(requested, checkpoint_model, None, None)
 
 
 # ---------------------------------------------------------------------------
