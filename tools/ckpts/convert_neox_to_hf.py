@@ -536,6 +536,13 @@ def convert(
             " supported by these Huggingface model classes."
         )
 
+    if get_key(loaded_config, "activation", "gelu") == "gegelu":
+        raise NotImplementedError(
+            "activation='gegelu' (Phi-3-small's MLP activation) cannot be exported:"
+            " none of the supported Huggingface architectures (neox, llama, mistral)"
+            " implement it."
+        )
+
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
