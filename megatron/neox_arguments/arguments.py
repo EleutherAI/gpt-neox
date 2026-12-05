@@ -190,6 +190,8 @@ DEPRECATED_ARGS = {
     "base_shapes_file": None,
     "mup_width_scale": None,
     "mup_init_scale": None,
+    # never read: NeoX has no MoE load balancing loss (Sinkhorn routing avoids it)
+    "moe_lbl_in_fp32": None,
 }
 
 REMOVED_ATTENTION_TYPES = (

@@ -292,12 +292,6 @@ Mixture of Expert (MoE) Arguments
     so configuring it with moe_num_experts > 1 logs a warning that training with it
     will silently produce a poorly balanced MoE model.
 
-- **moe_lbl_in_fp32**: bool
-
-    Default = False
-
-    Whether to compute the load balancing loss in fp32.
-
 - **moe_jitter_eps**: float
 
     Default = None

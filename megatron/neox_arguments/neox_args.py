@@ -1765,11 +1765,6 @@ class NeoXArgsMoE(NeoXArgsTemplate):
     will silently produce a poorly balanced MoE model.
     """
 
-    moe_lbl_in_fp32: bool = False
-    """
-    Whether to compute the load balancing loss in fp32.
-    """
-
     moe_jitter_eps: float = None
     """
     Coefficient for MoE routing jitter. Jitter is
