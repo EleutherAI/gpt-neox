@@ -220,6 +220,7 @@ def _validate_qk_norm_args(
     num_kv_heads,
     model_parallel_size,
     te_mha=False,
+    qk_norm_position="pre_rope",
 ):
     """Validate QK normalization options before model construction."""
     if use_qk_norm and te_mha:
@@ -238,6 +239,23 @@ def _validate_qk_norm_args(
         raise ValueError("Setting `qk_norm` requires `use_qk_norm=True`.")
     if qk_norm_separate and not use_qk_norm:
         raise ValueError("`qk_norm_separate=True` requires `use_qk_norm=True`.")
+
+    if qk_norm_position not in ("pre_rope", "post_rope"):
+        raise ValueError(
+            f"Invalid qk_norm_position {qk_norm_position!r}; expected "
+            "'pre_rope' or 'post_rope'."
+        )
+    if qk_norm_position == "post_rope":
+        if not use_qk_norm:
+            raise ValueError(
+                "`qk_norm_position='post_rope'` requires `use_qk_norm=True`."
+            )
+        if qk_norm_type != "per_head":
+            # Without Flash Attention, GQA repeats key heads before RoPE, so a norm
+            # across heads would see the repeated heads after RoPE.
+            raise ValueError(
+                "`qk_norm_position='post_rope'` requires `qk_norm_type='per_head'`."
+            )
 
     resolved_qk_norm = qk_norm or norm
     if qk_norm_across_tp:
@@ -1684,6 +1702,7 @@ class NeoXArgs(*BASE_CLASSES):
             num_kv_heads=self.num_kv_heads,
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
+            qk_norm_position=self.qk_norm_position,
         )
 
         _validate_weight_decay_args(
