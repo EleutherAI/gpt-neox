@@ -440,6 +440,12 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
         elif neox_args.norm in ["rmsnorm", "te_rmsnorm"]:
             self.eps = 1.0e-8
             self.normalization = "RMSNorm"
+        elif neox_args.norm == "non_parametric_layernorm":
+            # TE has no non-parametric LayerNorm, but input_layernorm=False below
+            # keeps TE from building a norm of its own: ParallelTransformerLayer
+            # applies its NonParametricLayernorm before this module.
+            self.eps = neox_args.layernorm_epsilon
+            self.normalization = "LayerNorm"
 
         if (
             not neox_args.num_kv_heads
