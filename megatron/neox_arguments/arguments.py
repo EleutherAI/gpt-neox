@@ -1372,6 +1372,17 @@ class NeoXArgs(*BASE_CLASSES):
                     "Use moe_router_type 'sinkhorn' for training."
                 )
 
+            if self.te_layernorm_mlp:
+                logging.warning(
+                    self.__class__.__name__
+                    + ".calculate_derived() "
+                    + "te_layernorm_mlp only applies to dense MLP layers. MoE layers "
+                    "do not use Transformer Engine's LayerNormMLP; they apply a separate "
+                    "post-attention norm before the router and experts. Checkpoints of "
+                    "MoE models trained with te_layernorm_mlp before this was fixed "
+                    "(issue #1580) have no such norm in their MoE layers."
+                )
+
         self.update_value(
             "use_bias_in_attn_linear",
             normalize_attention_bias(self.use_bias_in_attn_linear),
