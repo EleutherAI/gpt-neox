@@ -1377,6 +1377,10 @@ class NeoXArgs(*BASE_CLASSES):
             normalize_attention_bias(self.use_bias_in_attn_linear),
         )
 
+        # Embedding dropout falls back to hidden_dropout when unset
+        if self.embedding_dropout is None:
+            self.update_value("embedding_dropout", self.hidden_dropout)
+
         # Attention config
         if self.attention_config is None:
             self.update_value("attention_config", [[["global"], self.num_layers]])

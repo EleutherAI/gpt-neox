@@ -1506,7 +1506,14 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     hidden_dropout: float = 0.0
     """
-    Dropout probability for hidden state transformer.
+    Dropout probability for hidden state transformer. Also used for the input embeddings unless embedding_dropout is set.
+    """
+
+    embedding_dropout: float = None
+    """
+    Dropout probability for the input embeddings, with tied or untied embeddings.
+    If unset (None), it defaults to hidden_dropout. Set it to give the embeddings their own rate,
+    e.g. 0.0 for no embedding dropout while hidden_dropout stays positive.
     """
 
     weight_decay: float = 0.1
