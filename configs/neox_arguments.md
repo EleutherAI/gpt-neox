@@ -851,7 +851,8 @@ Model Arguments
 
     Default = False
 
-    Use TransformerEngine for LayerNormMLP layer.
+    Use TransformerEngine for LayerNormMLP layer. Applies to dense MLP layers only: MoE layers keep
+    the separate post-attention norm, since their experts have no norm of their own.
 
 - **te_mha**: bool
 

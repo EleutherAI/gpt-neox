@@ -1322,10 +1322,15 @@ class ParallelTransformerLayer(nn.Module):
                 parallel_output=self.gpt_j_residual,
             )
 
+        # Transformer Engine's LayerNormMLP normalizes its own input, so a layer
+        # using it skips the post-attention norm. MoE layers never use it, since
+        # ParallelDroplessMoE has no norm of its own, and keep the norm below.
+        self.mlp_applies_norm = neox_args.te_layernorm_mlp and self.num_experts <= 1
+
         # Layernorm on the output of the attention layer.
         # If GPT-J residuals are used, this is surpurfulous but leaving it in
         # leads to cleaner code
-        if not self.neox_args.te_layernorm_mlp:
+        if not self.mlp_applies_norm:
             self.post_attention_layernorm = norm(neox_args.hidden_size, eps=eps)
 
         # MLP
@@ -1353,7 +1358,7 @@ class ParallelTransformerLayer(nn.Module):
             )
 
         if self.num_experts <= 1:
-            if neox_args.te_layernorm_mlp:
+            if self.mlp_applies_norm:
                 self.mlp = get_te_lnmlp()
             else:
                 self.mlp = get_mlp()
@@ -1414,14 +1419,14 @@ class ParallelTransformerLayer(nn.Module):
 
                 residual = x
                 # applies the correct normalization depending on if the norms are tied
-                if self.gpt_j_tied and not self.neox_args.te_layernorm_mlp:
+                if self.gpt_j_tied and not self.mlp_applies_norm:
                     x = self.input_layernorm(x)
                     x1, x2 = x, x
-                elif self.gpt_j_tied and self.neox_args.te_layernorm_mlp:
+                elif self.gpt_j_tied and self.mlp_applies_norm:
                     x2 = x
                     x = self.input_layernorm(x)
                     x1 = x
-                elif self.neox_args.te_layernorm_mlp:
+                elif self.mlp_applies_norm:
                     x1, x2 = self.input_layernorm(x), x
                 else:
                     x1, x2 = self.input_layernorm(x), self.post_attention_layernorm(x)
@@ -1522,7 +1527,7 @@ class ParallelTransformerLayer(nn.Module):
                         )
 
                 # output = x + mlp(ln2(x))
-                if self.neox_args.te_layernorm_mlp:
+                if self.mlp_applies_norm:
                     layernorm_output = attention_output
                 else:
                     layernorm_output = self.post_attention_layernorm(attention_output)
