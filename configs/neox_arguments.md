@@ -440,13 +440,14 @@ Model Arguments
 
     Compute full-projection Q and K normalization statistics across
     tensor-parallel ranks when `qk_norm_type` is "across_heads". Q and K
-    statistics use a single model-parallel collective in forward, with the
-    corresponding autograd reduction in backward. Q and K are normalized
-    independently. RMSNorm and ScaleNorm reduce sums of squares. LayerNorm
-    gathers shard means and variances. The default False preserves rank-local
-    normalization. This flag requires `use_qk_norm` and a native, unfused Q/K
-    norm because fused and Transformer Engine kernels compute their statistics
-    internally.
+    statistics are packed into one tensor and reduced with a single
+    model-parallel all-reduce in forward (with the corresponding autograd
+    reduction in backward), then Q and K are normalized independently. RMSNorm
+    and ScaleNorm reduce sums of squares; LayerNorm variants reduce sums and sums
+    of squares. The default False preserves rank-local normalization. Requires
+    `use_qk_norm`. Fused and Transformer Engine Q/K norms are not supported with
+    this flag because their kernels compute statistics internally; select a
+    native `qk_norm`, disable norm fusion, or leave this flag disabled.
 
 - **qk_norm_separate**: bool
 
