@@ -94,7 +94,7 @@ torch._C._jit_override_can_fuse_on_gpu(True)
 
 
 def _qk_norm_family(norm_type):
-    if norm_type == "rmsnorm":
+    if norm_type in ("rmsnorm", "non_parametric_rmsnorm"):
         return "rmsnorm"
     if norm_type in ("layernorm", "non_parametric_layernorm"):
         return "layernorm"
@@ -212,8 +212,11 @@ def _apply_qk_norm_across_tp(
         key_mean_square = packed_stats[..., 1:2] / key_count
         query_normed = query_float * torch.rsqrt(query_mean_square + q_layernorm.eps)
         key_normed = key_float * torch.rsqrt(key_mean_square + k_layernorm.eps)
-        query_normed = query_normed * q_layernorm.scale
-        key_normed = key_normed * k_layernorm.scale
+        # NonParametricRMSNorm has no scale.
+        if getattr(q_layernorm, "scale", None) is not None:
+            query_normed = query_normed * q_layernorm.scale
+        if getattr(k_layernorm, "scale", None) is not None:
+            key_normed = key_normed * k_layernorm.scale
     else:
         query_l2_norm = packed_stats[..., 0:1].sqrt().clamp_min(q_layernorm.eps)
         key_l2_norm = packed_stats[..., 1:2].sqrt().clamp_min(k_layernorm.eps)
@@ -485,6 +488,7 @@ class ParallelSelfAttention(nn.Module):
         self.pos_emb = neox_args.pos_emb
 
         self.use_qk_norm = neox_args.use_qk_norm
+        self.qk_norm_position = neox_args.qk_norm_position
         self.qk_norm_type = neox_args.qk_norm_type
         self.qk_norm_across_tp = neox_args.qk_norm_across_tp
         self.qk_norm_model_parallel_world_size = world_size
@@ -966,9 +970,10 @@ class ParallelSelfAttention(nn.Module):
 
         return matmul_result
 
-    def qk_norm(self, query_layer, key_layer):
+    def qk_norm(self, query_layer, key_layer, position):
         # [sq, b, np, hn], [sq, b, kvp, hn]
-        if not self.use_qk_norm:
+        # Called at both "pre_rope" and "post_rope"; only the configured one acts.
+        if not self.use_qk_norm or position != self.qk_norm_position:
             return query_layer, key_layer
         if self.qk_norm_type == "per_head":
             query_layer = self.q_layernorm(query_layer)
@@ -1057,8 +1062,10 @@ class ParallelSelfAttention(nn.Module):
 
         value_layer = value_layer.view(*new_kv_shape)
 
-        # QK norm before repeating KV heads
-        query_layer, key_layer = self.qk_norm(query_layer, key_layer)
+        # Pre-RoPE QK norm before repeating KV heads
+        query_layer, key_layer = self.qk_norm(
+            query_layer, key_layer, position="pre_rope"
+        )
 
         # if not using Flash attention, we repeat K/V heads to match Q head counts
         if not self.use_flash_attention:
@@ -1118,12 +1125,14 @@ class ParallelSelfAttention(nn.Module):
             (query_layer, key_layer, value_layer) = mpu.split_tensor_along_last_dim(
                 mixed_x_layer, 3
             )
-            query_layer, key_layer = self.qk_norm(query_layer, key_layer)
+            query_layer, key_layer = self.qk_norm(
+                query_layer, key_layer, position="pre_rope"
+            )
         else:
             # Grouped Query Attention (GQA) - specific logic for performing QKV proj
             # and separating out Q, K, and V outputs.
 
-            # gqa_project does qk layernorm inside
+            # gqa_project does the pre-RoPE qk norm inside
             # output shapes: 1 x [sq, b, np, hn], 2 x [sq, b, kvp, hn] if using flash
             query_layer, key_layer, value_layer = self.gqa_project(
                 hidden_states, attention_mask, layer_past=layer_past
@@ -1184,6 +1193,14 @@ class ParallelSelfAttention(nn.Module):
             if exists(self.rotary_ndims):
                 query_layer = torch.cat((query_layer, query_pass), dim=-1)
                 key_layer = torch.cat((key_layer, key_pass), dim=-1)
+
+        # Post-RoPE QK norm (Llama 4), over the full head dim. It runs before the
+        # new keys join the KV cache, so cached keys are normalized exactly once.
+        # Without Flash Attention, GQA keys were already repeated to the query
+        # head count; a per-head norm gives the same result on every copy.
+        query_layer, key_layer = self.qk_norm(
+            query_layer, key_layer, position="post_rope"
+        )
 
         # ==================================
         # Cache key and value for inference

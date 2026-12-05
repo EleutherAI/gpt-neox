@@ -26,7 +26,13 @@ import torch.multiprocessing as mp
 
 import megatron.model.transformer as transformer
 from megatron import mpu
-from megatron.model.norms import NonParametricLayernorm, RMSNorm, ScaleNorm, get_norm
+from megatron.model.norms import (
+    NonParametricLayernorm,
+    NonParametricRMSNorm,
+    RMSNorm,
+    ScaleNorm,
+    get_norm,
+)
 from megatron.model.utils import mark_norms_for_sequence_parallel_grad_sync
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_qk_norm_args
@@ -337,6 +343,31 @@ def test_non_parametric_layernorm_across_tp_has_no_affine(monkeypatch):
     assert_close(normalized_key, (key - 4.0) * torch.rsqrt(torch.tensor(4.0)))
 
 
+def test_non_parametric_rmsnorm_across_tp_has_no_scale(monkeypatch):
+    query = torch.tensor([[[1.0, 2.0]]])
+    key = torch.tensor([[[2.0]]])
+    q_norm = NonParametricRMSNorm([2], eps=0.0)
+    k_norm = NonParametricRMSNorm([1], eps=0.0)
+
+    def fake_all_reduce(packed_stats, op, group):
+        return packed_stats + torch.tensor([[[25.0, 16.0]]])
+
+    monkeypatch.setattr(transformer, "differentiable_all_reduce", fake_all_reduce)
+
+    normalized_query, normalized_key = _apply_qk_norm_across_tp(
+        query,
+        key,
+        q_norm,
+        k_norm,
+        norm_type="non_parametric_rmsnorm",
+        model_parallel_world_size=2,
+        model_parallel_group=object(),
+    )
+
+    assert_close(normalized_query, query * torch.rsqrt(torch.tensor(30.0 / 4.0)))
+    assert_close(normalized_key, key * torch.rsqrt(torch.tensor(20.0 / 2.0)))
+
+
 def test_qk_scalenorm_across_tp_packs_stats_into_one_collective(monkeypatch):
     query = torch.tensor([[[1.0, 2.0]]])
     key = torch.tensor([[[2.0]]])
@@ -392,6 +423,9 @@ def _make_norm_with_matching_shard(norm_type, local_size, rank, device):
     elif norm_type == "non_parametric_layernorm":
         local_norm = NonParametricLayernorm([local_size], eps=eps).to(device)
         full_norm = NonParametricLayernorm([full_size], eps=eps).to(device)
+    elif norm_type == "non_parametric_rmsnorm":
+        local_norm = NonParametricRMSNorm([local_size], eps=eps).to(device)
+        full_norm = NonParametricRMSNorm([full_size], eps=eps).to(device)
     else:
         local_norm = ScaleNorm([local_size], eps=eps).to(device)
         full_norm = ScaleNorm([full_size], eps=eps).to(device)
@@ -479,6 +513,7 @@ def _run_distributed_qk_norm_test(rank, world_size, store_path):
             "rmsnorm",
             "layernorm",
             "non_parametric_layernorm",
+            "non_parametric_rmsnorm",
             "scalenorm",
         ):
             local_query = (

@@ -409,13 +409,19 @@ Model Arguments
 
     Use QK Normalization
 
-- **qk_norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
+- **qk_norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'non_parametric_rmsnorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
 
     Default = None
 
     Normalization to use for Q and K. When unset, this inherits `norm`, so Q/K
     normalization uses the same normalization as the rest of the model. Set it
     explicitly to use a different Q/K normalization.
+
+    "non_parametric_rmsnorm" is available for Q/K only: an RMSNorm with no learned
+    scale or bias that computes x * rsqrt(mean(x^2) + eps) in FP32 and casts the
+    result back to the input dtype, with eps from `rms_norm_epsilon`. Llama 4 Scout
+    uses it per head after RoPE (`qk_norm_type: "per_head"`,
+    `qk_norm_position: "post_rope"`, `rms_norm_epsilon: 1.0e-5`).
 
 - **qk_norm_type**: typing.Literal['per_head', 'across_heads']
 
@@ -432,6 +438,16 @@ Model Arguments
           projections have different numbers of heads (N vs. KV heads), so
           `qk_norm_separate` must be enabled to construct separate query/key
           norms with differently sized parameters.
+
+- **qk_norm_position**: typing.Literal['pre_rope', 'post_rope']
+
+    Default = pre_rope
+
+    Where to apply QK Normalization when `use_qk_norm` is set. Choose from:
+        - "pre_rope": normalize the Q/K projections before rotary embeddings.
+        - "post_rope": normalize Q and K after rotary embeddings (if any) and right
+          before attention, as in Llama 4 Scout. New keys are normalized before
+          they enter the KV cache. Requires `qk_norm_type: "per_head"`.
 
 - **qk_norm_across_tp**: bool
 
