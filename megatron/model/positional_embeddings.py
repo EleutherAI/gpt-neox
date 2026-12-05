@@ -155,7 +155,9 @@ def apply_rotary_pos_emb_torch(
 
 
 class AliBi(torch.nn.Module):
-    def __init__(self, num_heads, mp_size=1, mp_rank=1):
+    def __init__(
+        self, num_heads, mp_size=1, mp_rank=1, slope_scale=1.0, bf16_rounding=False
+    ):
         super().__init__()
         # megatron splits across heads, so we need to make sure each
         # head receives the correct matrix
@@ -164,11 +166,17 @@ class AliBi(torch.nn.Module):
         self.mp_rank = mp_rank
         self.num_heads = num_heads
         self.slice_size = num_heads // mp_size
+        self.bf16_rounding = bf16_rounding
         self.cached_matrix = None
         self.cached_seq_len = None
         slopes = torch.Tensor(self._get_slopes(num_heads))[
             mp_rank * self.slice_size : (mp_rank + 1) * self.slice_size
         ]
+        # Scale the slopes themselves so that every ALiBi path (the bias added to the
+        # attention scores, the alibi_slopes passed to flash-attn and bias() for Triton)
+        # uses the same effective slopes.
+        if slope_scale != 1.0:
+            slopes = slopes * slope_scale
         self.register_buffer("slopes", slopes)
 
     def _get_slopes(self, n):
@@ -239,10 +247,22 @@ class AliBi(torch.nn.Module):
 
         return a
 
+    def _bf16_rounded_bias(self, seq_len_k, device, dtype):
+        # HF Falcon's ALiBi: bf16 slopes times bf16 absolute key positions, rounded to
+        # bf16, the same for every query: [np, 1, sk]. Without the rounding this would
+        # differ from -slope * (i - j) only by a constant per query, which softmax
+        # ignores, and the causal mask hides the keys after each query.
+        positions = torch.arange(seq_len_k, device=device).to(torch.bfloat16)
+        slopes = self.slopes.to(device=device, dtype=torch.bfloat16)
+        return (slopes.view(-1, 1, 1) * positions).to(dtype)
+
     def forward(self, x):
         # [b, np, sq, sk]
         seq_len_q = x.shape[-2]
         seq_len_k = x.shape[-1]
+
+        if self.bf16_rounding:
+            return x + self._bf16_rounded_bias(seq_len_k, x.device, x.dtype)
 
         # Initialize the AliBi matrix to match the first provided key length; grow it exponentially
         # afterwards if longer inputs are provided. This is important for inference, where we will
