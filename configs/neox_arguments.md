@@ -754,6 +754,18 @@ Model Arguments
 
     If false, mlps will not have bias terms
 
+- **use_bias_in_output_layer**: bool
+
+    Default = False
+
+    If true, the output layer (LM head) has a bias term, as in Phi-1, Phi-1.5, Phi-2,
+    GPT-J and CodeGen. Like the LM head weight, the bias is split over the vocab across
+    tensor-parallel ranks, and it starts at zero. Requires no_weight_tying=True. It does not
+    apply to the reward model head (train_impl="rm").
+    Under mup and completep the bias is added after the LM head's input is scaled down,
+    so it has no width multiplier and keeps the base learning rate, as muP treats biases
+    (and as MuReadout in the mup library does).
+
 - **soft_prompt_tuning**: dict
 
     Default = None

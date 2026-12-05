@@ -300,6 +300,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+    if get_key(neox_config, "use_bias_in_output_layer", False) and not is_rm:
+        raise NotImplementedError(
+            "use_bias_in_output_layer=True is not supported by the "
+            f"'{architecture}' export: its HF LM head has no bias, so the "
+            "final_linear bias would be dropped."
+        )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
