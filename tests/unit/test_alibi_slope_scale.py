@@ -34,8 +34,6 @@ from tests.common import BASE_CONFIG
 # Falcon-RW 1B and 7B both have head_dim 64.
 HEAD_DIM = 64
 FALCON_RW_SCALE = 1 / math.sqrt(HEAD_DIM)
-# HF Falcon builds its ALiBi tensor in bf16. With 8 heads and 16 tokens that
-# tensor is still exact, so the comparison with HF can be tight.
 NUM_HEADS = 8
 HIDDEN_SIZE = NUM_HEADS * HEAD_DIM
 SEQ_LENGTH = 16
@@ -75,20 +73,30 @@ def test_default_scale_keeps_the_standard_slopes():
         ({"alibi_slope_scale": 0.0}, "must be greater than 0"),
         (
             {"alibi_slope_scale": FALCON_RW_SCALE, "pos_emb": "rotary"},
-            "only applies with pos_emb='alibi'",
+            "alibi_slope_scale only applies with pos_emb='alibi'",
+        ),
+        (
+            {"alibi_bf16_rounding": True, "pos_emb": "rotary"},
+            "alibi_bf16_rounding only applies with pos_emb='alibi'",
+        ),
+        (
+            {"alibi_bf16_rounding": True, "attention_config": [[["flash"], "all"]]},
+            "can't be used with flash attention",
         ),
     ],
 )
-def test_invalid_scale_is_rejected(updates, match):
+def test_invalid_alibi_args_are_rejected(monkeypatch, updates, match):
+    # NeoXArgs reads flash-attn's version before validating.
+    monkeypatch.setattr("megatron.neox_arguments.arguments.version", lambda _: "2.6.3")
     with pytest.raises(ValueError, match=match):
         _neox_args(**updates)
 
 
-def _spawn(fn):
+def _spawn(fn, *args):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    mp.spawn(fn, args=(port,), nprocs=1)
+    mp.spawn(fn, args=(port, *args), nprocs=1)
 
 
 def _neox_attention(backend, port, **updates):
@@ -124,16 +132,17 @@ def _neox_attention(backend, port, **updates):
     )
 
 
-def _check_matches_hf_falcon(rank, port):
+def _check_matches_hf_falcon(rank, port, num_heads, seq_length, matches, differs):
     from transformers import FalconConfig
     from transformers.models.falcon.modeling_falcon import (
         FalconAttention,
         build_alibi_tensor,
     )
 
+    hidden_size = num_heads * HEAD_DIM
     config = FalconConfig(
-        hidden_size=HIDDEN_SIZE,
-        num_attention_heads=NUM_HEADS,
+        hidden_size=hidden_size,
+        num_attention_heads=num_heads,
         alibi=True,
         bias=True,
         multi_query=False,
@@ -147,37 +156,60 @@ def _check_matches_hf_falcon(rank, port):
         for param in falcon.parameters():
             param.normal_(std=0.05)
 
-    hidden_states = torch.randn(BATCH_SIZE, SEQ_LENGTH, HIDDEN_SIZE)
+    hidden_states = torch.randn(BATCH_SIZE, seq_length, hidden_size)
     alibi = build_alibi_tensor(
-        torch.ones(BATCH_SIZE, SEQ_LENGTH, dtype=torch.long), NUM_HEADS, torch.float32
+        torch.ones(BATCH_SIZE, seq_length, dtype=torch.long), num_heads, torch.float32
     )
-    causal = torch.full((SEQ_LENGTH, SEQ_LENGTH), torch.finfo(torch.float32).min)
-    mask = torch.ones(1, 1, SEQ_LENGTH, SEQ_LENGTH).triu(1).bool()
+    causal = torch.full((seq_length, seq_length), torch.finfo(torch.float32).min)
+    mask = torch.ones(1, 1, seq_length, seq_length).triu(1).bool()
+    shape = dict(
+        hidden_size=hidden_size,
+        num_attention_heads=num_heads,
+        seq_length=seq_length,
+        max_position_embeddings=seq_length,
+    )
 
-    outputs = {}
+    outputs = []
     with torch.no_grad():
         expected, _ = falcon(
             hidden_states,
             alibi=alibi,
             attention_mask=causal.triu(1).expand(BATCH_SIZE, 1, -1, -1),
         )
-        for scale in (FALCON_RW_SCALE, 1.0):
-            neox = _neox_attention("gloo", port, alibi_slope_scale=scale).eval()
+        for updates in (matches, differs):
+            neox = _neox_attention("gloo", port, **shape, **updates).eval()
             # Both fuse Q/K/V per head as [heads, (q, k, v), head_dim].
             neox.query_key_value.weight.copy_(falcon.query_key_value.weight)
             neox.query_key_value.bias.copy_(falcon.query_key_value.bias)
             neox.dense.weight.copy_(falcon.dense.weight)
             neox.dense.bias.copy_(falcon.dense.bias)
             output, bias = neox(hidden_states.transpose(0, 1).contiguous(), mask)
-            outputs[scale] = (output + bias).transpose(0, 1)
+            outputs.append((output + bias).transpose(0, 1))
 
-    torch.testing.assert_close(outputs[FALCON_RW_SCALE], expected)
-    assert not torch.allclose(outputs[1.0], expected, atol=1e-3, rtol=1e-3)
+    # The rounded bias is up to about 100, where fp32 steps are about 1e-5.
+    torch.testing.assert_close(outputs[0], expected, atol=1e-4, rtol=1e-4)
+    assert not torch.allclose(outputs[1], expected, atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.cpu
-def test_attention_matches_hf_falcon_rw():
-    _spawn(_check_matches_hf_falcon)
+@pytest.mark.parametrize(
+    ("num_heads", "seq_length", "matches", "differs"),
+    [
+        # HF Falcon builds its ALiBi tensor in bf16, but with 8 heads and 16 tokens
+        # it is still exact, so the slope scale alone matches it.
+        (8, 16, {"alibi_slope_scale": FALCON_RW_SCALE}, {}),
+        # With Falcon-RW-1B's 32 heads at 1024 tokens the bf16 rounding matters.
+        (
+            32,
+            1024,
+            {"alibi_slope_scale": FALCON_RW_SCALE, "alibi_bf16_rounding": True},
+            {"alibi_slope_scale": FALCON_RW_SCALE},
+        ),
+    ],
+    ids=["exact-alibi", "bf16-rounding"],
+)
+def test_attention_matches_hf_falcon_rw(num_heads, seq_length, matches, differs):
+    _spawn(_check_matches_hf_falcon, num_heads, seq_length, matches, differs)
 
 
 def _check_flash_matches_non_flash(rank, port):

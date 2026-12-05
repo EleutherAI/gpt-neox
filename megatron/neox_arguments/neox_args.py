@@ -283,6 +283,18 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Falcon-RW 1B and 7B, whose head_dim is 64).
     """
 
+    alibi_bf16_rounding: bool = False
+    """
+    Build the ALiBi bias the way HF Falcon does, for parity with HF Falcon-RW: bf16
+    slopes times bf16 absolute key positions, rounded to bf16, whatever the model's
+    precision. Exact ALiBi uses query-key distances instead. The two differ only by
+    rounding, which grows with sequence length (up to about 1 in the attention
+    logits at 2048 tokens for Falcon-RW). The rounding uses the slopes after
+    alibi_slope_scale, which matches HF exactly when the scale is a power of two,
+    as it is for Falcon-RW. Only used with pos_emb: "alibi", and can't be used with
+    flash attention, since flash-attn computes the bias itself from fp32 slopes.
+    """
+
     rpe_num_buckets: int = 32
     """
     T5 relative positional encoding number of buckets, default 32.
