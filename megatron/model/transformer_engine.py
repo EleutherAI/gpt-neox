@@ -441,9 +441,12 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
             self.eps = 1.0e-8
             self.normalization = "RMSNorm"
         elif neox_args.norm == "non_parametric_layernorm":
-            # TE has no non-parametric LayerNorm, but input_layernorm=False below
-            # keeps TE from building a norm of its own: ParallelTransformerLayer
-            # applies its NonParametricLayernorm before this module.
+            # NeoX applies this norm itself: ParallelTransformerLayer runs its
+            # NonParametricLayernorm on the input before calling this module.
+            # input_layernorm=False below stops TE from adding a second norm,
+            # one that would have a learnable scale and bias. TE uses eps and
+            # normalization only when input_layernorm=True; they are set here
+            # because the constructor call below reads them.
             self.eps = neox_args.layernorm_epsilon
             self.normalization = "LayerNorm"
 
