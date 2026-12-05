@@ -102,6 +102,14 @@ BF16_DEFAULTS = {
     "immediate_grad_update": False,
 }
 
+# Arguments whose None default calculate_derived() replaces with a value worked
+# out from other arguments. When the launcher derived one, it leaves it out of
+# the config sent to workers, so each worker derives it again after applying its
+# own overwrite_values. A value set in the config is sent and kept as is.
+# Only list an argument whose derived value depends on other NeoXArgs values
+# alone, not on the launcher's machine (hostfile, GPU count, environment).
+DERIVED_DEFAULT_ARGS = ("attention_config", "text_gen_type")
+
 
 def _resolve_precision(precision, config):
     """Validate DeepSpeed precision options and enable the selected mode."""
@@ -410,6 +418,11 @@ class NeoXArgs(*BASE_CLASSES):
 
         self.enable_logging()
 
+        # remember which derived defaults calculate_derived() fills in, so they
+        # are not sent to workers (see DERIVED_DEFAULT_ARGS)
+        self._derived_defaults = [
+            key for key in DERIVED_DEFAULT_ARGS if getattr(self, key) is None
+        ]
         self.calculate_derived()
 
         if not self.validate_types():
@@ -764,6 +777,8 @@ class NeoXArgs(*BASE_CLASSES):
         then serialize the arguments to a dictionary, which the deepspeed launcher broadcasts to all machines (`--megatron_config`).
 
         We then instantiate a new NeoXArgs from the dictionary (`.from_dict`). This should ensure args are never inconsistent across machines.
+
+        The dictionary leaves out defaults the launcher derived (`DERIVED_DEFAULT_ARGS`), so they are derived again here after `overwrite_values`.
         """
 
         parser = argparse.ArgumentParser(
@@ -930,6 +945,9 @@ class NeoXArgs(*BASE_CLASSES):
         neox_args = self.get_parent_class_value_dict(
             *self.__class__.__bases__, only_non_defaults=True
         )
+        # each worker derives these again after its own overwrite_values
+        for key in self._derived_defaults:
+            neox_args.pop(key, None)
         # Linux limits a single argument to 128 KiB, and long lists of data paths
         # exceed that unless the config is compressed
         encoded_mega_config = base64.urlsafe_b64encode(
@@ -1068,6 +1086,8 @@ class NeoXArgs(*BASE_CLASSES):
             print("-------------------- arguments --------------------", flush=True)
             str_list = []
             for arg in vars(self):
+                if arg.startswith("_"):
+                    continue
                 # add arg + value
                 dots = "." * (32 - len(arg))
                 value = getattr(self, arg)
