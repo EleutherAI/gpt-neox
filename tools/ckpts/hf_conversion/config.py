@@ -51,6 +51,8 @@ def _load_neox_args_module():
     args_dir = os.path.join(_REPO_ROOT, "megatron", "neox_arguments")
     had_template = "template" in sys.modules
     sys.path.insert(0, args_dir)
+    cwd = os.getcwd()
+    os.chdir(_REPO_ROOT)  # neox_args.py runs `git describe` for a default value
     try:
         spec = importlib.util.spec_from_file_location(
             "_neox_args_for_hf_conversion", os.path.join(args_dir, "neox_args.py")
@@ -58,6 +60,7 @@ def _load_neox_args_module():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     finally:
+        os.chdir(cwd)
         sys.path.remove(args_dir)
         if not had_template:
             sys.modules.pop("template", None)

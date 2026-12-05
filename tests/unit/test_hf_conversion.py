@@ -90,7 +90,7 @@ MODELS = {
     ),
     "mistral": (
         transformers.MistralConfig,
-        dict(num_key_value_heads=1, sliding_window=8, tie_word_embeddings=False),
+        dict(num_key_value_heads=2, sliding_window=8, tie_word_embeddings=False),
     ),
 }
 
@@ -485,3 +485,16 @@ def test_generated_config_uses_neox_types(tmp_path):
         ):
             continue
         assert type(value) is expected, (key, value, expected)
+
+
+def test_import_rejects_tp_that_splits_heads():
+    from tools.ckpts.hf_conversion import hf_to_neox_modules
+
+    # SmolLM2-135M's head layout: 9 heads, 3 KV heads
+    model = make_hf_model(
+        "llama-mha", hidden_size=36, num_attention_heads=9, num_key_value_heads=3
+    )
+    with pytest.raises(
+        UnsupportedConfigError, match=r"Valid tensor-parallel sizes: \[1, 3\]"
+    ):
+        hf_to_neox_modules(model.config, model.state_dict(), get_spec("llama"), tp=2)

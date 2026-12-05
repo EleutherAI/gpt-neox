@@ -201,6 +201,21 @@ def padded_vocab_args(vocab_size: int, tp: int) -> Tuple[int, Dict[str, Any]]:
     return padded, {"make_vocab_size_divisible_by": padded // tp}
 
 
+def check_tp_size(cfg: NeoXConfig, tp: int) -> None:
+    """NeoX gives each tensor-parallel rank whole attention heads (and KV heads)."""
+    heads, kv_heads = cfg.num_heads, cfg.num_kv_heads
+    if heads % tp or kv_heads % tp:
+        valid = [
+            n
+            for n in range(1, math.gcd(heads, kv_heads) + 1)
+            if heads % n == 0 and kv_heads % n == 0
+        ]
+        raise UnsupportedConfigError(
+            f"tp={tp} can't split {heads} attention heads and {kv_heads} KV heads "
+            f"evenly across ranks. Valid tensor-parallel sizes: {valid}."
+        )
+
+
 def hf_to_neox_modules(
     hf_config,
     hf_state: Dict[str, torch.Tensor],
@@ -215,6 +230,7 @@ def hf_to_neox_modules(
         neox_args.update(train_impl="rm", no_weight_tying=True)
     cfg = NeoXConfig(neox_args)
     spec.check(cfg)  # the generated config must itself be exportable
+    check_tp_size(cfg, tp)
 
     pmap = spec.param_map(cfg, head)
     embed_key = pmap.embedding[0].hf[0]
