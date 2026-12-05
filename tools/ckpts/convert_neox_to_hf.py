@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
 import sys
 
@@ -300,6 +301,18 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+
+    softmax_scale = get_key(neox_config, "attention_softmax_scale")
+    if softmax_scale is not None:
+        head_dim = get_key(neox_config, "hidden-size") / get_key(
+            neox_config, "num-attention-heads"
+        )
+        if not math.isclose(softmax_scale, head_dim**-0.5, rel_tol=1e-6):
+            raise NotImplementedError(
+                f"attention_softmax_scale={softmax_scale} cannot be exported to "
+                f"'{architecture}': its HF attention always scales scores by "
+                f"1 / sqrt(head_dim) = {head_dim**-0.5:.6g}."
+            )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
