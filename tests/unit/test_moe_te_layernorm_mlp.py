@@ -21,6 +21,7 @@ Transformer Engine need CUDA, so both blocks are replaced with stubs that
 record the tensor the layer hands them.
 """
 
+import logging
 import sys
 import types
 from contextlib import nullcontext
@@ -154,3 +155,27 @@ def test_dense_te_layernorm_mlp_receives_raw_residual(monkeypatch, residual):
 
     (received,) = layer.mlp.inputs
     torch.testing.assert_close(received, _mlp_residual(layer, x, mask, residual))
+
+
+@pytest.mark.parametrize(
+    "moe_num_experts, te_layernorm_mlp, warns",
+    [(2, True, True), (2, False, False), (1, True, False)],
+)
+def test_warns_that_moe_layers_skip_te_layernorm_mlp(
+    caplog, moe_num_experts, te_layernorm_mlp, warns
+):
+    with caplog.at_level(logging.WARNING):
+        NeoXArgs(
+            global_num_gpus=1,
+            train_micro_batch_size_per_gpu=1,
+            num_layers=4,
+            hidden_size=32,
+            num_attention_heads=4,
+            seq_length=4,
+            max_position_embeddings=4,
+            moe_num_experts=moe_num_experts,
+            moe_expert_interval=2,
+            te_layernorm_mlp=te_layernorm_mlp,
+        )
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("te_layernorm_mlp only applies" in m for m in messages) == warns
