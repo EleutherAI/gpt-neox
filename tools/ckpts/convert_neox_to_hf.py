@@ -286,6 +286,25 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
+    for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
+        value = get_key(neox_config, name, 1.0)
+        if value != 1.0:
+            raise NotImplementedError(
+                f"The config sets {name} to {value}. "
+                f"The '{architecture}' Hugging Face export requires {name}=1.0."
+            )
+
+    if get_key(neox_config, "parameterization") == "completep":
+        num_layers = get_key(neox_config, "num_layers")
+        base_num_layers = get_key(neox_config, "mup_base_num_layers")
+        # CompleteP uses a positive depth exponent, so unequal depths scale the branches.
+        if num_layers != base_num_layers:
+            raise NotImplementedError(
+                f"The '{architecture}' Hugging Face export cannot represent CompleteP "
+                f"residual branch scaling with num_layers={num_layers} and "
+                f"mup_base_num_layers={base_num_layers}."
+            )
+
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
     )
@@ -535,15 +554,6 @@ def convert(
             f" {architecture} architecture requires 'rmsnorm' / 'te_rmsnorm', the only norm"
             " supported by these Huggingface model classes."
         )
-
-    for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
-        value = get_key(loaded_config, name, 1.0)
-        if value != 1.0:
-            raise NotImplementedError(
-                f"ERROR: Provided config sets {name} to {value}, but none of the Huggingface"
-                " architectures this script exports to scale the skip connection or the"
-                " attention and MLP outputs, so the exported model would not match the NeoX model."
-            )
 
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id

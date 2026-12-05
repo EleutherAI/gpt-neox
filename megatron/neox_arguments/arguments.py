@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 import json
 import logging
+import math
 import copy
 import torch
 import argparse
@@ -1586,9 +1587,10 @@ class NeoXArgs(*BASE_CLASSES):
     def _validate_residual_multipliers(self):
         names = ("residual_stream_multiplier", "residual_branch_multiplier")
         for name in names:
-            if getattr(self, name) <= 0:
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
                 raise ValueError(
-                    f"{name} must be greater than zero, got {getattr(self, name)}"
+                    f"{name} must be greater than zero and finite, got {value}"
                 )
         # gmlp, amlp, mamba and rwkv layers have their own residual paths, which
         # these multipliers do not reach
