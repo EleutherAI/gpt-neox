@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 from megatron import mpu
 from megatron.model.activations import gegelu
-from megatron.model.transformer import GeGeLU_Activation, ParallelMLP
+from megatron.model.transformer import ParallelMLP
 from megatron.neox_arguments import NeoXArgs
 from tests.common import BASE_CONFIG
 from tools.ckpts import convert_neox_to_hf
@@ -81,7 +81,8 @@ def make_mlp(monkeypatch, gegelu_limit, use_bias_in_mlp=True):
 @pytest.mark.parametrize("use_bias_in_mlp", [True, False])
 def test_parallel_mlp_matches_phi3_small(monkeypatch, gegelu_limit, use_bias_in_mlp):
     mlp = make_mlp(monkeypatch, gegelu_limit, use_bias_in_mlp)
-    assert isinstance(mlp.activation_func, GeGeLU_Activation)
+    assert mlp.activation_func.use_gegelu
+    assert mlp.activation_func.gegelu_limit == gegelu_limit
     assert mlp.linear1.weight.shape[0] == 2 * mlp.linear2.weight.shape[1]
 
     # Phi-3-small's MLP, with NeoX's chunked weights moved to its layout.

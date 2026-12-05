@@ -270,15 +270,14 @@ class ParallelMLP(nn.Module):
         ffn_dim_in = ffn_dim
         if self.is_gated:
             # set activation function to be gated implementation
-            if neox_args.activation == "gegelu":
-                self.activation_func = GeGeLU_Activation(neox_args.gegelu_limit)
-            else:
-                self.activation_func = Gated_Activation(
-                    self.activation_func,
-                    (swiglu is not None)
-                    and (neox_args.activation == "swiglu")
-                    and neox_args.use_flashattn_swiglu,
-                )
+            self.activation_func = Gated_Activation(
+                self.activation_func,
+                (swiglu is not None)
+                and (neox_args.activation == "swiglu")
+                and neox_args.use_flashattn_swiglu,
+                use_gegelu=neox_args.activation == "gegelu",
+                gegelu_limit=neox_args.gegelu_limit,
+            )
             # auto scale so gated activations has equal parameters
             ffn_dim = int(ffn_dim * 2 / 3)
             ffn_dim_in = ffn_dim // 2
@@ -329,10 +328,14 @@ class ParallelMLP(nn.Module):
 
 
 class Gated_Activation(torch.nn.Module):
-    def __init__(self, activation_func, use_swiglu=False):
+    def __init__(
+        self, activation_func, use_swiglu=False, use_gegelu=False, gegelu_limit=None
+    ):
         super().__init__()
         self.activation_func = activation_func
         self.use_swiglu = use_swiglu
+        self.use_gegelu = use_gegelu
+        self.gegelu_limit = gegelu_limit
 
     def forward(self, x, bias=None):
         x, gate = x.chunk(2, dim=-1)
@@ -340,32 +343,15 @@ class Gated_Activation(torch.nn.Module):
             bias_1, bias_2 = bias.chunk(2, dim=-1)
             x = x + bias_1
             gate = gate + bias_2
+        if self.use_gegelu:
+            # Phi-3-small interleaves the halves in its up_proj (gate on even
+            # rows, x on odd rows); converters must move them into this layout.
+            return gegelu(x, gate, self.gegelu_limit)
         if not self.use_swiglu:
             intermediate_parallel = self.activation_func(gate)
             return intermediate_parallel * x
         else:
             return swiglu(gate, x)
-
-
-class GeGeLU_Activation(torch.nn.Module):
-    """Phi-3-small's gated activation (see ``activations.gegelu``).
-
-    Uses the same chunked [x, gate] layout as Gated_Activation. Phi-3-small's
-    own up_proj interleaves the halves instead (gate on even rows, x on odd
-    rows), so checkpoint converters must move those rows into this layout.
-    """
-
-    def __init__(self, limit=None):
-        super().__init__()
-        self.limit = limit
-
-    def forward(self, x, bias=None):
-        x, gate = x.chunk(2, dim=-1)
-        if bias is not None:
-            bias_1, bias_2 = bias.chunk(2, dim=-1)
-            x = x + bias_1
-            gate = gate + bias_2
-        return gegelu(x, gate, self.limit)
 
 
 class ParallelLinear(nn.Module):
