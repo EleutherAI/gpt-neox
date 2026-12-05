@@ -47,6 +47,14 @@ def get_norm(neox_args, norm_type=None):
             )
         else:
             norm = NonParametricLayernorm
+    elif norm_type == "non_parametric_rmsnorm":
+        eps = neox_args.rms_norm_epsilon
+        if neox_args.rmsnorm_fusion and norm_type == neox_args.norm:
+            raise ValueError(
+                "neox_args.rmsnorm_fusion not supported for non_parametric_rmsnorm"
+            )
+        else:
+            norm = NonParametricRMSNorm
     elif norm_type == "scalenorm":
         eps = neox_args.scalenorm_epsilon
         norm = ScaleNorm
@@ -120,3 +128,17 @@ class NonParametricLayernorm(torch.nn.LayerNorm):
     def __init__(self, dim, eps=1e-5):
         # elementwise_affine=False already drops the bias; `bias=` needs torch>=2.1.
         super().__init__(normalized_shape=dim, eps=eps, elementwise_affine=False)
+
+
+class NonParametricRMSNorm(torch.nn.Module):
+    """RMSNorm without a learned scale: x / sqrt(mean(x^2) + eps)."""
+
+    def __init__(self, dim, eps=1e-8):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, x):
+        dtype = x.dtype
+        x = x.to(torch.float32)
+        variance = x.pow(2).mean(-1, keepdim=True)
+        return (x * torch.rsqrt(variance + self.eps)).to(dtype)

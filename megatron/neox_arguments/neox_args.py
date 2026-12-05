@@ -173,22 +173,24 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "layernorm",
         "rmsnorm",
         "non_parametric_layernorm",
+        "non_parametric_rmsnorm",
         "scalenorm",
         "te_rmsnorm",
         "te_layernorm",
     ] = "layernorm"
     """
-    Normalization layer to use. Choose from "layernorm", "rmsnorm", "non_parametric_layernorm", "scalenorm", "te_rmsnorm", "te_layernorm".
+    Normalization layer to use. Choose from "layernorm", "rmsnorm", "non_parametric_layernorm", "non_parametric_rmsnorm", "scalenorm", "te_rmsnorm", "te_layernorm".
+    The non-parametric variants have no learned weight or bias.
     """
 
     layernorm_fusion: bool = False
     """
-    Use the fused layer norm kernel when `norm` or `qk_norm` is `layernorm`.
+    Use the fused layer norm kernel when `norm`, `qk_norm` or `v_norm` is `layernorm`.
     """
 
     rmsnorm_fusion: bool = False
     """
-    Use the fused RMS norm kernel when `norm` or `qk_norm` is `rmsnorm`.
+    Use the fused RMS norm kernel when `norm`, `qk_norm` or `v_norm` is `rmsnorm`.
     """
 
     use_qk_norm: bool = False
@@ -200,6 +202,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "layernorm",
         "rmsnorm",
         "non_parametric_layernorm",
+        "non_parametric_rmsnorm",
         "scalenorm",
         "te_rmsnorm",
         "te_layernorm",
@@ -245,6 +248,51 @@ class NeoXArgsModel(NeoXArgsTemplate):
     when `use_qk_norm` is set. When False, query and key share a single norm.
     GQA/MQA with "across_heads" QK normalization requires this to be True because
     the query and key norm parameter shapes differ; otherwise an error is raised.
+    """
+
+    use_v_norm: bool = False
+    """
+    Normalize the attention values right after the V projection, the way
+    `use_qk_norm` normalizes queries and keys (e.g. Gemma 4). V is normalized
+    before it is written to the KV cache. Not supported with `te_mha` /
+    `te_fp8_mha`.
+    """
+
+    v_norm: Literal[
+        "layernorm",
+        "rmsnorm",
+        "non_parametric_layernorm",
+        "non_parametric_rmsnorm",
+        "scalenorm",
+        "te_rmsnorm",
+        "te_layernorm",
+    ] = None
+    """
+    Normalization to use for V. When unset, this inherits `norm`, as `qk_norm`
+    does. It does not have to match the Q/K normalization; Gemma 4, for example,
+    uses "non_parametric_rmsnorm" for V alongside a learned RMSNorm for Q/K.
+    Requires `use_v_norm`.
+    """
+
+    v_norm_type: Literal["per_head", "across_heads"] = "per_head"
+    """
+    How to apply V Normalization when `use_v_norm` is set. Choose from:
+        - "per_head": normalize each head independently over the head dimension,
+          i.e. over [*, H], with one set of norm weights shared by all heads.
+        - "across_heads": normalize over all of this rank's KV heads jointly,
+          i.e. over [*, N_kv * H]. Under tensor parallelism this is rank-local
+          by default; enable `v_norm_across_tp` to compute the normalization
+          statistics over the full TP-sharded V projection.
+    """
+
+    v_norm_across_tp: bool = False
+    """
+    Compute full-projection V normalization statistics across tensor-parallel
+    ranks when `v_norm_type` is "across_heads", like `qk_norm_across_tp` does
+    for Q and K. Requires `use_v_norm`. Fused and Transformer Engine V norms are
+    not supported with this flag because their kernels compute statistics
+    internally; select a native `v_norm`, disable norm fusion, or leave this
+    flag disabled.
     """
 
     layernorm_epsilon: float = 1.0e-5
