@@ -126,6 +126,26 @@ def _configure_qk_norm_tp_grads(
             parameter.partition_stride = 1
 
 
+def _clamped_l2_norm_from_sum_of_squares(sum_of_squares, eps):
+    """Return ``max(sqrt(sum_of_squares), eps)`` with a finite gradient at zero.
+
+    The square root's derivative is infinite at zero, and the clamp's zero
+    gradient times infinity is NaN. Taking the square root of a finite
+    positive stand-in where the sum is zero, then restoring the zero norm,
+    gives a zero gradient there instead, as ``torch.norm`` does. Clamping after
+    the square root keeps ``eps`` in norm units: ``eps**2`` can underflow or
+    overflow in FP32.
+    """
+    is_zero = sum_of_squares == 0
+    safe_sum_of_squares = torch.where(
+        is_zero, torch.ones_like(sum_of_squares), sum_of_squares
+    )
+    l2_norm = torch.where(
+        is_zero, torch.zeros_like(sum_of_squares), safe_sum_of_squares.sqrt()
+    )
+    return l2_norm.clamp_min(eps)
+
+
 def _apply_qk_norm_across_tp(
     query_layer,
     key_layer,
@@ -215,8 +235,12 @@ def _apply_qk_norm_across_tp(
         query_normed = query_normed * q_layernorm.scale
         key_normed = key_normed * k_layernorm.scale
     else:
-        query_l2_norm = packed_stats[..., 0:1].sqrt().clamp_min(q_layernorm.eps)
-        key_l2_norm = packed_stats[..., 1:2].sqrt().clamp_min(k_layernorm.eps)
+        query_l2_norm = _clamped_l2_norm_from_sum_of_squares(
+            packed_stats[..., 0:1], q_layernorm.eps
+        )
+        key_l2_norm = _clamped_l2_norm_from_sum_of_squares(
+            packed_stats[..., 1:2], k_layernorm.eps
+        )
 
         # ScaleNorm's scalar g is replicated, unlike the vector affine
         # parameters above. Copy it through the TP autograd region so its
