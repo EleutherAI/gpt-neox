@@ -200,6 +200,17 @@ def save_ds_checkpoint(iteration, model, neox_args):
         sd["cuda_rng_state"] = torch.cuda.get_rng_state()
         sd["rng_tracker_states"] = mpu.get_cuda_rng_tracker().get_states()
 
+    # optimizer and lr scheduler states.
+    if neox_args.no_save_optim:
+        if model.zero_nvme_offload_optimizer():
+            raise ValueError(
+                "no_save_optim is not supported with ZeRO NVMe optimizer offload."
+            )
+        # DeepSpeed fills in these keys of the model states file itself and then
+        # applies client_state on top, so None keeps the states out of it.
+        sd["optimizer"] = None
+        sd["lr_scheduler"] = None
+
     if neox_args.checkpoint_validation_with_forward_pass:
         logits = do_forward_pass(neox_args=neox_args, model=model)
         sd["checkpoint_validation_logits"] = logits
@@ -208,7 +219,16 @@ def save_ds_checkpoint(iteration, model, neox_args):
     tag = get_checkpoint_tag(iteration)
 
     # save checkpoint
-    model.save_checkpoint(neox_args.save, tag=tag, client_state=sd)
+    # ZeRO and bf16 optimizers write their states (fp32 master weights included)
+    # to separate *optim_states.pt files, which DeepSpeed only writes on ranks
+    # where save_zero_checkpoint is set.
+    save_zero_checkpoint = model.save_zero_checkpoint
+    if neox_args.no_save_optim:
+        model.save_zero_checkpoint = False
+    try:
+        model.save_checkpoint(neox_args.save, tag=tag, client_state=sd)
+    finally:
+        model.save_zero_checkpoint = save_zero_checkpoint
 
     # save config files
     if torch.distributed.get_rank() == 0 and neox_args.config_files is not None:

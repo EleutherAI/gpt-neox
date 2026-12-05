@@ -1413,7 +1413,8 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     no_save_optim: bool = False
     """
-    Do not save current optimizer.
+    Do not save optimizer or lr scheduler states in checkpoints. With fp16 or bf16 this also leaves out the fp32 master weights.
+    Load such checkpoints with `no_load_optim` or `finetune`.
     """
 
     no_save_rng: bool = False
