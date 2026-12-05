@@ -227,11 +227,55 @@ def test_hf_export_rejects_output_layer_bias():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    "biased,shard_size", [(False, "1kB"), (True, "1MB"), (True, "1kB")]
+)
+def test_sequential_import_checks_saved_head_bias(tmp_path, biased, shard_size):
+    from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
+    from tools.ckpts.convert_hf_to_sequential import load_hf_model
+
+    model = GPTNeoXForCausalLM(
+        GPTNeoXConfig(
+            vocab_size=VOCAB,
+            hidden_size=HIDDEN,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+        )
+    )
+    if biased:
+        model.embed_out.bias = torch.nn.Parameter(torch.ones(VOCAB))
+    model.save_pretrained(tmp_path, max_shard_size=shard_size)
+
+    if biased:
+        with pytest.raises(ValueError, match=r"embed_out\.bias"):
+            load_hf_model(tmp_path)
+    else:
+        loaded = load_hf_model(tmp_path)
+        torch.testing.assert_close(loaded.embed_out.weight, model.embed_out.weight)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "key", ["use_bias_in_output_layer", "use-bias-in-output-layer"]
+)
+def test_mamba_export_rejects_output_layer_bias(key):
+    from tools.ckpts.convert_neox_to_mamba_ssm import create_config
+
+    with pytest.raises(NotImplementedError, match="LM head has no bias"):
+        create_config({key: True})
+
+
+@pytest.mark.cpu
 def test_llama_import_splits_lm_head_bias():
     from tools.ckpts.convert_hf_llama_to_neox import convert_model
 
     hf_config = SimpleNamespace(
-        num_hidden_layers=0, num_attention_heads=2, num_key_value_heads=2, hidden_size=4
+        num_hidden_layers=0,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        hidden_size=4,
+        tie_word_embeddings=False,
     )
     state_dict = {
         "model.embed_tokens.weight": torch.randn(VOCAB, 4),
@@ -249,6 +293,28 @@ def test_llama_import_splits_lm_head_bias():
     del state_dict["lm_head.bias"]
     shards = convert_model(state_dict, hf_config, tp_ranks=2)
     assert all("sequential.4.final_linear.bias" not in shard for shard in shards)
+
+
+@pytest.mark.cpu
+def test_llama_import_rejects_tied_lm_head_bias():
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from tools.ckpts.convert_hf_llama_to_neox import convert_model
+
+    config = LlamaConfig(
+        vocab_size=VOCAB,
+        hidden_size=HIDDEN,
+        num_hidden_layers=0,
+        num_attention_heads=2,
+        tie_word_embeddings=True,
+    )
+    state = LlamaForCausalLM(config).state_dict()
+    shards = convert_model(state, config, tp_ranks=2)
+    assert all("sequential.4.final_linear.weight" not in shard for shard in shards)
+    with pytest.raises(ValueError, match="requires no_weight_tying=True"):
+        convert_model(state, config, tp_ranks=2, unexpected_keys=["lm_head.bias"])
+    state["lm_head.bias"] = torch.zeros(VOCAB)
+    with pytest.raises(ValueError, match="requires no_weight_tying=True"):
+        convert_model(state, config, tp_ranks=2)
 
 
 @pytest.mark.cpu

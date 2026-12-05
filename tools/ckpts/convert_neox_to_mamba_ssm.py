@@ -1,11 +1,5 @@
 import torch
 
-from convert_neox_to_hf import load_partitions, get_key, get_state
-
-from mamba_ssm.models.config_mamba import MambaConfig
-from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
-
-
 import argparse
 from typing import Literal
 import yaml
@@ -20,6 +14,7 @@ sys.path.append(
     )
 )
 from megatron.tokenizer import build_tokenizer
+from tools.ckpts.convert_neox_to_hf import load_partitions, get_key, get_state
 
 """
 Conversion utility for converting a Mamba model
@@ -59,6 +54,14 @@ ARCH = {
 
 
 def create_config(neox_config):
+    if get_key(neox_config, "use_bias_in_output_layer", False):
+        raise NotImplementedError(
+            "Cannot export use_bias_in_output_layer=True to mamba_ssm. "
+            "Its LM head has no bias."
+        )
+
+    from mamba_ssm.models.config_mamba import MambaConfig
+
     class TokenizerArgs:
         # kinda hacky.
         # this is to get something with the same interface as is used in build_tokenizer()
@@ -116,6 +119,7 @@ def convert(
 ):
 
     mamba_config = create_config(loaded_config)
+    from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
 
     if precision == "auto":
         print("Auto-detecting precision to save model into...")
@@ -254,12 +258,23 @@ def convert(
 
     final_layer_norm.load_state_dict(norm_state_dict)
 
-    if not sequential:
+    head_index = get_key(loaded_config, "num-layers") + 4
+    if sequential:
+        bias_key = f"sequential.{head_index}.final_linear.bias"
+        head_states = (shard["module"] for shard in loaded_tp_ranks)
+    else:
         loaded_tp_ranks = load_partitions(
             input_checkpoint_path,
             mp_partitions,
-            get_key(loaded_config, "num-layers") + 4,
+            head_index,
             sequential=sequential,
+        )
+        bias_key = "final_linear.bias"
+        head_states = loaded_tp_ranks
+    if any(bias_key in state for state in head_states):
+        raise NotImplementedError(
+            f"Cannot export checkpoint tensor {bias_key} to mamba_ssm. "
+            "Its LM head has no bias."
         )
 
     lm_head = mamba_model.lm_head
@@ -270,7 +285,7 @@ def convert(
                 get_state(
                     loaded_tp_ranks,
                     "final_linear.weight",
-                    layer_idx=get_key(loaded_config, "num-layers") + 4,
+                    layer_idx=head_index,
                     sequential=sequential,
                 ),
                 dim=0,

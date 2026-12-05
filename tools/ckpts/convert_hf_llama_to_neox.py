@@ -5,7 +5,19 @@ import os
 import tqdm
 
 
-def convert_model(hf_state_dict, hf_config, tp_ranks):
+def convert_model(hf_state_dict, hf_config, tp_ranks, *, unexpected_keys=()):
+    if hf_config.tie_word_embeddings and (
+        "lm_head.bias" in hf_state_dict or "lm_head.bias" in unexpected_keys
+    ):
+        raise ValueError(
+            "Cannot convert lm_head.bias with tie_word_embeddings=True. "
+            "A NeoX output layer bias requires no_weight_tying=True."
+        )
+    if "lm_head.bias" in unexpected_keys:
+        raise ValueError(
+            "The Hugging Face model did not load lm_head.bias from the checkpoint. "
+            "Converting it would discard the output layer bias."
+        )
     conv_state_dicts = [{} for _ in range(tp_ranks)]
     # get embeddings...
     for i, chunk in enumerate(
@@ -201,21 +213,24 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     assert args.pp == 0, "Pipeline parallelism not supported yet"
-    tokenizer = AutoTokenizer.from_pretrained(args.model).save_pretrained(
-        args.model_path + "/tokenizer"
+    model, loading_info = AutoModelForCausalLM.from_pretrained(
+        args.model, torch_dtype="auto", output_loading_info=True
     )
-    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype="auto")
     state_dict = model.state_dict()
     for key in state_dict.keys():
         print(key, state_dict[key].shape)
+    tp_state_dicts = convert_model(
+        state_dict,
+        model.config,
+        args.tp,
+        unexpected_keys=loading_info["unexpected_keys"],
+    )
+    AutoTokenizer.from_pretrained(args.model).save_pretrained(
+        args.model_path + "/tokenizer"
+    )
     os.makedirs(args.model_path, exist_ok=True)
     # Setup model directory...
     os.makedirs(f"{args.model_path}/0", exist_ok=True)
-    # Save the latest file so neox can figure out where to grab the weights...
-    with open(f"{args.model_path}/latest", "w") as f:
-        f.write("0")
-    # Convert the model...
-    tp_state_dicts = convert_model(state_dict, model.model.config, args.tp)
     for i in range(args.tp):
         torch.save(
             {
@@ -229,3 +244,5 @@ if __name__ == "__main__":
             },
             f"{args.model_path}/0/mp_rank_{i:02d}_model_states.pt",
         )
+    with open(f"{args.model_path}/latest", "w") as f:
+        f.write("0")

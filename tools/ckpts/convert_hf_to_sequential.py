@@ -64,6 +64,18 @@ MULTI_GPU_ARGS = " ".join(
 )
 
 
+def load_hf_model(model_name_or_path, **kwargs):
+    model, loading_info = GPTNeoXForCausalLM.from_pretrained(
+        model_name_or_path, output_loading_info=True, **kwargs
+    )
+    if "embed_out.bias" in loading_info["unexpected_keys"]:
+        raise ValueError(
+            "The checkpoint contains embed_out.bias, which GPTNeoXForCausalLM "
+            "cannot load. Converting it would discard the output layer bias."
+        )
+    return model
+
+
 def convert_hf_to_sequential(hf_model, seq_state_dict):
     """Converts the weights of a HuggingFace model to neox 2.0 format.
 
@@ -585,7 +597,7 @@ if __name__ == "__main__":
         )
         # does not change the weights, but is needed to align logits
         config.update({"hidden_act": "gelu_fast"})
-        hf_model = GPTNeoXForCausalLM.from_pretrained(
+        hf_model = load_hf_model(
             f"EleutherAI/{args.hf_model_name}",
             revision=f"step{args.revision}",
             config=config,
