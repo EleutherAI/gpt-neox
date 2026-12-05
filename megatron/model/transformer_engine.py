@@ -21,6 +21,7 @@ from torch.nn.parameter import Parameter
 
 from megatron.model.transformer import Gated_Activation
 from megatron.model.activations import get_activation
+from megatron.model.norms import get_norm
 from megatron.mpu.initialize import get_model_parallel_rank
 from megatron.mpu.initialize import get_model_parallel_world_size
 from megatron.mpu.initialize import get_tensor_model_parallel_group
@@ -440,14 +441,14 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
         elif neox_args.norm in ["rmsnorm", "te_rmsnorm"]:
             self.eps = 1.0e-8
             self.normalization = "RMSNorm"
-        elif neox_args.norm == "non_parametric_layernorm":
-            # NeoX applies this norm itself: ParallelTransformerLayer runs its
-            # NonParametricLayernorm on the input before calling this module.
-            # input_layernorm=False below stops TE from adding a second norm,
-            # one that would have a learnable scale and bias. TE uses eps and
-            # normalization only when input_layernorm=True; they are set here
-            # because the constructor call below reads them.
-            self.eps = neox_args.layernorm_epsilon
+        else:
+            # Norms TE has no type for, such as non_parametric_layernorm and
+            # scalenorm. NeoX applies the norm itself: ParallelTransformerLayer
+            # runs its input_layernorm on the input before calling this module,
+            # and input_layernorm=False below stops TE from adding a second norm.
+            # TE uses eps and normalization only when input_layernorm=True, so
+            # here they only need values TE accepts.
+            _, self.eps = get_norm(neox_args)
             self.normalization = "LayerNorm"
 
         if (
