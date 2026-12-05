@@ -200,7 +200,6 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "layernorm",
         "rmsnorm",
         "non_parametric_layernorm",
-        "non_parametric_rmsnorm",
         "scalenorm",
         "te_rmsnorm",
         "te_layernorm",
@@ -209,12 +208,6 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Normalization to use for Q and K. When unset, this inherits `norm`, so Q/K
     normalization uses the same normalization as the rest of the model. Set it
     explicitly to use a different Q/K normalization.
-
-    "non_parametric_rmsnorm" is available for Q/K only: an RMSNorm with no learned
-    scale or bias that computes x * rsqrt(mean(x^2) + eps) in FP32 and casts the
-    result back to the input dtype, with eps from `rms_norm_epsilon`. Llama 4 Scout
-    uses it per head after RoPE (`qk_norm_type: "per_head"`,
-    `qk_norm_position: "post_rope"`, `rms_norm_epsilon: 1.0e-5`).
     """
 
     qk_norm_type: Literal["per_head", "across_heads"] = "per_head"

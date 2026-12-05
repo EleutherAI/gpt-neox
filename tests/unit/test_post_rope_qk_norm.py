@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Llama 4 Scout's weightless, post-RoPE QK RMSNorm (issue #1527)."""
+"""QK normalization after RoPE, as in Llama 4 Scout (issue #1527)."""
 
 from contextlib import nullcontext
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -24,7 +23,6 @@ import torch.nn.functional as F
 import megatron.model.transformer as transformer
 from megatron import mpu
 from megatron.model.gpt2_model import gpt2_attention_mask_func
-from megatron.model.norms import NonParametricRMSNorm, get_norm
 from megatron.model.transformer import ParallelSelfAttention
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_qk_norm_args
@@ -59,62 +57,6 @@ def assert_head_rms(x, expected=1.0):
 
 
 # ---------------------------------------------------------------------------
-# The norm itself
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-def test_non_parametric_rmsnorm_matches_llama4_reference(dtype):
-    torch.manual_seed(0)
-    x = (torch.randn(5, 2, NUM_HEADS, HEAD_DIM) * 7.0).to(dtype)
-    norm = NonParametricRMSNorm([HEAD_DIM], eps=SCOUT_EPS)
-
-    actual = norm(x)
-
-    assert actual.dtype == dtype
-    # Same FP32 ops in the same order, so the results match bit for bit.
-    assert torch.equal(actual, llama4_rmsnorm(x, SCOUT_EPS))
-
-
-def test_non_parametric_rmsnorm_has_no_parameters_or_buffers():
-    norm = NonParametricRMSNorm([HEAD_DIM], eps=SCOUT_EPS)
-    assert list(norm.parameters()) == []
-    assert norm.state_dict() == {}
-
-
-def test_non_parametric_rmsnorm_normalizes_each_head_independently():
-    torch.manual_seed(0)
-    x = torch.randn(3, 1, NUM_HEADS, HEAD_DIM)
-    norm = NonParametricRMSNorm([HEAD_DIM], eps=SCOUT_EPS)
-    scaled = x.clone()
-    scaled[:, :, 0] *= 1000.0
-
-    out, scaled_out = norm(x), norm(scaled)
-
-    # Rescaling one head leaves the others untouched, the rescaled head is
-    # unchanged up to eps, and every head ends up with unit RMS over head_dim.
-    torch.testing.assert_close(scaled_out[:, :, 1:], out[:, :, 1:], rtol=0, atol=0)
-    torch.testing.assert_close(scaled_out[:, :, 0], out[:, :, 0], rtol=1e-4, atol=0)
-    assert_head_rms(out)
-
-
-def test_non_parametric_rmsnorm_uses_eps():
-    norm = NonParametricRMSNorm([2], eps=SCOUT_EPS)
-    x = torch.tensor([[3.0e-3, -4.0e-3]])
-    expected = x / torch.sqrt(torch.tensor(12.5e-6 + SCOUT_EPS))
-    torch.testing.assert_close(norm(x), expected)
-
-
-def test_get_norm_non_parametric_rmsnorm_uses_rms_epsilon_and_ignores_fusion():
-    neox_args = SimpleNamespace(
-        norm="rmsnorm", rms_norm_epsilon=SCOUT_EPS, rmsnorm_fusion=True
-    )
-    norm, eps = get_norm(neox_args, norm_type="non_parametric_rmsnorm")
-    assert norm is NonParametricRMSNorm
-    assert eps == SCOUT_EPS
-
-
-# ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
 
@@ -122,7 +64,7 @@ def test_get_norm_non_parametric_rmsnorm_uses_rms_epsilon_and_ignores_fusion():
 def validate_qk_args(**overrides):
     args = {
         "use_qk_norm": True,
-        "qk_norm": "non_parametric_rmsnorm",
+        "qk_norm": "rmsnorm",
         "qk_norm_type": "per_head",
         "qk_norm_separate": False,
         "qk_norm_across_tp": False,
@@ -139,10 +81,12 @@ def validate_qk_args(**overrides):
     _validate_qk_norm_args(**args)
 
 
-def test_post_rope_validation_accepts_scout_settings():
+def test_post_rope_validation_accepts_per_head_settings():
     validate_qk_args()
     validate_qk_args(num_kv_heads=None)
-    validate_qk_args(qk_norm="rmsnorm", rmsnorm_fusion=True)
+    validate_qk_args(qk_norm_separate=True)
+    validate_qk_args(rmsnorm_fusion=True)
+    validate_qk_args(qk_norm="layernorm")
 
 
 @pytest.mark.parametrize(
@@ -158,8 +102,9 @@ def test_post_rope_validation_rejects_unsupported_settings(overrides, message):
         validate_qk_args(**overrides)
 
 
-def test_non_parametric_rmsnorm_is_accepted_pre_rope_and_across_heads():
+def test_pre_rope_validation_is_unchanged():
     validate_qk_args(qk_norm_position="pre_rope")
+    validate_qk_args(use_qk_norm=False, qk_norm=None, qk_norm_position="pre_rope")
     validate_qk_args(
         qk_norm_position="pre_rope",
         qk_norm_type="across_heads",
@@ -186,7 +131,7 @@ def _neox_config(**overrides):
         attention_dropout=0.0,
         use_bias_in_attn_linear="none",
         use_qk_norm=True,
-        qk_norm="non_parametric_rmsnorm",
+        qk_norm="rmsnorm",
         qk_norm_position="post_rope",
     )
     config.update(overrides)
@@ -197,18 +142,16 @@ def _neox_args(**overrides):
     return NeoXArgs(**_neox_config(**overrides))
 
 
-def test_neox_args_defaults_to_pre_rope_and_accepts_scout_config():
+def test_neox_args_defaults_to_pre_rope_and_accepts_post_rope():
     config = _neox_config()
     del config["qk_norm_position"]
     assert NeoXArgs(**config).qk_norm_position == "pre_rope"
-    args = _neox_args()
-    assert args.qk_norm == "non_parametric_rmsnorm"
-    assert args.qk_norm_position == "post_rope"
+    assert _neox_args().qk_norm_position == "post_rope"
 
 
-def test_non_parametric_rmsnorm_is_qk_only():
-    with pytest.raises(ValueError, match="types cannot be validated"):
-        _neox_args(norm="non_parametric_rmsnorm")
+def test_neox_args_rejects_post_rope_across_heads():
+    with pytest.raises(ValueError, match="qk_norm_type='per_head'"):
+        _neox_args(qk_norm_type="across_heads", qk_norm_separate=True)
 
 
 # ---------------------------------------------------------------------------
@@ -268,9 +211,9 @@ def _scaled_rotary(monkeypatch, factor):
     monkeypatch.setattr(transformer, "apply_rotary_pos_emb", scaled)
 
 
-def _llama4_attention(attention, hidden_states):
-    """Llama 4 attention with NeoX's half-split RoPE layout: QKV, RoPE, weightless
-    QK RMSNorm on each head, causal softmax attention, output projection."""
+def _llama4_attention(attention, hidden_states, scale):
+    """Llama 4 attention with NeoX's half-split RoPE layout: QKV, RoPE, QK RMSNorm
+    on each head (times `scale`), causal softmax attention, output projection."""
     s, b, _ = hidden_states.shape
     q, k, v = (hidden_states @ attention.query_key_value.weight.t()).split(
         [NUM_HEADS * HEAD_DIM, NUM_KV_HEADS * HEAD_DIM, NUM_KV_HEADS * HEAD_DIM], -1
@@ -287,8 +230,8 @@ def _llama4_attention(attention, hidden_states):
         x1, x2 = x.chunk(2, dim=-1)
         return x * angles.cos() + torch.cat((-x2, x1), -1) * angles.sin()
 
-    q = llama4_rmsnorm(rope(q), SCOUT_EPS)
-    k = llama4_rmsnorm(rope(k), SCOUT_EPS)
+    q = llama4_rmsnorm(rope(q), SCOUT_EPS) * scale
+    k = llama4_rmsnorm(rope(k), SCOUT_EPS) * scale
 
     # [s, b, n, d] -> [b, n, s, d]; each KV head serves a contiguous Q group.
     q = q.permute(1, 2, 0, 3)
@@ -299,20 +242,27 @@ def _llama4_attention(attention, hidden_states):
     return context @ attention.dense.weight.t()
 
 
+@pytest.mark.parametrize("learned_scale", [False, True])
 @torch.no_grad()
-def test_post_rope_qk_norm_matches_llama4_reference(cpu_model_parallel):
+def test_post_rope_qk_norm_matches_llama4_reference(cpu_model_parallel, learned_scale):
+    # At its initial all-ones scale, NeoX's RMSNorm computes Meta's weightless
+    # QK norm exactly. A learned scale does not commute with RoPE, so it also
+    # pins the norm after RoPE.
     attention = _make_attention()
+    scale = attention.q_layernorm.scale
+    assert attention.k_layernorm is attention.q_layernorm
+    if learned_scale:
+        scale.copy_(torch.linspace(0.5, 2.0, HEAD_DIM))
     hidden_states = torch.randn(SEQ_LENGTH, 2, HIDDEN_SIZE) * 3.0
 
     output, bias = attention(hidden_states, _causal_mask(SEQ_LENGTH))
 
     assert bias is None
-    assert list(attention.parameters()) == [
-        attention.query_key_value.weight,
-        attention.dense.weight,
-    ]
     torch.testing.assert_close(
-        output, _llama4_attention(attention, hidden_states), rtol=1e-5, atol=1e-5
+        output,
+        _llama4_attention(attention, hidden_states, scale),
+        rtol=1e-5,
+        atol=1e-5,
     )
 
 
@@ -405,3 +355,4 @@ def test_post_rope_qk_norm_backward(cpu_model_parallel):
     assert torch.isfinite(hidden_states.grad).all()
     assert hidden_states.grad.abs().sum() > 0
     assert torch.isfinite(attention.query_key_value.weight.grad).all()
+    assert attention.q_layernorm.scale.grad.abs().sum() > 0

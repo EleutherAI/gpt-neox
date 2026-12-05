@@ -94,7 +94,7 @@ torch._C._jit_override_can_fuse_on_gpu(True)
 
 
 def _qk_norm_family(norm_type):
-    if norm_type in ("rmsnorm", "non_parametric_rmsnorm"):
+    if norm_type == "rmsnorm":
         return "rmsnorm"
     if norm_type in ("layernorm", "non_parametric_layernorm"):
         return "layernorm"
@@ -212,11 +212,8 @@ def _apply_qk_norm_across_tp(
         key_mean_square = packed_stats[..., 1:2] / key_count
         query_normed = query_float * torch.rsqrt(query_mean_square + q_layernorm.eps)
         key_normed = key_float * torch.rsqrt(key_mean_square + k_layernorm.eps)
-        # NonParametricRMSNorm has no scale.
-        if getattr(q_layernorm, "scale", None) is not None:
-            query_normed = query_normed * q_layernorm.scale
-        if getattr(k_layernorm, "scale", None) is not None:
-            key_normed = key_normed * k_layernorm.scale
+        query_normed = query_normed * q_layernorm.scale
+        key_normed = key_normed * k_layernorm.scale
     else:
         query_l2_norm = packed_stats[..., 0:1].sqrt().clamp_min(q_layernorm.eps)
         key_l2_norm = packed_stats[..., 1:2].sqrt().clamp_min(k_layernorm.eps)

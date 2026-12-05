@@ -47,10 +47,6 @@ def get_norm(neox_args, norm_type=None):
             )
         else:
             norm = NonParametricLayernorm
-    elif norm_type == "non_parametric_rmsnorm":
-        # No weights for a fused kernel to apply, so `rmsnorm_fusion` is ignored.
-        eps = neox_args.rms_norm_epsilon
-        norm = NonParametricRMSNorm
     elif norm_type == "scalenorm":
         eps = neox_args.scalenorm_epsilon
         norm = ScaleNorm
@@ -107,29 +103,6 @@ class RMSNorm(torch.nn.Module):
             return self.scale * x_normed + self.offset
 
         return (self.scale * x_normed).to(dtype)
-
-
-class NonParametricRMSNorm(torch.nn.Module):
-    def __init__(self, dim, eps=1e-8):
-        """
-            RMSNorm with no learned scale or bias (e.g. Llama 4's Q/K norm).
-            Computes x * rsqrt(mean(x^2) + eps) over the last dimension in FP32
-            and casts the result back to the input dtype.
-        :param dim: size of the normalized (last) dimension
-        :param eps: epsilon value, default 1e-8
-        """
-        super().__init__()
-        self.d = dim
-        self.eps = eps
-
-    def forward(self, x):
-        dtype = x.dtype
-        x = x.to(torch.float32)
-        variance = x.pow(2).mean(-1, keepdim=True)
-        return (x * torch.rsqrt(variance + self.eps)).to(dtype)
-
-    def extra_repr(self):
-        return f"{self.d}, eps={self.eps}"
 
 
 class ScaleNorm(torch.nn.Module):
