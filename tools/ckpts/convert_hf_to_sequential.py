@@ -88,11 +88,19 @@ def convert_hf_to_sequential(hf_model, seq_state_dict):
 
         for key in hf_model.gpt_neox.layers[0].state_dict().keys():
 
-            if key in ["attention.bias", "attention.masked_bias"]:
+            # xIELU's beta and eps are fixed, and come from the NeoX config
+            if key in [
+                "attention.bias",
+                "attention.masked_bias",
+                "mlp.act.beta",
+                "mlp.act.eps",
+            ]:
                 continue
             # #1212 renamed the NeoX MLP layers to linear1 and linear2
-            neox_key = key.replace("mlp.dense_h_to_4h", "mlp.linear1").replace(
-                "mlp.dense_4h_to_h", "mlp.linear2"
+            neox_key = (
+                key.replace("mlp.dense_h_to_4h", "mlp.linear1")
+                .replace("mlp.dense_4h_to_h", "mlp.linear2")
+                .replace("mlp.act.", "mlp.activation_func.")
             )
             seq_state_dict[f"sequential.{layer_seq}.{neox_key}"] = hf_layer_sd[key]
 
@@ -110,6 +118,30 @@ def convert_hf_to_sequential(hf_model, seq_state_dict):
     seq_state_dict[
         f"sequential.{layer_seq}.final_linear.weight"
     ] = hf_model.embed_out.state_dict()["weight"]
+
+
+def check_xielu(hf_model, neox_args):
+    """Check that the NeoX config uses xIELU exactly when the HF model does, with
+    the same fixed beta and eps, which NeoX keeps in its config, not in checkpoints."""
+    hf_xielu = hf_model.config.hidden_act == "xielu"
+    if hf_xielu != (neox_args.activation == "xielu"):
+        raise ValueError(
+            f"The HF model uses hidden_act={hf_model.config.hidden_act!r}, but the "
+            f"NeoX config sets activation: {neox_args.activation}."
+        )
+    if not hf_xielu:
+        return
+    for i, layer in enumerate(hf_model.gpt_neox.layers):
+        for name in ("beta", "eps"):
+            value = getattr(layer.mlp.act, name).float()
+            expected = getattr(neox_args, f"xielu_{name}")
+            # loose, since the buffers may have been rounded to 16 bits (fp16 holds
+            # eps=-1e-6 only to about 1%), but tight enough to catch a different value
+            if not torch.isclose(value, value.new_tensor(expected), rtol=0.05, atol=0):
+                raise ValueError(
+                    f"HF layer {i} has xIELU {name}={value.item()}, but the NeoX "
+                    f"config sets xielu_{name}={expected}."
+                )
 
 
 def shard_sequential_mp(num_mp_ranks, sequential, split_bias=True):
@@ -144,6 +176,8 @@ def shard_sequential_mp(num_mp_ranks, sequential, split_bias=True):
                     "rotary_emb",
                     "norm.weight",
                     "norm.bias",
+                    "activation_func.alpha_p",
+                    "activation_func.alpha_n",
                 ]
             ],
         ):
@@ -575,8 +609,9 @@ if __name__ == "__main__":
                 args.cache_dir, f"{args.hf_model_name}/step{args.revision}"
             ),
         )
-        # does not change the weights, but is needed to align logits
-        config.update({"hidden_act": "gelu_fast"})
+        if config.hidden_act != "xielu":
+            # does not change the weights, but is needed to align logits
+            config.update({"hidden_act": "gelu_fast"})
         hf_model = GPTNeoXForCausalLM.from_pretrained(
             f"EleutherAI/{args.hf_model_name}",
             revision=f"step{args.revision}",
@@ -585,6 +620,7 @@ if __name__ == "__main__":
                 args.cache_dir, f"{args.hf_model_name}/step{args.revision}"
             ),
         ).half()
+        check_xielu(hf_model, neox_args)
         print("==========================================")
         print("Loaded Hugging Face model successfully!")
         print("==========================================")
