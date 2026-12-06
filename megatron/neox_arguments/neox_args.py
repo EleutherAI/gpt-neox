@@ -336,9 +336,10 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "swiglu",
         "bilinear",
         "glu",
+        "squared_relu",
     ] = "gelu"
     """
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu"]
+    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "squared_relu"]
     """
 
     use_flashattn_swiglu: bool = False

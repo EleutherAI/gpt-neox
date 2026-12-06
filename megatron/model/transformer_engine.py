@@ -214,6 +214,10 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
             raise ValueError(
                 "Only gelu, geglu, relu, reglu, squared_relu, swiglu, qgelu, and srelu are supported with TransformerEngine"
             )
+        # Transformer Engine calls squared ReLU "srelu"
+        te_activation = {"squared_relu": "srelu"}.get(
+            self.activation_type, self.activation_type
+        )
 
         super(TELayerNormMLP, self).__init__(
             hidden_size=neox_args.hidden_size,
@@ -221,7 +225,7 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
             eps=self.eps,
             bias=self.bias,
             normalization=self.normalization,
-            activation=self.activation_type,
+            activation=te_activation,
             init_method=self.init_method,
             output_layer_init_method=self.output_layer_init_method,
             device=torch.cuda.current_device(),

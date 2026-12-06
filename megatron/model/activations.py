@@ -61,6 +61,8 @@ def get_activation(neox_args):
         activation_func = mish
     elif neox_args.activation == "silu":
         activation_func = F.silu
+    elif neox_args.activation == "squared_relu":
+        activation_func = squared_relu
     else:
         raise ValueError(f"Activation function {neox_args.activation} not recognized")
     return activation_func, is_gated
@@ -127,6 +129,12 @@ def erf_gelu(x):
 @torch.jit.script
 def swish(x, beta: float = 1.0):
     return x * torch.sigmoid(beta * x)
+
+
+# relu(x)^2, as in Primer (https://arxiv.org/abs/2109.08668) and Nemotron-4
+@torch.jit.script
+def squared_relu(x):
+    return torch.square(F.relu(x))
 
 
 @torch.jit.script

@@ -300,6 +300,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+    activation = get_key(neox_config, "activation", "gelu")
+    if architecture in ("llama", "mistral") and activation == "squared_relu":
+        raise NotImplementedError(
+            f"activation='squared_relu' cannot be exported to {architecture}: its "
+            "Hugging Face MLP is gated. Export with --architecture neox instead."
+        )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -406,6 +412,8 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 ),
             }
         )
+        if activation == "squared_relu":
+            args["hidden_act"] = "relu2"
         hf_config = GPTNeoXConfig(attention_bias=bias_mode == "all", **args)
     if is_rm:
         hf_config.num_labels = 1
