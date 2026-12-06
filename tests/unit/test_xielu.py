@@ -16,6 +16,7 @@
 
 import os
 import socket
+import sys
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -25,7 +26,8 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from megatron import mpu
-from megatron.model.activations import XIELU, get_activation
+from megatron.model import activations
+from megatron.model.activations import XIELU, fused_xielu, get_activation, xielu
 from megatron.model.transformer import ParallelMLP
 from megatron.model.utils import get_params_for_weight_decay_optimization
 from megatron.neox_arguments import NeoXArgs
@@ -302,6 +304,151 @@ def test_get_activation_all_reduces_only_under_tensor_parallelism(monkeypatch):
     assert not get_activation(args)[0].all_reduce_grads
     monkeypatch.setattr(mpu.initialize, "_MPU_WORLD_SIZE", 2)
     assert get_activation(args)[0].all_reduce_grads
+
+
+# The fused CUDA kernel (`xielu_fusion`), from https://github.com/nickjbrowning/XIELU.
+
+
+class FakeKernel:
+    """Stands in for torch.classes.xielu.XIELU on CPU: records what it is given and
+    computes with the PyTorch implementation."""
+
+    def __init__(self):
+        self.calls = []
+
+    def forward(self, x, alpha_p, alpha_n, beta, eps, with_vector_loads):
+        self.calls.append(
+            dict(
+                shape=tuple(x.shape),
+                contiguous=x.is_contiguous(),
+                aligned=x.data_ptr() % 16 == 0,
+                dtypes={x.dtype, alpha_p.dtype, alpha_n.dtype},
+                alpha_shapes={tuple(alpha_p.shape), tuple(alpha_n.shape)},
+                beta=beta,
+                eps=eps,
+                with_vector_loads=with_vector_loads,
+            )
+        )
+        return xielu(x, alpha_p, alpha_n, beta, eps)
+
+
+@pytest.fixture
+def fake_kernel(monkeypatch):
+    kernel = FakeKernel()
+    monkeypatch.setattr(activations, "_xielu_kernel", kernel)
+    return kernel
+
+
+def test_xielu_fusion_requires_xielu():
+    with pytest.raises(ValueError, match="`xielu_fusion: true` requires"):
+        _neox_args(activation="gelu", xielu_fusion=True)
+
+
+def test_missing_kernel_fails_when_the_model_is_built(monkeypatch):
+    monkeypatch.setattr(activations, "_xielu_kernel", None)
+    monkeypatch.setitem(sys.modules, "xielu", None)  # makes the import fail
+    monkeypatch.setitem(sys.modules, "xielu.ops", None)
+    with pytest.raises(ImportError, match="requirements-xielu.txt"):
+        _make_mlp(monkeypatch, xielu_fusion=True)
+
+
+def test_xielu_fusion_builds_mlps_that_use_the_kernel(monkeypatch, fake_kernel):
+    mlp, _ = _make_mlp(monkeypatch, xielu_fusion=True)
+    assert mlp.activation_func.fused
+    assert not _make_mlp(monkeypatch)[0].activation_func.fused
+    # the kernel only runs on CUDA, so a CPU input takes the PyTorch path
+    mlp(torch.randn(4, 2, 8))
+    assert fake_kernel.calls == []
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_fused_xielu_hands_the_kernel_what_it_needs(fake_kernel, dtype):
+    # 4-D and not contiguous, with float32 parameters
+    x = _inputs(dtype).reshape(3, 2, 5, 32).transpose(1, 2).requires_grad_(True)
+    module = XIELU(alpha_p_init=1.3, alpha_n_init=0.9)
+    output = fused_xielu(x, module.alpha_p, module.alpha_n, 0.5, -1e-6)
+
+    (call,) = fake_kernel.calls
+    assert call == dict(
+        shape=(30, 1, 32),
+        contiguous=True,
+        aligned=True,
+        dtypes={dtype},
+        alpha_shapes={(1,)},
+        beta=0.5,
+        eps=-1e-6,
+        with_vector_loads=True,
+    )
+    assert output.shape == x.shape
+    grad_output = torch.randn(x.shape, generator=torch.Generator().manual_seed(1))
+    output.backward(grad_output.to(dtype))
+
+    expected = _forward_and_grads(
+        lambda x, p, n: hf_xielu(x, p.to(dtype), n.to(dtype), 0.5, -1e-6),
+        x.detach(),
+        module.alpha_p,
+        module.alpha_n,
+    )
+    _assert_equal((output, x.grad), expected[:2])
+    # summed over a different memory layout, so only equal to within rounding
+    torch.testing.assert_close(module.alpha_p.grad, expected[2])
+    torch.testing.assert_close(module.alpha_n.grad, expected[3])
+
+
+def test_fused_xielu_realigns_inputs_for_vector_loads(fake_kernel):
+    storage = torch.randn(1 + 4 * 32)
+    x = storage[1:].view(4, 1, 32)  # contiguous, but 4 bytes past an aligned address
+    assert x.data_ptr() % 16
+    parameter = torch.zeros(1)
+    fused_xielu(x, parameter, parameter, 0.5, -1e-6)
+    assert fake_kernel.calls[0]["aligned"]
+
+
+def test_fused_xielu_rejects_inputs_the_kernel_cannot_take(fake_kernel, monkeypatch):
+    parameter = torch.zeros(1)
+    with pytest.raises(ValueError, match="multiple of 8, but it is 12"):
+        fused_xielu(torch.randn(2, 3, 12), parameter, parameter, 0.5, -1e-6)
+    monkeypatch.setattr(activations, "XIELU_KERNEL_MAX_ELEMENTS", 63)
+    with pytest.raises(ValueError, match="32-bit"):
+        fused_xielu(torch.randn(2, 4, 8), parameter, parameter, 0.5, -1e-6)
+    assert fake_kernel.calls == []
+
+
+def _real_kernel_available():
+    if not torch.cuda.is_available():
+        return False
+    try:
+        activations.xielu_kernel()
+    except ImportError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(
+    not _real_kernel_available(),
+    reason="needs a GPU and the xIELU kernel from requirements/requirements-xielu.txt",
+)
+@pytest.mark.parametrize(
+    ("dtype", "tolerance"),
+    [(torch.float32, 1e-4), (torch.bfloat16, 3e-2), (torch.float16, 1e-2)],
+)
+def test_kernel_matches_pytorch_on_gpu(dtype, tolerance):
+    torch.manual_seed(0)
+    x = torch.randn(16, 4, 256, device="cuda") * 3
+    # the kernel's gradient differs between eps and 0, where it ignores the min
+    x = torch.where(x.abs() < 1e-3, torch.full_like(x, 0.5), x).to(dtype)
+    grad_output = (torch.randn(x.shape, device="cuda") * 0.01).to(dtype)
+    results = []
+    for fused in (True, False):
+        module = XIELU(alpha_p_init=1.3, alpha_n_init=0.9, dtype=dtype, fused=fused)
+        module.cuda()
+        x_in = x.clone().requires_grad_(True)
+        y = module(x_in)
+        y.backward(grad_output)
+        results.append((y, x_in.grad, module.alpha_p.grad, module.alpha_n.grad))
+    for actual, expected in zip(*results):
+        assert actual.dtype == expected.dtype
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
 
 # A whole model on CPU, in processes of their own: TP=2 against TP=1, and checkpoints.
