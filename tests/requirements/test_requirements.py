@@ -17,10 +17,6 @@ class Dependency:
         # Common version specifiers
         specifiers = ["==", ">=", ">", "<=", "<"]
         requirement = requirement.split(" #")[0]
-        # A direct reference, "name @ git+https://...@commit", is pinned by its URL
-        if " @ " in requirement:
-            name, url = requirement.split(" @ ", 1)
-            return cls(name.split("[")[0].lower().strip(), url.strip())
         name = requirement
         version = None
 
@@ -72,7 +68,9 @@ class DependencyValidator:
             with open(file_path, "r") as f:
                 pyproject_data = toml.load(f)
                 return {
-                    name.lower(): self.pyproject_version(version)
+                    name.lower(): str(
+                        version["version"] if isinstance(version, dict) else version
+                    )
                     for name, version in pyproject_data["tool"]["poetry"][
                         "dependencies"
                     ].items()
@@ -82,14 +80,6 @@ class DependencyValidator:
             raise FileNotFoundError(f"pyproject.toml file not found: {file_path}")
         except Exception as e:
             raise ValueError(f"Error parsing pyproject.toml {file_path}: {str(e)}")
-
-    @staticmethod
-    def pyproject_version(version) -> str:
-        """A poetry version: a string, a table with a version, or a git commit,
-        given in the form a requirements file pins it."""
-        if isinstance(version, dict) and "git" in version:
-            return f"git+{version['git']}@{version['rev']}"
-        return str(version["version"] if isinstance(version, dict) else version)
 
     def compare_dependencies(
         self, req_deps: List[Dependency], pyproject_deps: Dict[str, str]

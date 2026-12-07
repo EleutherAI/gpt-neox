@@ -631,21 +631,6 @@ Model Arguments
     xIELU's fixed epsilon: the negative branch uses expm1(min(x, xielu_eps)).
     Only used with `activation: xielu`.
 
-- **xielu_fusion**: bool
-
-    Default = False
-
-    Run xIELU on GPUs with the fused CUDA kernel from https://github.com/nickjbrowning/XIELU
-    (the one Hugging Face's XIELUActivation uses), installed as described under "xIELU Kernel"
-    in the README. It does the activation and its backward pass in one kernel each and keeps
-    only the activation's input for the backward pass. Requires `activation: xielu`.
-
-    The kernel needs the MLP width on each tensor-parallel rank to be a multiple of 8. Its
-    results match the PyTorch implementation to within rounding, not exactly, and for inputs
-    between `xielu_eps` and 0 its gradient ignores the min with `xielu_eps`. It sums the
-    gradients of alpha_p and alpha_n with atomic adds, so they can differ in the last bits
-    from run to run.
-
 - **use_flashattn_swiglu**: bool
 
     Default = False

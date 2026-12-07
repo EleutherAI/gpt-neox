@@ -365,15 +365,9 @@ def _validate_xielu_args(
     xielu_beta,
     moe_num_experts,
     te_layernorm_mlp,
-    xielu_fusion=False,
 ):
     """Validate the xIELU options before model construction."""
     if activation != "xielu":
-        if xielu_fusion:
-            raise ValueError(
-                "`xielu_fusion: true` requires `activation: xielu`, but `activation` "
-                f"is {activation!r}."
-            )
         return
     if xielu_alpha_p_init <= 0:
         raise ValueError(
@@ -1688,7 +1682,9 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
-        unsupported_attention = sorted(set(self.attention_config) - {"global", "flash"})
+        unsupported_attention = sorted(
+            set(self.attention_config) - {"global", "flash"}
+        )
         if unsupported_attention:
             raise ValueError(
                 f"parameterization: {name} supports global and flash attention only. "
@@ -1861,7 +1857,6 @@ class NeoXArgs(*BASE_CLASSES):
             xielu_beta=self.xielu_beta,
             moe_num_experts=self.moe_num_experts,
             te_layernorm_mlp=self.te_layernorm_mlp,
-            xielu_fusion=self.xielu_fusion,
         )
 
         if self.seq_length is not None:

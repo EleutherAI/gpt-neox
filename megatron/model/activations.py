@@ -45,7 +45,6 @@ def get_activation(neox_args):
             eps=neox_args.xielu_eps,
             dtype=neox_args.params_dtype,
             all_reduce_grads=mpu.get_model_parallel_world_size() > 1,
-            fused=neox_args.xielu_fusion,
         )
     elif neox_args.activation == "geglu":
         is_gated = True
@@ -214,70 +213,6 @@ def xielu(x, alpha_p, alpha_n, beta: float, eps: float):
     )
 
 
-XIELU_KERNEL_URL = "https://github.com/nickjbrowning/XIELU"
-_xielu_kernel = None
-
-
-def xielu_kernel():
-    """The fused xIELU CUDA kernel from nickjbrowning/XIELU, the one Hugging Face's
-    XIELUActivation uses, loaded on first use. It is installed separately; see
-    "xIELU Kernel" in the README."""
-    global _xielu_kernel
-    if _xielu_kernel is None:
-        try:
-            import xielu.ops  # noqa: F401 (registers torch.classes.xielu)
-        except (ImportError, OSError) as e:
-            raise ImportError(
-                "`xielu_fusion: true` needs the xIELU CUDA kernel from "
-                f"{XIELU_KERNEL_URL}, which could not be loaded ({e}). Install the "
-                "version pinned in requirements/requirements-xielu.txt as described "
-                'under "xIELU Kernel" in the README, or set `xielu_fusion: false`.'
-            ) from e
-        _xielu_kernel = torch.classes.xielu.XIELU()
-    return _xielu_kernel
-
-
-# The kernel counts elements in 32-bit ints.
-XIELU_KERNEL_MAX_ELEMENTS = 2**31 - 1
-
-
-def fused_xielu(x, alpha_p, alpha_n, beta: float, eps: float):
-    """xIELU through the fused CUDA kernel, forward and backward.
-
-    The kernel reads its input as a contiguous 3-D tensor whose last dimension is a
-    multiple of 8, with parameters of the input's dtype, and only checks some of
-    that, so this checks and arranges all of it.
-    """
-    width = x.shape[-1]
-    if width % 8:
-        raise ValueError(
-            "The xIELU kernel (`xielu_fusion: true`) needs the activation's input "
-            f"width to be a multiple of 8, but it is {width}: the MLP width on each "
-            "tensor-parallel rank. Change the MLP width, or set `xielu_fusion: false`."
-        )
-    if x.numel() > XIELU_KERNEL_MAX_ELEMENTS:
-        raise ValueError(
-            "The xIELU kernel (`xielu_fusion: true`) counts elements in 32-bit "
-            f"integers, so it takes at most {XIELU_KERNEL_MAX_ELEMENTS} of them, but "
-            f"got {x.numel()}. Use a smaller micro batch, more tensor parallelism, "
-            "or `xielu_fusion: false`."
-        )
-    shape = x.shape
-    x = x.contiguous().view(-1, 1, width)
-    if x.data_ptr() % 16:
-        # its vectorized loads need aligned memory
-        x = x.clone()
-    output = xielu_kernel().forward(
-        x,
-        alpha_p.to(x.dtype),
-        alpha_n.to(x.dtype),
-        beta,
-        eps,
-        True,  # with_vector_loads, which the kernel's own module uses by default
-    )
-    return output.view(shape)
-
-
 class XIELU(torch.nn.Module):
     """xIELU activation with learnable `alpha_p` and `alpha_n` (one of each per module).
 
@@ -290,10 +225,6 @@ class XIELU(torch.nn.Module):
     `all_reduce_grads=True` they are summed across the model-parallel group in the
     backward pass, in one all-reduce for both scalars, so every rank steps with the
     full gradient and the copies stay identical.
-
-    With `fused=True`, inputs on a CUDA device go through the fused kernel from
-    nickjbrowning/XIELU (see `xielu_kernel`), which must then be installed. Inputs on
-    other devices use the PyTorch implementation.
     """
 
     def __init__(
@@ -304,7 +235,6 @@ class XIELU(torch.nn.Module):
         eps=-1e-6,
         dtype=None,
         all_reduce_grads=False,
-        fused=False,
     ):
         super().__init__()
         if alpha_p_init <= 0:
@@ -324,10 +254,6 @@ class XIELU(torch.nn.Module):
             _inverse_softplus(alpha_n_init - beta).reshape(1).to(dtype or torch.float)
         )
         mark_weight_decay_group([self.alpha_p, self.alpha_n], "activations")
-        self.fused = fused
-        if fused:
-            # fail while building the model, not in its first forward pass
-            xielu_kernel()
 
     def forward(self, x):
         alpha_p, alpha_n = self.alpha_p, self.alpha_n
@@ -336,9 +262,7 @@ class XIELU(torch.nn.Module):
             alpha_p, alpha_n = mpu.copy_to_model_parallel_region(
                 torch.cat((alpha_p, alpha_n))
             ).split(1)
-        if self.fused and x.is_cuda:
-            return fused_xielu(x, alpha_p, alpha_n, self.beta, self.eps)
         return xielu(x, alpha_p, alpha_n, self.beta, self.eps)
 
     def extra_repr(self):
-        return f"beta={self.beta}, eps={self.eps}, fused={self.fused}"
+        return f"beta={self.beta}, eps={self.eps}"

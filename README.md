@@ -117,17 +117,6 @@ and H100:
 
 
 
-### xIELU Kernel
-
-To run the xIELU activation (`activation: xielu`, used by Apertus) with a fused CUDA kernel, install [XIELU](https://github.com/nickjbrowning/XIELU) by Nick J. Browning and contributors, the kernel Hugging Face Transformers uses for xIELU, at the commit pinned in `./requirements/requirements-xielu.txt`. Then set `xielu_fusion: true` in your configuration. The kernel is built with CMake against the PyTorch already installed and the CUDA toolkit in `$CUDA_HOME`, so install it without build isolation, and with `--no-deps` so that pip leaves your PyTorch alone:
-
-```bash
-pip install "cmake>=3.30"  # the version XIELU asks for, if yours is older
-CUDA_HOME=/usr/local/cuda pip install --no-build-isolation --no-deps -r requirements/requirements-xielu.txt
-```
-
-See `xielu_fusion` in [configs/neox_arguments.md](configs/neox_arguments.md) for what the kernel requires and how its results differ from the PyTorch implementation.
-
 ### Multi-Node Launching
 
 NeoX and Deep(er)Speed support training on multiple different nodes and you have the option of using a variety of different launchers to orchestrate multi-node jobs.
