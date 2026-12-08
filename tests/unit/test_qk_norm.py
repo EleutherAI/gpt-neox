@@ -18,6 +18,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -27,6 +28,7 @@ import torch.nn.functional as F
 
 import megatron.model.transformer as transformer
 from megatron import mpu
+from megatron.checkpointing import check_checkpoint_args, save_ds_checkpoint
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.norms import NonParametricLayernorm, RMSNorm, ScaleNorm, get_norm
 from megatron.model.utils import mark_norms_for_sequence_parallel_grad_sync
@@ -696,6 +698,24 @@ def test_neox_args_defaults_to_pre_rope_and_accepts_post_rope():
 def test_neox_args_rejects_post_rope_across_heads():
     with pytest.raises(ValueError, match="qk_norm_type='per_head'"):
         _neox_args(qk_norm_type="across_heads", qk_norm_separate=True)
+
+
+def test_checkpoint_validates_qk_norm_position(monkeypatch):
+    args = _neox_args(no_save_rng=True)
+    model = Mock()
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    save_ds_checkpoint(1, model, args)
+    saved = model.save_checkpoint.call_args.kwargs["client_state"]["args"]
+    assert saved["qk_norm_position"] == "post_rope"
+    check_checkpoint_args(args, saved)
+
+    pre_rope = _neox_args(qk_norm_position="pre_rope")
+    with pytest.raises(AssertionError, match="qk_norm_position"):
+        check_checkpoint_args(pre_rope, saved)
+
+    # Older checkpoints only validate the fields they recorded.
+    del saved["qk_norm_position"]
+    check_checkpoint_args(pre_rope, saved)
 
 
 # ---------------------------------------------------------------------------

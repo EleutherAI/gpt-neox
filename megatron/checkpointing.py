@@ -185,6 +185,7 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
             "num_attention_heads": neox_args.num_attention_heads,
+            "qk_norm_position": neox_args.qk_norm_position,
             "max_position_embeddings": neox_args.max_position_embeddings,
             "make_vocab_size_divisible_by": neox_args.make_vocab_size_divisible_by,
             "padded_vocab_size": neox_args.padded_vocab_size,
