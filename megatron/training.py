@@ -295,6 +295,14 @@ def pretrain(neox_args):
                 timers=timers,
                 reference_model=reference_model,
             )
+    elif neox_args.eval_tasks:
+        evaluate_eval_tasks_and_print_results(
+            neox_args=neox_args,
+            prefix="the end of training",
+            forward_step_func=forward_step,
+            model=model,
+            iteration=iteration,
+        )
 
     if neox_args.save and iteration != 0:
         save_checkpoint(
@@ -1449,9 +1457,20 @@ def train(
     # to monitor if we've skipped many iterations in a row and trigger an early exit
     overflow_monitor = OverflowMonitor(optimizer)
 
+    # with no validation data, eval tasks still run on the validation schedule
+    do_eval = neox_args.do_valid or bool(neox_args.eval_tasks)
+
     def evaluate_valid(iteration):
         prefix = "iteration {}".format(iteration)
-        if isinstance(valid_data_iterator, dict):
+        if not neox_args.do_valid:
+            evaluate_eval_tasks_and_print_results(
+                neox_args=neox_args,
+                prefix=prefix,
+                forward_step_func=forward_step,
+                model=model,
+                iteration=iteration,
+            )
+        elif isinstance(valid_data_iterator, dict):
             evaluate_named_data_iterators(
                 neox_args=neox_args,
                 prefix=prefix,
@@ -1479,7 +1498,7 @@ def train(
             )
 
     # extra_eval_iters can include 0 to evaluate the untrained model
-    if neox_args.do_valid and iteration == 0 and is_eval_iter(neox_args, iteration):
+    if do_eval and iteration == 0 and is_eval_iter(neox_args, iteration):
         evaluate_valid(iteration)
 
     if neox_args.profile:
@@ -1557,7 +1576,7 @@ def train(
                 lr_scheduler=lr_scheduler,
             )
         # Evaluation
-        if neox_args.do_valid and is_eval_iter(neox_args, iteration):
+        if do_eval and is_eval_iter(neox_args, iteration):
             evaluate_valid(iteration)
 
         if neox_args.exit_interval and iteration % neox_args.exit_interval == 0:
@@ -1653,20 +1672,23 @@ def evaluate(
         )
 
     if neox_args.eval_tasks:
-        from eval_tasks import run_eval_harness
-
-        eval_results.update(
-            run_eval_harness(
-                model,
-                forward_step_fn,
-                neox_args,
-                eval_tasks=neox_args.eval_tasks,
-                limit=neox_args.eval_tasks_limit,
-            ).get("results")
-        )
+        eval_results.update(run_eval_tasks(neox_args, forward_step_fn, model))
     # Move model back to the train mode.
     model.train()
     return eval_results
+
+
+def run_eval_tasks(neox_args, forward_step_fn, model):
+    """Run the configured lm_eval tasks and return their results by task."""
+    from eval_tasks import run_eval_harness
+
+    return run_eval_harness(
+        model,
+        forward_step_fn,
+        neox_args,
+        eval_tasks=neox_args.eval_tasks,
+        limit=neox_args.eval_tasks_limit,
+    ).get("results")
 
 
 def normalize_named_eval_weights(names, weights=None):
@@ -1814,6 +1836,22 @@ def evaluate_and_print_results(
         total_loss_dict=total_loss_dict,
         iteration=iteration,
         chart_name=chart_name,
+    )
+
+
+def evaluate_eval_tasks_and_print_results(
+    neox_args, prefix, forward_step_func, model, iteration
+):
+    """Run only the eval tasks, for when there is no validation data, and dump results on screen.
+
+    Results are logged under the same names as when they run alongside the validation loss.
+    """
+    log_eval_results(
+        neox_args=neox_args,
+        prefix=prefix,
+        total_loss_dict=run_eval_tasks(neox_args, forward_step_func, model),
+        iteration=iteration,
+        chart_name="validation",
     )
 
 

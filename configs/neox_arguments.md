@@ -1200,6 +1200,9 @@ Text Generation arguments
 
     Tasks to evaluate on using lm_eval_harness
 
+    During training, they run on the eval_interval and extra_eval_iters schedule,
+    even with no validation data, and again at the end of training.
+
     NOTE: Requires internet connection
 
 - **eval_tasks_limit**: int
@@ -1694,13 +1697,13 @@ Training Arguments
 
     Default = 1000
 
-    Interval between running evaluation on validation set.
+    Interval between running evaluation on validation set and eval_tasks.
 
 - **extra_eval_iters**: list
 
     Default = None
 
-    Additional iterations when evaluation should run on the validation set.
+    Additional iterations when evaluation should run on the validation set and eval_tasks.
     Include iteration 0 to evaluate before training starts.
     Must be a list of ints or `None`.
 
