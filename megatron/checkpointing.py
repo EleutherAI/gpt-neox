@@ -17,6 +17,7 @@
 
 """Input/output checkpointing."""
 
+import errno
 import json
 import math
 import os
@@ -177,8 +178,46 @@ def delete_old_checkpoints(save_dir, n_to_keep):
                     pass
 
 
+def _validate_no_save_optim(model, checkpoint_dir):
+    if model.zero_nvme_offload_optimizer():
+        raise ValueError(
+            "no_save_optim is not supported with ZeRO NVMe optimizer offload."
+        )
+    if model.zero_optimization_partition_weights():
+        raise ValueError(
+            "ZeRO-3 stores model weights in optimizer shards. "
+            "Set no_save_optim=False to save a loadable checkpoint."
+        )
+
+    # Check once per node. A conflict or a failed directory scan must stop every rank.
+    scan_errno = 0
+    if model.local_rank == 0:
+        try:
+            with os.scandir(checkpoint_dir) as entries:
+                if any(entry.name.endswith("_optim_states.pt") for entry in entries):
+                    scan_errno = errno.EEXIST
+        except FileNotFoundError:
+            pass  # A fresh tag has no shards.
+        except OSError as exc:
+            scan_errno = exc.errno or errno.EIO
+    if model.world_size > 1:
+        status = torch.tensor(scan_errno, device=model.device)
+        torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MAX)
+        scan_errno = status.item()
+    if scan_errno == errno.EEXIST:
+        raise FileExistsError(
+            f"Checkpoint {checkpoint_dir} already contains optimizer shards. "
+            "Choose a new save directory or iteration when using no_save_optim."
+        )
+    if scan_errno:
+        raise OSError(
+            scan_errno, "Could not check for existing optimizer shards", checkpoint_dir
+        )
+
+
 def save_ds_checkpoint(iteration, model, neox_args):
     """Save a model checkpoint."""
+    tag = get_checkpoint_tag(iteration)
     sd = {
         "iteration": iteration,
         "args": {
@@ -192,6 +231,14 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "model_parallel_size": neox_args.model_parallel_size,
         },
     }
+    # optimizer and lr scheduler states.
+    if neox_args.no_save_optim:
+        _validate_no_save_optim(model, Path(neox_args.save) / tag)
+        # DeepSpeed fills in these keys of the model states file itself and then
+        # applies client_state on top, so None keeps the states out of it.
+        sd["optimizer"] = None
+        sd["lr_scheduler"] = None
+
     # rng states.
     if not neox_args.no_save_rng:
         sd["random_rng_state"] = random.getstate()
@@ -200,23 +247,9 @@ def save_ds_checkpoint(iteration, model, neox_args):
         sd["cuda_rng_state"] = torch.cuda.get_rng_state()
         sd["rng_tracker_states"] = mpu.get_cuda_rng_tracker().get_states()
 
-    # optimizer and lr scheduler states.
-    if neox_args.no_save_optim:
-        if model.zero_nvme_offload_optimizer():
-            raise ValueError(
-                "no_save_optim is not supported with ZeRO NVMe optimizer offload."
-            )
-        # DeepSpeed fills in these keys of the model states file itself and then
-        # applies client_state on top, so None keeps the states out of it.
-        sd["optimizer"] = None
-        sd["lr_scheduler"] = None
-
     if neox_args.checkpoint_validation_with_forward_pass:
         logits = do_forward_pass(neox_args=neox_args, model=model)
         sd["checkpoint_validation_logits"] = logits
-
-    # checkpoint folder name
-    tag = get_checkpoint_tag(iteration)
 
     # save checkpoint
     # ZeRO and bf16 optimizers write their states (fp32 master weights included)

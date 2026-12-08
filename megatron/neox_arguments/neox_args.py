@@ -1414,7 +1414,11 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     no_save_optim: bool = False
     """
     Do not save optimizer or lr scheduler states in checkpoints. With fp16 or bf16 this also leaves out the fp32 master weights.
-    Load such checkpoints with `no_load_optim` or `finetune`.
+    ZeRO-3 requires optimizer shards to restore model weights. Keep this flag disabled with ZeRO-3.
+    A model-only save requires a checkpoint tag free of existing optimizer shards.
+    For inference at the saved iteration, set `no_load_optim: true`.
+    To train from these weights, set `finetune: true` and leave `no_load_optim: false`.
+    Training starts at iteration 0 with the configured optimizer and a fresh learning-rate schedule.
     """
 
     no_save_rng: bool = False
@@ -1424,7 +1428,9 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     no_load_optim: bool = False
     """
-    Do not load optimizer when loading checkpoint.
+    Skip restoring the optimizer and learning-rate scheduler for inference. NeoX uses a dummy SGD
+    optimizer with at most one trainable parameter tensor per rank and keeps the saved iteration.
+    To train from checkpoint weights, use `finetune: true` and leave this flag disabled.
     """
 
     no_load_rng: bool = False
@@ -1434,7 +1440,8 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     finetune: bool = False
     """
-    Load model for finetuning. Do not load optimizer or rng state from checkpoint and set iteration to 0. Assumed when loading a release checkpoint.
+    Load checkpoint weights and start training at iteration 0. Optimizer, learning-rate scheduler,
+    and RNG states start fresh. Leave `no_load_optim: false` to use the configured optimizer.
     """
 
     batch_size: int = None
@@ -1542,8 +1549,8 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Parameters marked `_no_weight_decay` in code, such as Mamba's `A_log` and `D`,
     are always exempt.
 
-    Changing the list changes the optimizer's parameter groups, so a run that resumes
-    from a checkpoint saved with a different list needs `no_load_optim: true`.
+    Changing the list can change the optimizer's parameter groups. To train from a checkpoint
+    with different groups, set `finetune: true` and leave `no_load_optim: false`.
     """
 
     checkpoint_activations: bool = False
