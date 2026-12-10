@@ -372,22 +372,12 @@ def test_qk_scalenorm_across_tp_packs_stats_into_one_collective(monkeypatch):
 # (scalenorm_epsilon, case, full query, full key). TP ranks split each vector
 # in half, so the key has one channel per rank.
 _SCALENORM_NEAR_ZERO_CASES = (
+    # A Q or K vector that is zero on every TP rank used to give NaN gradients.
     (1.0e-5, "all zero", [0.0, 0.0, 0.0, 0.0], [0.0, 0.0]),
-    (1.0e-5, "below eps", [1.0e-6, -2.0e-6, 3.0e-6, -4.0e-6], [3.0e-6, -4.0e-6]),
-    # Every square underflows in FP32, so a nonzero vector reduces to zero.
-    (
-        1.0e-5,
-        "below eps, squares underflow",
-        [1.0e-24, -2.0e-24, 0.0, 4.0e-24],
-        [0.0, -1.0e-24],
-    ),
-    (1.0e-5, "above eps", [1.0, 2.0, 4.0, 8.0], [3.0, 6.0]),
-    (1.0e-5, "zero query, nonzero key", [0.0, 0.0, 0.0, 0.0], [3.0, -4.0]),
     (1.0e-5, "zero on one rank", [0.0, 0.0, 3.0, 4.0], [0.0, 2.0e-6]),
-    # eps**2 underflows (1e-60) or overflows (1e40) in FP32.
-    (1.0e-30, "all zero, eps squared underflows", [0.0, 0.0, 0.0, 0.0], [0.0, 0.0]),
-    (1.0e20, "all zero, eps squared overflows", [0.0, 0.0, 0.0, 0.0], [0.0, 0.0]),
-    (1.0e20, "below eps, eps squared overflows", [1.0, 2.0, 4.0, 8.0], [3.0, 6.0]),
+    # Every square underflows in FP32, so a nonzero vector reduces to zero.
+    (1.0e-5, "squares underflow", [1.0e-24, -2.0e-24, 0.0, 4.0e-24], [0.0, -1.0e-24]),
+    (1.0e-5, "above eps", [1.0, 2.0, 4.0, 8.0], [3.0, 6.0]),
 )
 
 

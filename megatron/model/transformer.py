@@ -127,15 +127,8 @@ def _configure_qk_norm_tp_grads(
 
 
 def _clamped_l2_norm_from_sum_of_squares(sum_of_squares, eps):
-    """Return ``max(sqrt(sum_of_squares), eps)`` with a finite gradient at zero.
-
-    The square root's derivative is infinite at zero, and the clamp's zero
-    gradient times infinity is NaN. Taking the square root of a finite
-    positive stand-in where the sum is zero, then restoring the zero norm,
-    gives a zero gradient there instead, as ``torch.norm`` does. Clamping after
-    the square root keeps ``eps`` in norm units: ``eps**2`` can underflow or
-    overflow in FP32.
-    """
+    """Return ``max(sqrt(sum_of_squares), eps)`` with a zero gradient where the sum
+    is zero, as ``torch.norm`` has, instead of the NaN from sqrt's infinite slope."""
     is_zero = sum_of_squares == 0
     safe_sum_of_squares = torch.where(
         is_zero, torch.ones_like(sum_of_squares), sum_of_squares
