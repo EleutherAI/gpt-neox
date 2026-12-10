@@ -15,6 +15,7 @@
 import math
 import os
 import sys
+import zipfile
 
 import yaml
 import argparse
@@ -282,6 +283,20 @@ def get_key(loaded_config, key, default=None):
             return default
 
 
+def _check_hf_attention_scale(scale, neox_config, architecture, source):
+    if scale is None:
+        return
+    head_dim = get_key(neox_config, "hidden-size") / get_key(
+        neox_config, "num-attention-heads"
+    )
+    if not math.isclose(scale, head_dim**-0.5, rel_tol=1e-6):
+        raise NotImplementedError(
+            f"{source} attention_softmax_scale={scale} cannot be exported to "
+            f"'{architecture}': its HF attention always scales scores by "
+            f"1 / sqrt(head_dim) = {head_dim**-0.5:.6g}."
+        )
+
+
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
     """take in a loaded yaml from NeoX and assign relevant values to HF config.
     Returns: GPTNeoXConfig() object
@@ -302,17 +317,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "setting for the Q/K/V and attention output projections."
         )
 
-    softmax_scale = get_key(neox_config, "attention_softmax_scale")
-    if softmax_scale is not None:
-        head_dim = get_key(neox_config, "hidden-size") / get_key(
-            neox_config, "num-attention-heads"
-        )
-        if not math.isclose(softmax_scale, head_dim**-0.5, rel_tol=1e-6):
-            raise NotImplementedError(
-                f"attention_softmax_scale={softmax_scale} cannot be exported to "
-                f"'{architecture}': its HF attention always scales scores by "
-                f"1 / sqrt(head_dim) = {head_dim**-0.5:.6g}."
-            )
+    _check_hf_attention_scale(
+        get_key(neox_config, "attention_softmax_scale"),
+        neox_config,
+        architecture,
+        "Config",
+    )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -552,6 +562,23 @@ def convert(
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
+    # Both sequential and pipeline saves put shared client state in this file.
+    # Read just the metadata before allocating the HF model or loading its weights.
+    rank_file = os.path.join(input_checkpoint_path, "mp_rank_00_model_states.pt")
+    if os.path.isfile(rank_file):
+        checkpoint_args = torch.load(
+            rank_file,
+            map_location="meta",
+            mmap=zipfile.is_zipfile(rank_file),
+            weights_only=False,
+        ).get("args", {})
+        if isinstance(checkpoint_args, dict):
+            _check_hf_attention_scale(
+                checkpoint_args.get("attention_softmax_scale"),
+                loaded_config,
+                architecture,
+                "Checkpoint",
+            )
 
     if not is_rm:
         hf_model = AutoModelForCausalLM.from_config(hf_config)
