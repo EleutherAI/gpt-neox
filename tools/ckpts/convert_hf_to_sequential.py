@@ -107,11 +107,9 @@ def convert_hf_to_sequential(hf_model, seq_state_dict):
 
     # output embedding / LM head
     layer_seq += 1
-    lm_head = hf_model.embed_out.state_dict()
-    seq_state_dict[f"sequential.{layer_seq}.final_linear.weight"] = lm_head["weight"]
-    if "bias" in lm_head:
-        # needs use_bias_in_output_layer=True in the NeoX config
-        seq_state_dict[f"sequential.{layer_seq}.final_linear.bias"] = lm_head["bias"]
+    seq_state_dict[
+        f"sequential.{layer_seq}.final_linear.weight"
+    ] = hf_model.embed_out.state_dict()["weight"]
 
 
 def shard_sequential_mp(num_mp_ranks, sequential, split_bias=True):
@@ -154,14 +152,12 @@ def shard_sequential_mp(num_mp_ranks, sequential, split_bias=True):
                 ranks[x][k] = v
         else:
             if len(v.shape) == 1:
-                # Column-parallel biases (including final_linear.bias), split and
-                # zero-padded along dim 0 the same way as their weights below
                 size_per_rank = v.shape[0] / num_mp_ranks
                 if size_per_rank % 128 != 0.0:
                     padded_size = (128 - (size_per_rank % 128)) + size_per_rank
-                    size_diff = int((padded_size * num_mp_ranks) - v.shape[0])
-                    zero_pad = v.new_zeros(size_diff)
-                    v = torch.cat([v, zero_pad], dim=0)
+                    size_diff = int((padded_size * 4) - v.shape[max_])
+                    zero_pad = torch.zeros((size_diff))
+                    v = torch.cat([v, zero_pad], dim=max_)
                 else:
                     padded_size = size_per_rank
 
@@ -298,10 +294,6 @@ def shard_pp(sequential, mp_rank, num_layers):
             f"sequential.{num_layers+4}.final_linear.weight"
         ]
     }
-    if f"sequential.{num_layers+4}.final_linear.bias" in sequential:
-        layers_seq[f"layer_{num_layers+4:02}" + suffix][
-            "final_linear.bias"
-        ] = sequential[f"sequential.{num_layers+4}.final_linear.bias"]
 
     for layer in range(2, num_layers + 2):
         layer_keys = [x for x in sequential if ".{}.".format(layer) in x]
@@ -585,21 +577,14 @@ if __name__ == "__main__":
         )
         # does not change the weights, but is needed to align logits
         config.update({"hidden_act": "gelu_fast"})
-        hf_model, loading_info = GPTNeoXForCausalLM.from_pretrained(
+        hf_model = GPTNeoXForCausalLM.from_pretrained(
             f"EleutherAI/{args.hf_model_name}",
             revision=f"step{args.revision}",
             config=config,
-            output_loading_info=True,
             cache_dir=os.path.join(
                 args.cache_dir, f"{args.hf_model_name}/step{args.revision}"
             ),
-        )
-        if "embed_out.bias" in loading_info["unexpected_keys"]:
-            raise ValueError(
-                "The checkpoint contains embed_out.bias, which GPTNeoXForCausalLM "
-                "cannot load. Converting it would discard the output layer bias."
-            )
-        hf_model = hf_model.half()
+        ).half()
         print("==========================================")
         print("Loaded Hugging Face model successfully!")
         print("==========================================")

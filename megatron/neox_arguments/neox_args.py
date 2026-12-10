@@ -540,13 +540,10 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     use_bias_in_output_layer: bool = False
     """
-    If true, the output layer (LM head) has a bias term, as in Phi-1, Phi-1.5, Phi-2,
-    GPT-J and CodeGen. Like the LM head weight, the bias is split over the vocab across
-    tensor-parallel ranks, and it starts at zero. Requires no_weight_tying=True. It does not
-    apply to the reward model head (train_impl="rm").
-    Under mup and completep the bias is added after the LM head's input is scaled down,
-    so it has no width multiplier and keeps the base learning rate, as muP treats biases
-    (and as MuReadout in the mup library does).
+    If true, the output layer (LM head) has a bias, as in Phi-1, Phi-1.5, Phi-2, GPT-J and CodeGen.
+    The bias starts at zero and is split over the vocab across tensor-parallel ranks, like the
+    LM head weight. Requires no_weight_tying=True, and does not apply to the reward model head.
+    Under mup and completep the bias is not scaled with width.
     """
 
     soft_prompt_tuning: dict = None

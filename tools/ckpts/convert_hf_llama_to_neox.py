@@ -5,19 +5,7 @@ import os
 import tqdm
 
 
-def convert_model(hf_state_dict, hf_config, tp_ranks, *, unexpected_keys=()):
-    if hf_config.tie_word_embeddings and (
-        "lm_head.bias" in hf_state_dict or "lm_head.bias" in unexpected_keys
-    ):
-        raise ValueError(
-            "Cannot convert lm_head.bias with tie_word_embeddings=True. "
-            "A NeoX output layer bias requires no_weight_tying=True."
-        )
-    if "lm_head.bias" in unexpected_keys:
-        raise ValueError(
-            "The Hugging Face model did not load lm_head.bias from the checkpoint. "
-            "Converting it would discard the output layer bias."
-        )
+def convert_model(hf_state_dict, hf_config, tp_ranks):
     conv_state_dicts = [{} for _ in range(tp_ranks)]
     # get embeddings...
     for i, chunk in enumerate(
@@ -37,7 +25,7 @@ def convert_model(hf_state_dict, hf_config, tp_ranks, *, unexpected_keys=()):
     num_q_heads = hf_config.num_attention_heads
     head_dim = hf_config.hidden_size // num_q_heads
     # do layers...
-    for layer_num in tqdm.tqdm(range(hf_config.num_hidden_layers)):
+    for layer_num in tqdm.tqdm(range(model.model.config.num_hidden_layers)):
         # --- attention ---
         # Output first since it's a simple row parallel...
         for i, chunk in enumerate(
@@ -159,7 +147,7 @@ def convert_model(hf_state_dict, hf_config, tp_ranks, *, unexpected_keys=()):
             )
 
     # Get final ln/linear....
-    index = hf_config.num_hidden_layers + 3
+    index = model.model.config.num_hidden_layers + 3
     for i in range(tp_ranks):
         conv_state_dicts[i][f"sequential.{index}.norm.scale"] = (
             hf_state_dict["model.norm.weight"].clone().detach()
@@ -181,21 +169,6 @@ def convert_model(hf_state_dict, hf_config, tp_ranks, *, unexpected_keys=()):
         f"sequential.{index}.final_linear.weight",
         conv_state_dicts[0][f"sequential.{index}.final_linear.weight"].shape,
     )
-    # An LM head bias (load with use_bias_in_output_layer=True) is split over the
-    # vocab like the weight
-    if "lm_head.bias" in hf_state_dict:
-        for i, chunk in enumerate(
-            torch.chunk(hf_state_dict["lm_head.bias"], tp_ranks, dim=0)
-        ):
-            conv_state_dicts[i][
-                f"sequential.{index}.final_linear.bias"
-            ] = chunk.clone().detach()
-        print(
-            "lm_head.bias",
-            hf_state_dict["lm_head.bias"].shape,
-            f"sequential.{index}.final_linear.bias",
-            conv_state_dicts[0][f"sequential.{index}.final_linear.bias"].shape,
-        )
     return conv_state_dicts
 
 
@@ -213,24 +186,21 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     assert args.pp == 0, "Pipeline parallelism not supported yet"
-    model, loading_info = AutoModelForCausalLM.from_pretrained(
-        args.model, torch_dtype="auto", output_loading_info=True
+    tokenizer = AutoTokenizer.from_pretrained(args.model).save_pretrained(
+        args.model_path + "/tokenizer"
     )
+    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype="auto")
     state_dict = model.state_dict()
     for key in state_dict.keys():
         print(key, state_dict[key].shape)
-    tp_state_dicts = convert_model(
-        state_dict,
-        model.config,
-        args.tp,
-        unexpected_keys=loading_info["unexpected_keys"],
-    )
-    AutoTokenizer.from_pretrained(args.model).save_pretrained(
-        args.model_path + "/tokenizer"
-    )
     os.makedirs(args.model_path, exist_ok=True)
     # Setup model directory...
     os.makedirs(f"{args.model_path}/0", exist_ok=True)
+    # Save the latest file so neox can figure out where to grab the weights...
+    with open(f"{args.model_path}/latest", "w") as f:
+        f.write("0")
+    # Convert the model...
+    tp_state_dicts = convert_model(state_dict, model.model.config, args.tp)
     for i in range(args.tp):
         torch.save(
             {
@@ -244,5 +214,3 @@ if __name__ == "__main__":
             },
             f"{args.model_path}/0/mp_rank_{i:02d}_model_states.pt",
         )
-    with open(f"{args.model_path}/latest", "w") as f:
-        f.write("0")
