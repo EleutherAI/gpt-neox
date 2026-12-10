@@ -136,6 +136,7 @@ def test_te_packed_attention_matches_per_document(rotary_dim, num_gqa_groups, bi
         bias=bias,
         return_bias=bias,
     )
+    attention.use_cache = False
     attention.rope_emb = (
         rotary_dim
         and RotaryEmbedding(

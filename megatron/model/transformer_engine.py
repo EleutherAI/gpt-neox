@@ -422,6 +422,7 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
         self.init_method = init_method
         self.output_layer_init_method = output_layer_init_method
         self.layer_number = layer_number + 1
+        self.use_cache = use_cache
 
         world_size = get_model_parallel_world_size()
         self.world_size = world_size
@@ -512,6 +513,34 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
             )
             self.rope_emb = self.rotary_embeddings.get_emb()
 
+    def _kv_cache_params(self, hidden_states, layer_past):
+        """
+        Wraps NeoX's KV cache ([2, sk, b, kv_heads, hn], keys then values) in TE's
+        InferenceParams. TE appends this call's rotated keys and values to the cache,
+        applies rotary at the cache offset and aligns the causal mask to the bottom
+        right, so new queries attend to every cached position.
+        """
+        seq_len, batch_size = hidden_states.shape[:2]
+        has_past = layer_past is not None and layer_past.numel() > 0
+        past_len = layer_past.size(1) if has_past else 0
+        cache = torch.empty(
+            2,
+            past_len + seq_len,
+            batch_size,
+            self.num_gqa_groups_per_partition,
+            self.hidden_size_per_attention_head,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        if past_len:
+            cache[:, :past_len] = layer_past
+        params = te.pytorch.InferenceParams(
+            max_batch_size=batch_size, max_sequence_length=past_len + seq_len
+        )
+        params.sequence_len_offset = past_len
+        params.key_value_memory_dict[self.layer_number] = (cache[0], cache[1])
+        return params, cache
+
     def forward(
         self,
         hidden_states,
@@ -525,10 +554,15 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
         **kwargs,
     ):
         if cu_seqlens is None:
+            if self.use_cache:
+                kwargs["inference_params"], presents = self._kv_cache_params(
+                    hidden_states, layer_past
+                )
             result = super(TEMultiheadAttention, self).forward(
                 hidden_states, attention_mask, rotary_pos_emb=self.rope_emb, **kwargs
             )
         else:
+            assert not self.use_cache, "packed sequences do not support use_cache"
             cu_seqlens = cu_seqlens[: int(num_documents.item()) + 1]
             max_seqlen = int(max_seqlen.item())
             self.qkv_format = "thd"
@@ -551,6 +585,8 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
         if cu_seqlens is not None:
             # THD output is [T, H]; restore the singleton batch dimension.
             output = output.unsqueeze(1)
+        if self.use_cache:
+            output = [output, presents]
         return output, bias
 
 
