@@ -275,7 +275,16 @@ Mixture of Expert (MoE) Arguments
 
     Default = 1
 
-    Have one MoE layer every expert_interval layers
+    Have one MoE layer every expert_interval layers. Ignored when moe_layer_indices is set.
+
+- **moe_layer_indices**: list
+
+    Default = None
+
+    Zero-based global decoder layer indices (0 to num_layers - 1) that use an MoE block instead of a dense MLP,
+    e.g. [1, 3, 5]. Overrides moe_expert_interval when set. If None, moe_expert_interval decides which layers use MoE.
+    Each index must be unique and point to a transformer layer (not a gmlp, amlp, rwkv or mamba layer).
+    Ignored when moe_num_experts is 1.
 
 - **moe_top_k**: int
 
@@ -543,17 +552,25 @@ Model Arguments
 
     Pad the vocab size to be divisible by this value. This is added for computational efficiency reasons.
 
-- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu']
+- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu']
 
     Default = gelu
 
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu"]
+    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu"]
+
+    "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
 
 - **use_flashattn_swiglu**: bool
 
     Default = False
 
     Use flash attention's version of swiglu
+
+- **gegelu_limit**: float
+
+    Default = None
+
+    Clamping bound for activation="gegelu" (Phi-3-small uses 20). The gate half is clamped to at most gegelu_limit and the linear half to [-gegelu_limit, gegelu_limit]; infinite values are left unclamped. None (the default) disables clamping. Must be positive, and can only be set with activation="gegelu".
 
 - **scaled_upper_triang_masked_softmax_fusion**: bool
 
@@ -974,12 +991,6 @@ Misc. Arguments
     Default = False
 
     If set to True, initialize_megatron() skips DDP initialization and returns function to complete it instead. Also turns on use-cpu-initialization flag. This is for external DDP manager.
-
-- **short_seq_prob**: float
-
-    Default = 0.1
-
-    Probability of producing a short sequence.
 
 - **eod_mask_loss**: bool
 

@@ -190,6 +190,7 @@ DEPRECATED_ARGS = {
     "base_shapes_file": None,
     "mup_width_scale": None,
     "mup_init_scale": None,
+    "short_seq_prob": None,
 }
 
 REMOVED_ATTENTION_TYPES = (
@@ -1694,6 +1695,26 @@ class NeoXArgs(*BASE_CLASSES):
             moe_num_experts=self.moe_num_experts,
         )
 
+        if self.moe_num_experts > 1 and self.moe_layer_indices is not None:
+            indices = self.moe_layer_indices
+            # gmlp, amlp, rwkv and mamba layers have no MLP to replace
+            valid = (
+                len(indices) > 0
+                and len(set(indices)) == len(indices)
+                and all(
+                    type(i) is int
+                    and 0 <= i < self.num_layers
+                    and self.attention_config[i]
+                    not in ("gmlp", "amlp", "rwkv", "mamba")
+                    for i in indices
+                )
+            )
+            if not valid:
+                raise ValueError(
+                    "moe_layer_indices must list distinct transformer layers, from 0 to "
+                    f"{self.num_layers - 1}; got {indices}"
+                )
+
         if self.seq_length is not None:
             if not (self.max_position_embeddings >= self.seq_length):
                 error_message = (
@@ -1857,6 +1878,22 @@ class NeoXArgs(*BASE_CLASSES):
                 "Set bias_gelu_fusion=False to use GELU without an MLP bias."
             )
 
+        if self.gegelu_limit is not None:
+            if self.activation != "gegelu":
+                raise ValueError(
+                    "gegelu_limit is only used by activation='gegelu', but "
+                    f"activation is {self.activation!r}."
+                )
+            if self.gegelu_limit <= 0:
+                raise ValueError(
+                    f"gegelu_limit must be positive, got {self.gegelu_limit}."
+                )
+        if self.activation == "gegelu" and self.moe_num_experts > 1:
+            raise ValueError(
+                "activation='gegelu' is not supported with MoE: the expert MLPs "
+                "apply the activation without its gating and clamping."
+            )
+
         norms = {self.norm}
         if self.use_qk_norm:
             norms.add(self.qk_norm or self.norm)
@@ -1883,13 +1920,15 @@ class NeoXArgs(*BASE_CLASSES):
 
             actual_type = type(actual_value)
             if actual_type != field_def.type:
+                # plain types such as bool or int have no __origin__; only typing generics do
+                type_origin = getattr(field_def.type, "__origin__", None)
                 if (
                     actual_type == int and field_def.type == float
                 ):  # floats should be able to be configured as ints
                     continue
 
                 # for typing.Literal (i.e a list of choices) - checks that actual value is in accepted values
-                elif field_def.type.__origin__ == Literal:
+                elif type_origin == Literal:
                     accepted_values = field_def.type.__args__
                     if actual_value in accepted_values:
                         continue
@@ -1907,7 +1946,7 @@ class NeoXArgs(*BASE_CLASSES):
                         + f"{field_name}: '{actual_value}' Not in accepted values: '{accepted_values}'"
                     )
                     return False
-                elif field_def.type.__origin__ == Union:
+                elif type_origin == Union:
                     accepted_types = field_def.type.__args__
                     if actual_type in accepted_types:
                         continue
