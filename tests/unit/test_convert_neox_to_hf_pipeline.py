@@ -31,9 +31,12 @@ def save_layer(path, layer_idx, state_dict):
 
 
 @pytest.mark.parametrize("num_layers", [1, 2])
-def test_convert_pipeline_checkpoint(tmp_path, num_layers):
+@pytest.mark.parametrize("saved_args", [None, {"attention_softmax_scale": 0.5}])
+def test_convert_pipeline_checkpoint(tmp_path, num_layers, saved_args):
     ckpt_dir = tmp_path / "ckpt"
     ckpt_dir.mkdir()
+    if saved_args is not None:
+        torch.save({"args": saved_args}, ckpt_dir / "mp_rank_00_model_states.pt")
 
     # Pipeline layout: embedding at 0, transformer blocks from 2, final norm after them.
     embedding = torch.randn(VOCAB, HIDDEN)

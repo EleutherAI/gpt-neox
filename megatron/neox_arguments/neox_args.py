@@ -409,6 +409,15 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Scale Q * K^T by 1 / layer-number. If this flag is set, then it will automatically set attention-softmax-in-fp32 to true
     """
 
+    attention_softmax_scale: float = None
+    """
+    Factor that multiplies Q * K^T before the attention softmax, in place of the default
+    1 / sqrt(head_dim). Must be greater than zero. Gemma 2 and Gemma 3 use
+    query_pre_attn_scalar ** -0.5 (1/12 for Gemma 2 27B), and Gemma 4 uses 1.0. Applies to
+    global, flash and Transformer Engine attention, but not to the tiny attention in gMLP and
+    aMLP layers. Not supported with mup or completep, which set their own 1 / head_dim scale.
+    """
+
     use_cpu_initialization: bool = False
     """
     If set, affine parallel weights initialization uses CPU

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import base64
+import math
 import os
 from pathlib import Path
 import yaml
@@ -352,6 +353,23 @@ def _validate_weight_decay_args(
         raise ValueError(
             "`weight_decay_exclude: ['router']` requires a mixture-of-experts "
             "model (`moe_num_experts` > 1)."
+        )
+
+
+def _validate_attention_softmax_scale(attention_softmax_scale, parameterization):
+    """Validate the attention score scale before model construction."""
+    if attention_softmax_scale is None:
+        return
+    if not math.isfinite(attention_softmax_scale) or attention_softmax_scale <= 0:
+        raise ValueError(
+            "`attention_softmax_scale` must be a finite number greater than zero, "
+            f"but got {attention_softmax_scale}."
+        )
+    if parameterization != "sp":
+        raise ValueError(
+            "`attention_softmax_scale` is not supported with "
+            f"`parameterization: {parameterization}`, which sets its own "
+            "1 / head_dim attention scale (tune it with `mup_attn_temp`)."
         )
 
 
@@ -1647,6 +1665,11 @@ class NeoXArgs(*BASE_CLASSES):
                 logging.error(error_message)
                 raise ValueError(error_message)
                 return False
+
+        _validate_attention_softmax_scale(
+            attention_softmax_scale=self.attention_softmax_scale,
+            parameterization=self.parameterization,
+        )
 
         if self.parameterization != "sp":
             self._validate_parameterization()

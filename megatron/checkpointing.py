@@ -49,12 +49,30 @@ from pathlib import Path
 from pprint import pformat
 
 
+def _checkpoint_attention_softmax_scale(neox_args):
+    scale = neox_args.attention_softmax_scale
+    if neox_args.parameterization == "sp":
+        default = (neox_args.hidden_size / neox_args.num_attention_heads) ** -0.5
+        # Allow for roundoff when the caller spells the default as 1 / sqrt(head_dim).
+        if scale is None or math.isclose(scale, default, rel_tol=1e-15):
+            return default
+    return scale
+
+
 def check_checkpoint_args(neox_args, checkpoint_args):
     """Ensure fixed arguments for a model are the same for the input
     arguments and the one retrieved from checkpoint."""
 
     assert isinstance(checkpoint_args, dict), "args stored in checkpoint is a dict"
     for checkpoint_arg_name, checkpoint_arg_value in checkpoint_args.items():
+        if checkpoint_arg_name == "attention_softmax_scale":
+            scale = _checkpoint_attention_softmax_scale(neox_args)
+            if scale != checkpoint_arg_value:
+                raise ValueError(
+                    "attention_softmax_scale mismatch: checkpoint scale is "
+                    f"{checkpoint_arg_value}, requested scale is {scale}."
+                )
+            continue
         args_value = getattr(neox_args, checkpoint_arg_name)
         error_message = "{} value from checkpoint ({}) is not equal to the currently set argument value ({}).".format(
             checkpoint_arg_name, checkpoint_arg_value, args_value
@@ -185,6 +203,7 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
             "num_attention_heads": neox_args.num_attention_heads,
+            "attention_softmax_scale": _checkpoint_attention_softmax_scale(neox_args),
             "max_position_embeddings": neox_args.max_position_embeddings,
             "make_vocab_size_divisible_by": neox_args.make_vocab_size_divisible_by,
             "padded_vocab_size": neox_args.padded_vocab_size,
