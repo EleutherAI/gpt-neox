@@ -22,7 +22,6 @@ from abc import abstractmethod
 
 from tokenizers import Tokenizer
 from transformers import GPT2Tokenizer, GPT2TokenizerFast
-import numpy as np
 import sentencepiece as spm
 from typing import List, Union
 
@@ -166,22 +165,22 @@ class _GPT2BPETokenizer(AbstractTokenizer):
         name = "GPT2 BPE"
         super().__init__(name)
 
-        self.tokenizer = GPT2Tokenizer(
-            vocab_file, merge_file, errors="replace", special_tokens=[], max_len=None
-        )
-        self.eod_id = self.tokenizer.encoder["<|endoftext|>"]
+        self.tokenizer = GPT2Tokenizer(vocab_file, merge_file, errors="replace")
+        self.encoder = self.tokenizer.get_vocab()
+        self.decoder = {idx: token for token, idx in self.encoder.items()}
+        self.eod_id = self.encoder["<|endoftext|>"]
 
     @property
     def vocab_size(self):
-        return len(self.tokenizer.encoder)
+        return len(self.encoder)
 
     @property
     def vocab(self):
-        return self.tokenizer.encoder
+        return self.encoder
 
     @property
     def inv_vocab(self):
-        return self.tokenizer.decoder
+        return self.decoder
 
     def tokenize(self, text):
         return self.tokenizer.encode(text)
@@ -349,7 +348,7 @@ class CharLevelTokenizer(AbstractTokenizer):
         return str(chr(self.clamp(token)))
 
     def tokenize(self, text: str):
-        return list(np.fromstring(text, dtype=np.uint8))
+        return list(text.encode("utf-8"))
 
     def tokenize_batch(self, text_batch: Union[List[str], str]):
         if isinstance(text_batch, list):
