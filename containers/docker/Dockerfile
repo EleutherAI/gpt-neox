@@ -103,7 +103,9 @@ RUN python -m pip install --no-cache-dir --no-build-isolation \
         -r /requirements/requirements.txt \
         -r /requirements/requirements-onebitadam.txt \
         -r /requirements/requirements-wandb.txt \
-        gpustat 'ml-dtypes==0.5.4' 'contourpy==1.3.3' 'googleapis-common-protos==1.72.0' && \
+        'ml-dtypes==0.5.4' 'contourpy==1.3.3' 'googleapis-common-protos==1.72.0' && \
+    # gpustat ships only as source, and its build needs setuptools-scm.
+    python -m pip install --no-cache-dir gpustat && \
     python -m pip check
 
 COPY megatron/fused_kernels/ /megatron/fused_kernels
