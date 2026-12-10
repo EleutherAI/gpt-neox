@@ -1857,6 +1857,22 @@ class NeoXArgs(*BASE_CLASSES):
                 "Set bias_gelu_fusion=False to use GELU without an MLP bias."
             )
 
+        if self.gegelu_limit is not None:
+            if self.activation != "gegelu":
+                raise ValueError(
+                    "gegelu_limit is only used by activation='gegelu', but "
+                    f"activation is {self.activation!r}."
+                )
+            if self.gegelu_limit <= 0:
+                raise ValueError(
+                    f"gegelu_limit must be positive, got {self.gegelu_limit}."
+                )
+        if self.activation == "gegelu" and self.moe_num_experts > 1:
+            raise ValueError(
+                "activation='gegelu' is not supported with MoE: the expert MLPs "
+                "apply the activation without its gating and clamping."
+            )
+
         norms = {self.norm}
         if self.use_qk_norm:
             norms.add(self.qk_norm or self.norm)
