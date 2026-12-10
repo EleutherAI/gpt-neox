@@ -1249,6 +1249,18 @@ def _scale_branch(output, bias, multiplier):
     return output * multiplier, None if bias is None else bias * multiplier
 
 
+def is_moe_layer(neox_args, layer_number):
+    """Whether the decoder layer at zero-based global index `layer_number` uses MoE.
+
+    An explicit `moe_layer_indices` list overrides `moe_expert_interval`.
+    """
+    if neox_args.moe_num_experts <= 1:
+        return False
+    if neox_args.moe_layer_indices is not None:
+        return layer_number in neox_args.moe_layer_indices
+    return layer_number % neox_args.moe_expert_interval == 0
+
+
 class ParallelTransformerLayer(nn.Module):
     """A single transformer layer.
 
@@ -1285,9 +1297,7 @@ class ParallelTransformerLayer(nn.Module):
         self.residual_multiplier = residual_multiplier(neox_args)
         self.activation = neox_args.activation
         self.num_experts = (
-            neox_args.moe_num_experts
-            if layer_number % neox_args.moe_expert_interval == 0
-            else 1
+            neox_args.moe_num_experts if is_moe_layer(neox_args, layer_number) else 1
         )
 
         if self.num_experts > 1:

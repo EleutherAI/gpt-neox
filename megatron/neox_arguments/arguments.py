@@ -1695,6 +1695,26 @@ class NeoXArgs(*BASE_CLASSES):
             moe_num_experts=self.moe_num_experts,
         )
 
+        if self.moe_num_experts > 1 and self.moe_layer_indices is not None:
+            indices = self.moe_layer_indices
+            # gmlp, amlp, rwkv and mamba layers have no MLP to replace
+            valid = (
+                len(indices) > 0
+                and len(set(indices)) == len(indices)
+                and all(
+                    type(i) is int
+                    and 0 <= i < self.num_layers
+                    and self.attention_config[i]
+                    not in ("gmlp", "amlp", "rwkv", "mamba")
+                    for i in indices
+                )
+            )
+            if not valid:
+                raise ValueError(
+                    "moe_layer_indices must list distinct transformer layers, from 0 to "
+                    f"{self.num_layers - 1}; got {indices}"
+                )
+
         if self.seq_length is not None:
             if not (self.max_position_embeddings >= self.seq_length):
                 error_message = (
