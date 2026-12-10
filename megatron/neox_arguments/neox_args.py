@@ -1718,7 +1718,7 @@ class NeoXArgsTextgen(NeoXArgsTemplate):
 
     recompute: bool = False
     """
-    During generation recompute all attention instead of using previously computed keys/values.
+    Recompute the full context at each generation step. Set to true when generating with any gMLP or aMLP layer.
     """
 
     eval_results_prefix: str = ""

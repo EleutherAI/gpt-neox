@@ -71,7 +71,8 @@ class SpatialGatingUnit(nn.Module):
         nn.init.constant_(self.proj.bias, 1.0)
 
     def forward(self, x, attention_mask):
-        device, n = x.device, x.shape[1]
+        # x is [s, b, d], so the sequence length is dim 0, not dim 1.
+        device, n = x.device, x.shape[0]
         x = x.transpose(0, 1)  # [s, b, d] -> [b, s, d]
 
         res, gate = x.chunk(2, dim=-1)  # split along dim
