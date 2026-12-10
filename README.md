@@ -565,6 +565,8 @@ python ./deepy.py eval.py -d configs your_configs.yml --eval_tasks task1 task2 .
 
 where `--eval_tasks` is a list of evaluation tasks followed by spaces, e.g `--eval_tasks lambada hellaswag piqa sciq`. For details of all tasks available, refer to the [lm-evaluation-harness repo](https://github.com/EleutherAI/lm-evaluation-harness).
 
+To evaluate on tasks during training, set `eval_tasks` in your config. They run every `eval_interval` iterations (and at any `extra_eval_iters`), alongside the validation loss, or on their own if there is no validation data, such as with a `split` of `100,0,0`.
+
 # Exporting to Hugging Face
 
 GPT-NeoX is optimized heavily for training only, and GPT-NeoX model checkpoints are not compatible out of the box with other deep learning libraries. To make models easily loadable and shareable with end users, and for further exporting to various other frameworks, GPT-NeoX supports checkpoint conversion to the [Hugging Face Transformers](https://arxiv.org/abs/1910.03771) format.
