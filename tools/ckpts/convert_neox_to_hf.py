@@ -286,13 +286,6 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
-    embedding_dropout = get_key(neox_config, "embedding_dropout")
-    if embedding_dropout is not None:
-        raise NotImplementedError(
-            f"Hugging Face export to '{architecture}' requires embedding_dropout "
-            f"to be unset (got {embedding_dropout!r})."
-        )
-
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
     )
