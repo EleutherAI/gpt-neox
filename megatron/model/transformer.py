@@ -616,6 +616,8 @@ class ParallelSelfAttention(nn.Module):
                 neox_args.num_attention_heads,
                 neox_args.model_parallel_size,
                 mpu.get_model_parallel_rank(),
+                slope_scale=neox_args.alibi_slope_scale,
+                bf16_rounding=neox_args.alibi_bf16_rounding,
             )
 
         # TODO: this arg shouldn't need to be passed in - get from neox_args
