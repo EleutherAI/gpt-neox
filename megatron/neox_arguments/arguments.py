@@ -1920,13 +1920,15 @@ class NeoXArgs(*BASE_CLASSES):
 
             actual_type = type(actual_value)
             if actual_type != field_def.type:
+                # plain types such as bool or int have no __origin__; only typing generics do
+                type_origin = getattr(field_def.type, "__origin__", None)
                 if (
                     actual_type == int and field_def.type == float
                 ):  # floats should be able to be configured as ints
                     continue
 
                 # for typing.Literal (i.e a list of choices) - checks that actual value is in accepted values
-                elif field_def.type.__origin__ == Literal:
+                elif type_origin == Literal:
                     accepted_values = field_def.type.__args__
                     if actual_value in accepted_values:
                         continue
@@ -1944,7 +1946,7 @@ class NeoXArgs(*BASE_CLASSES):
                         + f"{field_name}: '{actual_value}' Not in accepted values: '{accepted_values}'"
                     )
                     return False
-                elif field_def.type.__origin__ == Union:
+                elif type_origin == Union:
                     accepted_types = field_def.type.__args__
                     if actual_type in accepted_types:
                         continue
