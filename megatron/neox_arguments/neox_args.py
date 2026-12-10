@@ -975,11 +975,6 @@ class NeoXArgsOther(NeoXArgsTemplate):
     If set to True, initialize_megatron() skips DDP initialization and returns function to complete it instead. Also turns on use-cpu-initialization flag. This is for external DDP manager.
     """
 
-    short_seq_prob: float = 0.1
-    """
-    Probability of producing a short sequence.
-    """
-
     eod_mask_loss: bool = False
     """
     Mask loss for the end of document tokens.

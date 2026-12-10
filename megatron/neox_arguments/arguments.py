@@ -190,6 +190,7 @@ DEPRECATED_ARGS = {
     "base_shapes_file": None,
     "mup_width_scale": None,
     "mup_init_scale": None,
+    "short_seq_prob": None,
 }
 
 REMOVED_ATTENTION_TYPES = (
