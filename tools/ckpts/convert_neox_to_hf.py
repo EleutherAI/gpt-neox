@@ -300,6 +300,13 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+    attention_k_eq_v = get_key(neox_config, "attention_k_eq_v", "none")
+    if attention_k_eq_v != "none":
+        raise NotImplementedError(
+            f"attention_k_eq_v={attention_k_eq_v!r} cannot be exported to "
+            f"'{architecture}': its HF attention layers always project V, and the "
+            "NeoX checkpoint has no V weights on layers that reuse keys as values."
+        )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -420,10 +427,14 @@ def reshard_and_split_qkv(
     loaded_tp_ranks: List[torch.Tensor],
     layer_idx: int,
     sequential: bool,
+    keys_as_values: bool = False,  # whether this layer reuses its keys as values (attention_k_eq_v)
 ):
     """
     A helper function which performs reshaping and sharding to make the QKV projection from NeoX compatible with HF Llama models,
     even when grouped-query attention is required.
+
+    On a layer that reuses its keys as values, NeoX's projection holds only Q and K, and HF
+    has no V projection, so only the Q and K keys are filled.
     """
     for key, hf_keys in param_mapping.items():
         assert (
@@ -438,6 +449,8 @@ def reshard_and_split_qkv(
         )
         # We should now have shape [TP_SIZE, (hidden_size + 2 * kv_hidden_size) / TP_SIZE, hidden_size].
         # At this point, for each TP rank, q, k, and v are concatenated
+        # (with keys reused as values there is no v, and 2 becomes 1)
+        num_kv_projections = 1 if keys_as_values else 2
 
         # Next, we split tp_harded_qkv into q, k, v along dim 1
         hidden_size_per_attention_head = (
@@ -451,24 +464,25 @@ def reshard_and_split_qkv(
         if hf_config.num_key_value_heads == hf_config.num_attention_heads:
             # Without GQA, NeoX interleaves Q, K and V per attention head
             qkv = tp_sharded_qkv.reshape(
-                -1, 3, hidden_size_per_attention_head, *tp_sharded_qkv.shape[2:]
+                -1,
+                1 + num_kv_projections,
+                hidden_size_per_attention_head,
+                *tp_sharded_qkv.shape[2:],
             )
-            q, k, v = (t.flatten(0, 1) for t in qkv.unbind(1))
+            projections = [t.flatten(0, 1) for t in qkv.unbind(1)]
         else:
-            q, k, v = (
+            projections = [
                 t.flatten(0, 1)
                 for t in torch.split(
                     tp_sharded_qkv,
-                    [
-                        hf_config.hidden_size // tensor_parallel_size,
-                        kv_hidden_size // tensor_parallel_size,
-                        kv_hidden_size // tensor_parallel_size,
-                    ],
+                    [hf_config.hidden_size // tensor_parallel_size]
+                    + [kv_hidden_size // tensor_parallel_size] * num_kv_projections,
                     dim=1,
                 )
-            )
+            ]
 
-        for hf_key, proj in zip(hf_keys, [q, k, v]):
+        # With keys reused as values, the V key (last) gets nothing
+        for hf_key, proj in zip(hf_keys, projections):
             state_dict[hf_key] = proj.clone()
     return state_dict
 

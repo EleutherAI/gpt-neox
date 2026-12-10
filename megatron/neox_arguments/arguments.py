@@ -52,6 +52,7 @@ from .neox_args import (
     NeoXArgsLRScheduler,
     ATTENTION_TYPE_CHOICES,
     normalize_attention_bias,
+    reuses_keys_as_values,
 )
 
 ### ANSI escape codes ###
@@ -293,6 +294,40 @@ def _validate_qk_norm_args(
             "`qk_norm_separate=True`, use `qk_norm_type='per_head'`, or set "
             "`num_kv_heads` equal to "
             "`num_attention_heads`."
+        )
+
+
+def _validate_attention_k_eq_v_args(
+    attention_k_eq_v,
+    attention_config,
+    sliding_window_width,
+    te_mha=False,
+):
+    """Validate the keys-as-values option before model construction."""
+    # Called before returning for "none" so that unknown values are rejected too.
+    reuses = reuses_keys_as_values(
+        attention_k_eq_v, sliding_window=sliding_window_width is not None
+    )
+    if attention_k_eq_v == "none":
+        return
+
+    if te_mha:
+        raise ValueError(
+            f"`attention_k_eq_v={attention_k_eq_v!r}` is not supported with "
+            "`te_mha`/`te_fp8_mha`: Transformer Engine attention projects V "
+            "internally."
+        )
+    if not reuses:
+        raise ValueError(
+            "`attention_k_eq_v='global'` reuses keys as values on layers without "
+            "sliding window attention, but `sliding_window_width` applies to every "
+            "attention layer, so no layer would. Use `attention_k_eq_v='all'`, or "
+            "unset `sliding_window_width`."
+        )
+    if not any(t in ("global", "flash") for t in attention_config):
+        raise ValueError(
+            f"`attention_k_eq_v={attention_k_eq_v!r}` needs at least one 'global' "
+            "or 'flash' attention layer, but `attention_config` has none."
         )
 
 
@@ -1575,9 +1610,7 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
-        unsupported_attention = sorted(
-            set(self.attention_config) - {"global", "flash"}
-        )
+        unsupported_attention = sorted(set(self.attention_config) - {"global", "flash"})
         if unsupported_attention:
             raise ValueError(
                 f"parameterization: {name} supports global and flash attention only. "
@@ -1684,6 +1717,13 @@ class NeoXArgs(*BASE_CLASSES):
             num_attention_heads=self.num_attention_heads,
             num_kv_heads=self.num_kv_heads,
             model_parallel_size=self.model_parallel_size,
+            te_mha=self.te_mha or self.te_fp8_mha,
+        )
+
+        _validate_attention_k_eq_v_args(
+            attention_k_eq_v=self.attention_k_eq_v,
+            attention_config=self.attention_config,
+            sliding_window_width=self.sliding_window_width,
             te_mha=self.te_mha or self.te_fp8_mha,
         )
 
