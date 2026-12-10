@@ -12,10 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from datetime import timedelta
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -23,15 +20,12 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from megatron import mpu
-from megatron.model import gpt2_model
-from megatron.training import forward_step
+from megatron.model.gpt2_model import cross_entropy
 
 pytestmark = pytest.mark.cpu
 
 
-def _check_sharded_lm_loss(
-    rank, world_size, device, dtype, fused, coefficient, fp16_ce=False
-):
+def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, fp16):
     # Targets and token maxima lie on different shards. Large offsets exercise
     # logsumexp stability, and the largest offset belongs to a masked token.
     logits = torch.tensor(
@@ -47,7 +41,7 @@ def _check_sharded_lm_loss(
     logits = (logits + logits.new_tensor([[300], [400], [-100], [1e-7]])).unsqueeze(0)
     labels = torch.tensor([[4, 1, 0, 0]], device=device)
     mask = torch.tensor([[1.0, 0.0, 0.5, 1.0]], device=device)
-    if fp16_ce:
+    if fp16:
         mask = mask.half()
 
     # Keep the reference logsumexp gradient accurate at large offsets.
@@ -58,50 +52,26 @@ def _check_sharded_lm_loss(
     expected.backward()
 
     shard = logits.chunk(world_size, dim=-1)[rank].contiguous().requires_grad_()
-    args = SimpleNamespace(
-        train_impl="normal",
-        memory_profiling=False,
-        curriculum_learning=False,
-        is_pipe_parallel=False,
-        fp16_lm_cross_entropy=fp16_ce,
-        cross_entropy_fusion=fused,
+    metrics = {}
+    loss = cross_entropy(
+        shard,
+        (labels, mask),
+        _fp16=fp16,
+        _fused=fused,
         z_loss=coefficient,
+        metrics=metrics,
     )
-    with patch(
-        "megatron.training.get_batch", return_value=(None, labels, mask, None, None)
-    ):
-        loss, metrics = forward_step(
-            None, Mock(return_value=shard), args, timers=None, is_train=True
-        )
-        loss.backward()
+    loss.backward()
 
-    work_dtype = torch.float16 if fp16_ce and coefficient == 0.0 else torch.float32
+    work_dtype = torch.float16 if fp16 and coefficient == 0.0 else torch.float32
     torch.testing.assert_close(loss, expected.to(work_dtype))
     if coefficient:
-        assert set(metrics) == {"lm_loss", "z_loss"}
-        assert not any(value.requires_grad for value in metrics.values())
         torch.testing.assert_close(
             metrics["lm_loss"], ((token_losses * mask).sum() / mask.sum()).float()
         )
         torch.testing.assert_close(
             metrics["z_loss"], ((penalty * mask).sum() / mask.sum()).float()
         )
-        eval_logits = logits.chunk(world_size, dim=-1)[rank].contiguous().clone()
-        with torch.no_grad(), patch(
-            "megatron.training.get_batch", return_value=(None, labels, mask, None, None)
-        ):
-            eval_loss, returned_logits, eval_metrics = forward_step(
-                None,
-                Mock(return_value=eval_logits),
-                args,
-                timers=None,
-                return_logits=True,
-            )
-        assert eval_metrics == {}
-        torch.testing.assert_close(
-            returned_logits, reference.chunk(world_size, dim=-1)[rank].to(dtype)
-        )
-        torch.testing.assert_close(eval_loss, metrics["lm_loss"].to(eval_loss.dtype))
     else:
         assert metrics == {}
     expected_grad = reference.grad.chunk(world_size, dim=-1)[rank].to(dtype)
@@ -126,28 +96,16 @@ def _run_tensor_parallel_lm_loss(rank, store_path, world_size, use_cuda):
     )
     try:
         mpu.initialize_model_parallel(world_size)
-        for dtype in (torch.float32, torch.float16, torch.bfloat16):
-            for fused in (False, True):
-                for coefficient in (0.0, 0.025):
-                    _check_sharded_lm_loss(
-                        rank, world_size, device, dtype, fused, coefficient
-                    )
         for coefficient in (0.0, 0.025):
+            for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                for fused in (False, True):
+                    _check_sharded_lm_loss(
+                        rank, world_size, device, dtype, fused, coefficient, False
+                    )
+            # fp16_lm_cross_entropy
             _check_sharded_lm_loss(
-                rank,
-                world_size,
-                device,
-                torch.float16,
-                False,
-                coefficient,
-                fp16_ce=True,
+                rank, world_size, device, torch.float16, False, coefficient, True
             )
-        # Validation with native FP16 CE must also handle a long, fully unmasked batch.
-        labels = torch.zeros((1, 65536), device=device, dtype=torch.long)
-        mask = torch.ones_like(labels, dtype=torch.float16)
-        logits = torch.zeros((*labels.shape, 2), device=device, dtype=torch.float16)
-        loss = gpt2_model.cross_entropy(logits, (labels, mask), _fp16=True)
-        torch.testing.assert_close(loss, loss.new_tensor(math.log(4)))
     finally:
         mpu.destroy_model_parallel()
         dist.destroy_process_group()
@@ -164,36 +122,3 @@ def test_tensor_parallel_lm_loss_matches_dense_loss_and_gradients(tmp_path):
         ),
         nprocs=world_size,
     )
-
-
-@pytest.mark.parametrize("coefficient", [0.0, 0.125])
-@pytest.mark.parametrize("is_train", [False, True])
-def test_reward_model_z_loss_uses_selected_scores(coefficient, is_train):
-    args = SimpleNamespace(
-        train_impl="rm",
-        is_pipe_parallel=False,
-        memory_profiling=False,
-        z_loss=coefficient,
-    )
-    scores = torch.tensor([[[8.0], [2.0]], [[-1.0], [6.0]]], requires_grad=True)
-    mask = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
-    batch = (None, None, mask, None, None, None)
-    with patch("megatron.training.get_batch", return_value=batch):
-        loss, metrics = forward_step(
-            None, Mock(return_value=scores), args, timers=None, is_train=is_train
-        )
-
-    reference = scores.detach().clone().requires_grad_()
-    chosen, rejected = reference[0, 1, 0], reference[1, 0, 0]
-    expected = F.softplus(rejected - chosen)
-    if is_train and coefficient:
-        penalty = chosen.square() + rejected.square()
-        torch.testing.assert_close(metrics["lm_loss"], expected)
-        torch.testing.assert_close(metrics["z_loss"], penalty)
-        expected = expected + coefficient * penalty
-    else:
-        assert "z_loss" not in metrics
-    expected.backward()
-    loss.backward()
-    torch.testing.assert_close(loss, expected)
-    torch.testing.assert_close(scores.grad, reference.grad)

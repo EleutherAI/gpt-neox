@@ -72,24 +72,19 @@ def add_z_loss(loss, penalty, coefficient, metrics):
     return loss + coefficient * penalty
 
 
-def cross_entropy(
-    output,
-    labels,
-    _fp16=False,
-    _fused=False,
-    z_loss=0.0,
-    metrics=None,
-    preserve_logits=False,
-):
-    """Masked mean of the vocabulary-parallel LM loss."""
+def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics=None):
+    """From pretrain_gpt2:forward_step()"""
+    """
+    if self.fp16_lm_cross_entropy:
+        assert output.dtype == torch.half
+        loss = mpu.vocab_parallel_cross_entropy(output, labels)
+    else:
+        loss = mpu.vocab_parallel_cross_entropy(output.float(), labels)
+        return loss
+    """
     labels, loss_mask = labels[0], labels[1]
     if _fp16:
-        assert output.dtype == torch.half
-    if preserve_logits and (
-        (_fp16 and z_loss == 0.0) or (_fused and output.dtype == torch.float32)
-    ):
-        # These kernels can reuse the caller's storage. Evaluation may return the original logits.
-        output = output.clone(memory_format=torch.contiguous_format)
+        assert output.dtype == torch.half and loss_mask.dtype == torch.half
     if _fused:
         from megatron.fused_kernels.fused_cross_entropy import (
             fused_vocab_parallel_cross_entropy,
@@ -102,21 +97,22 @@ def cross_entropy(
             z_loss=z_loss,
             return_components=True,
         )
-    else:
-        if not _fp16:
-            # Standard CE overwrites its input, so FP32 logits need a copy.
-            output = output.to(torch.float32, copy=True)
+    elif _fp16:
         losses, penalties = mpu.vocab_parallel_cross_entropy(
             output.contiguous(), labels, z_loss=z_loss, return_components=True
         )
+    else:
+        # vocab_parallel_cross_entropy overwrites its input, so fp32 logits need a copy
+        losses, penalties = mpu.vocab_parallel_cross_entropy(
+            output.to(torch.float32, copy=True).contiguous(),
+            labels,
+            z_loss=z_loss,
+            return_components=True,
+        )
     loss_mask = loss_mask.view(-1)
-    masked_losses = losses.view(-1) * loss_mask
-    # Native FP16 CE can have more valid tokens than an FP16 sum can represent.
-    sum_dtype = torch.promote_types(masked_losses.dtype, torch.float32)
-    weight = loss_mask.sum(dtype=sum_dtype)
-    loss = (masked_losses.sum(dtype=sum_dtype) / weight).to(masked_losses.dtype)
+    loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
     if penalties is not None:
-        penalty = (penalties.view(-1) * loss_mask).sum() / weight
+        penalty = torch.sum(penalties.view(-1) * loss_mask) / loss_mask.sum()
         loss = add_z_loss(loss, penalty, z_loss, metrics)
     return loss
 
@@ -203,7 +199,6 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             _fused=self.neox_args.cross_entropy_fusion,
             z_loss=self.neox_args.z_loss if self.training else 0.0,
             metrics=self.get_additional_losses(),
-            preserve_logits=not self.training,
         )
 
     def get_additional_losses(self):

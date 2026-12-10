@@ -626,7 +626,6 @@ def forward_step(
             _fused=neox_args.cross_entropy_fusion,
             z_loss=neox_args.z_loss if is_train else 0.0,
             metrics=metrics,
-            preserve_logits=return_logits,
         )
     elif neox_args.train_impl == "rm":
         maybe_tuple = model((tokens, position_ids, attention_mask), neox_args=neox_args)
@@ -644,8 +643,8 @@ def forward_step(
         # indx[:, 0] is the batch index, indx[:, 1] is the token index, we only care about the token index.
         pos_indx = pos_indx[:, 1].unsqueeze(1)
         neg_indx = neg_indx[:, 1].unsqueeze(1)
-        pos = torch.gather(pos.squeeze(-1), dim=1, index=pos_indx)
-        neg = torch.gather(neg.squeeze(-1), dim=1, index=neg_indx)
+        pos = torch.gather(pos.squeeze(), dim=1, index=pos_indx)
+        neg = torch.gather(neg.squeeze(), dim=1, index=neg_indx)
         with torch.no_grad():
             metrics["pos_values"] = pos.clone().detach().mean()
             metrics["neg_values"] = neg.clone().detach().mean()
@@ -1275,13 +1274,6 @@ def backward_step(neox_args, timers, optimizer, model, loss):
         raise ValueError("Must be using deepspeed to run neox")
 
 
-def _training_loss_metrics(loss, additional_metrics):
-    metrics = dict(additional_metrics or {})
-    loss_name = "lm_loss_with_z_loss" if "z_loss" in metrics else "lm_loss"
-    metrics[loss_name] = loss.detach()
-    return metrics
-
-
 def train_step(
     neox_args,
     timers,
@@ -1306,6 +1298,7 @@ def train_step(
         ):
             save_snapshot(neox_args)
     else:
+        losses = []
         metric_dicts = defaultdict(list)
         for _ in range(neox_args.gradient_accumulation_steps):
             # Forward model for one step.
@@ -1319,8 +1312,9 @@ def train_step(
                 reference_model=reference_model,
             )
             timers("forward").stop()
-            for key, value in _training_loss_metrics(loss, metric_dict).items():
-                metric_dicts[key].append(value)
+            losses.append(loss)
+            for key in metric_dict.keys():
+                metric_dicts[key].append(metric_dict[key])
             # Calculate gradients, reduce across processes, and clip.
             if (
                 neox_args.profile
@@ -1370,9 +1364,13 @@ def train_step(
                 and torch.distributed.get_rank() == 0
             ):
                 save_snapshot(neox_args)
-        # Average microbatches locally and reduce all scalar metrics in one collective.
-        means = [torch.stack(values).mean() for values in metric_dicts.values()]
-        reduce_metrics = dict(zip(metric_dicts, reduce_losses(means)))
+        # reduces metrics across machines for logging
+        reduce_metrics = {
+            key: reduce_losses(metric_dicts[key]).mean() for key in metric_dicts.keys()
+        }
+        # With z_loss, lm_loss holds the cross entropy alone
+        loss_name = "lm_loss_with_z_loss" if "z_loss" in reduce_metrics else "lm_loss"
+        reduce_metrics[loss_name] = reduce_losses(losses).mean()
 
     if neox_args.precision == "fp16" and model.optimizer.overflow:
         skipped_iter = 1
@@ -1388,8 +1386,9 @@ def train_step_pipe(neox_args, timers, model, data_iterator):
 
     assert neox_args.deepspeed
     loss = model.train_batch(data_iter=data_iterator)
-    additional = model.get_additional_losses() if neox_args.z_loss != 0.0 else None
-    loss_dict = _training_loss_metrics(loss, additional)
+    loss_dict = {"lm_loss": loss}
+    if neox_args.z_loss != 0.0:
+        loss_dict = {**model.get_additional_losses(), "lm_loss_with_z_loss": loss}
     # Don't break Megatron's timers because we changed code paths.
     for t in [
         "forward",
