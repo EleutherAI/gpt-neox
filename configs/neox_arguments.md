@@ -1634,11 +1634,8 @@ Training Arguments
     Default = False
 
     Do not save optimizer or lr scheduler states in checkpoints. With fp16 or bf16 this also leaves out the fp32 master weights.
-    ZeRO-3 requires optimizer shards to restore model weights. Keep this flag disabled with ZeRO-3.
-    A model-only save requires a checkpoint tag free of existing optimizer shards.
-    For inference at the saved iteration, set `no_load_optim: true`.
-    To train from these weights, set `finetune: true` and leave `no_load_optim: false`.
-    Training starts at iteration 0 with the configured optimizer and a fresh learning-rate schedule.
+    Not supported with ZeRO-3 or ZeRO NVMe optimizer offload.
+    Load these checkpoints with `no_load_optim: true` for inference, or with `finetune: true` to train from their weights.
 
 - **no_save_rng**: bool
 
@@ -1650,9 +1647,8 @@ Training Arguments
 
     Default = False
 
-    Skip restoring the optimizer and learning-rate scheduler for inference. NeoX uses a dummy SGD
-    optimizer with at most one trainable parameter tensor per rank and keeps the saved iteration.
-    To train from checkpoint weights, use `finetune: true` and leave this flag disabled.
+    Do not load optimizer or lr scheduler states, for inference. NeoX then builds a dummy SGD optimizer
+    with learning rate 0, so use `finetune: true` instead to train from checkpoint weights.
 
 - **no_load_rng**: bool
 
@@ -1665,7 +1661,7 @@ Training Arguments
     Default = False
 
     Load checkpoint weights and start training at iteration 0. Optimizer, learning-rate scheduler,
-    and RNG states start fresh. Leave `no_load_optim: false` to use the configured optimizer.
+    and RNG states start fresh.
 
 - **batch_size**: int
 
@@ -1790,7 +1786,7 @@ Training Arguments
     are always exempt.
 
     Changing the list can change the optimizer's parameter groups. To train from a checkpoint
-    with different groups, set `finetune: true` and leave `no_load_optim: false`.
+    with different groups, set `finetune: true`.
 
 - **checkpoint_activations**: bool
 
