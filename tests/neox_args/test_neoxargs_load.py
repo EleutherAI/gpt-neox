@@ -123,6 +123,8 @@ def test_strip_deprecated_config_keys(monkeypatch):
         strip({"removed_option": 1})
     with pytest.raises(ValueError, match="'sparse_attention' has been removed"):
         strip({"sparse_attention": {"block": 32}})
+    with pytest.raises(ValueError, match="'short_seq_prob' has been removed"):
+        strip({"short_seq_prob": 0.1})
     with pytest.raises(ValueError, match="'moe_lbl_in_fp32' has been removed"):
         strip({"moe_lbl_in_fp32": True})
 
