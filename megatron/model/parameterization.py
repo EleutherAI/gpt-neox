@@ -45,9 +45,9 @@ def depth_alpha(neox_args):
     )
 
 
-def residual_branch_multiplier(neox_args):
-    """The attention and MLP output multiplier: the constant residual_branch_multiplier
-    times CompleteP's depth multiplier."""
+def residual_multiplier(neox_args):
+    """The attention and MLP output multiplier: residual_branch_multiplier times
+    CompleteP's depth multiplier."""
     return neox_args.residual_branch_multiplier * depth_mult(neox_args) ** -depth_alpha(
         neox_args
     )

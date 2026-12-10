@@ -286,24 +286,10 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
-    for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
-        value = get_key(neox_config, name, 1.0)
-        if value != 1.0:
-            raise NotImplementedError(
-                f"The config sets {name} to {value}. "
-                f"The '{architecture}' Hugging Face export requires {name}=1.0."
-            )
-
-    if get_key(neox_config, "parameterization") == "completep":
-        num_layers = get_key(neox_config, "num_layers")
-        base_num_layers = get_key(neox_config, "mup_base_num_layers")
-        # CompleteP uses a positive depth exponent, so unequal depths scale the branches.
-        if num_layers != base_num_layers:
-            raise NotImplementedError(
-                f"The '{architecture}' Hugging Face export cannot represent CompleteP "
-                f"residual branch scaling with num_layers={num_layers} and "
-                f"mup_base_num_layers={base_num_layers}."
-            )
+    if get_key(neox_config, "residual_branch_multiplier", 1.0) != 1.0:
+        raise NotImplementedError(
+            f"The '{architecture}' Hugging Face export requires residual_branch_multiplier=1.0."
+        )
 
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")

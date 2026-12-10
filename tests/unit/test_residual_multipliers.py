@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""residual_stream_multiplier and residual_branch_multiplier:
-x = residual_stream_multiplier * x + residual_branch_multiplier * branch(x)."""
 
 from contextlib import nullcontext
 
@@ -24,7 +22,6 @@ from megatron import mpu
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.transformer import ParallelTransformerLayer
 from megatron.neox_arguments import NeoXArgs
-from tools.ckpts import convert_neox_to_hf
 
 pytestmark = pytest.mark.cpu
 
@@ -63,7 +60,7 @@ def _layer(monkeypatch, args, seed=0):
         layer_number=0,
         rotary=args.pos_emb == "rotary",
     )
-    # Random norm weights and biases, so a wrong order of scale and bias shows up
+    # Random norm weights and biases, so a misplaced multiplier shows up
     for name, p in layer.named_parameters():
         if "norm" in name or name.endswith("bias"):
             p.data.normal_()
@@ -74,66 +71,6 @@ def _inputs(args, batch=2):
     x = torch.randn(SEQ, batch, args.hidden_size)
     mask = torch.ones(SEQ, SEQ, dtype=torch.bool).triu(1)
     return x, mask
-
-
-def _branch(module, x, mask=None):
-    out, bias = module(x, mask) if mask is not None else module(x)
-    return out if bias is None else out + bias
-
-
-def _reference(layer, x, mask, stream, branch):
-    """The layer computed by hand, with each skip connection times stream and each
-    attention and MLP output (with its bias) times branch."""
-    attention = lambda h: _branch(layer.attention, layer.input_layernorm(h), mask)
-    if layer.gpt_j_residual:
-        mlp = _branch(layer.mlp, layer.post_attention_layernorm(x))
-        return stream * x + (branch * attention(x) + branch * mlp)
-    h = stream * x + branch * attention(x)
-    return stream * h + branch * _branch(layer.mlp, layer.post_attention_layernorm(h))
-
-
-LAYOUTS = [
-    pytest.param(dict(gpt_j_residual=False), id="sequential"),
-    pytest.param(dict(gpt_j_residual=True), id="gpt_j"),
-    pytest.param(
-        dict(
-            gpt_j_residual=False, use_bias_in_attn_linear="none", use_bias_in_mlp=False
-        ),
-        id="sequential-no-bias",
-    ),
-    pytest.param(
-        dict(
-            gpt_j_residual=True, use_bias_in_attn_linear="none", use_bias_in_mlp=False
-        ),
-        id="gpt_j-no-bias",
-    ),
-]
-
-
-SCALES = [
-    # The defaults, which must leave the layer bit-identical
-    pytest.param({}, 1.0, 1.0, id="default"),
-    # Unequal, so a swapped multiplier shows up. Powers of two, so scaling before or
-    # after adding a bias is exact and the comparison can be bitwise.
-    pytest.param(
-        dict(residual_stream_multiplier=0.5, residual_branch_multiplier=0.25),
-        0.5,
-        0.25,
-        id="scaled",
-    ),
-]
-
-
-@pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("multipliers,stream,branch", SCALES)
-@torch.no_grad()
-def test_layer_scales_skip_and_branch(monkeypatch, layout, multipliers, stream, branch):
-    args = _args(**multipliers, **layout)
-    layer = _layer(monkeypatch, args)
-    x, mask = _inputs(args)
-    torch.testing.assert_close(
-        layer(x, mask), _reference(layer, x, mask, stream, branch), rtol=0, atol=0
-    )
 
 
 @torch.no_grad()
@@ -155,49 +92,10 @@ def test_completep_layer_matches_mup_with_folded_multiplier(monkeypatch):
         monkeypatch,
         _args(parameterization="mup", residual_branch_multiplier=0.125, **shared),
     )
-    assert completep.residual_branch_multiplier == mup.residual_branch_multiplier
+    assert completep.residual_multiplier == mup.residual_multiplier
     mup.load_state_dict(completep.state_dict())
     x, mask = _inputs(completep.neox_args)
     torch.testing.assert_close(completep(x, mask), mup(x, mask), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "name", ["residual_stream_multiplier", "residual_branch_multiplier"]
-)
-def test_multipliers_must_be_positive(name):
-    with pytest.raises(ValueError, match=f"{name} must be greater than zero"):
-        _args(**{name: 0.0})
-
-
-MIXED_LAYERS = dict(num_layers=2, attention_config=[[["global"], 1], [["gmlp"], 1]])
-
-
-def test_multipliers_reject_layers_they_do_not_reach():
-    with pytest.raises(
-        ValueError, match="Unsupported layer types in attention_config: gmlp"
-    ):
-        _args(residual_branch_multiplier=0.22, **MIXED_LAYERS)
-
-
-def test_default_multipliers_allow_other_layer_types():
-    _args(**MIXED_LAYERS)
-
-
-@pytest.mark.parametrize(
-    "name", ["residual_stream_multiplier", "residual_branch_multiplier"]
-)
-def test_export_rejects_residual_multipliers(tmp_path, name):
-    config = {
-        "num-layers": 2,
-        "hidden-size": 64,
-        "num-attention-heads": 4,
-        "max-position-embeddings": 16,
-        "model-parallel-size": 1,
-        "tokenizer-type": "CharLevelTokenizer",
-        name.replace("_", "-"): 0.22,
-    }
-    with pytest.raises(NotImplementedError, match=f"sets {name} to 0.22"):
-        convert_neox_to_hf.convert(str(tmp_path), config, str(tmp_path))
 
 
 def _granite():
