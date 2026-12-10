@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 import torch.nn as nn
 from torch.distributed.nn.functional import (
+    all_gather as differentiable_all_gather,
     all_reduce as differentiable_all_reduce,
 )
 import packaging.version
@@ -158,7 +159,7 @@ def _apply_norms_across_tp(
     model_parallel_world_size,
     model_parallel_group=None,
 ):
-    """Normalize TP-sharded tensors with one packed statistics all-reduce.
+    """Normalize TP-sharded tensors with one packed statistics collective.
 
     Each tensor in `layers` is normalized over its last dimension, as if that
     dimension were gathered from every TP rank, by the norm at the same index
@@ -174,21 +175,27 @@ def _apply_norms_across_tp(
 
     norm_family = _norm_family(norm_type)
     floats = [layer.float() for layer in layers]
-    stats = []
-    for layer_float in floats:
-        if norm_family == "layernorm":
-            # LayerNorm needs both first and second moments. Raw moments allow
-            # all statistics to use one standard SUM all-reduce.
-            stats.append(layer_float.sum(dim=-1))
-        # RMSNorm and ScaleNorm only need the second moment / squared L2 norm.
-        stats.append(layer_float.pow(2).sum(dim=-1))
-    packed_stats = torch.stack(stats, dim=-1)
-    if model_parallel_world_size > 1:
-        packed_stats = differentiable_all_reduce(
-            packed_stats,
-            op=torch.distributed.ReduceOp.SUM,
-            group=model_parallel_group,
-        )
+    if norm_family == "layernorm":
+        local_stats = [torch.var_mean(x, dim=-1, unbiased=False) for x in floats]
+        variances = torch.stack([var for var, _ in local_stats], dim=-1)
+        means = torch.stack([mean for _, mean in local_stats], dim=-1)
+        if model_parallel_world_size > 1:
+            packed_stats = torch.cat((means, variances), dim=-1)
+            gathered = torch.stack(
+                differentiable_all_gather(packed_stats, group=model_parallel_group)
+            )
+            shard_means, shard_variances = gathered.split(len(layers), dim=-1)
+            # Equal-width shards give var(x) = mean(shard variances) + var(shard means).
+            between_shards, means = torch.var_mean(shard_means, dim=0, unbiased=False)
+            variances = shard_variances.mean(dim=0) + between_shards
+    else:
+        packed_stats = torch.stack([x.pow(2).sum(dim=-1) for x in floats], dim=-1)
+        if model_parallel_world_size > 1:
+            packed_stats = differentiable_all_reduce(
+                packed_stats,
+                op=torch.distributed.ReduceOp.SUM,
+                group=model_parallel_group,
+            )
 
     if norm_family == "scalenorm":
         # ScaleNorm's scalar g is replicated, unlike the vector affine
@@ -201,19 +208,16 @@ def _apply_norms_across_tp(
 
     outputs = []
     for i, (layer, layer_float, norm) in enumerate(zip(layers, floats, norms)):
-        count = layer.size(-1) * model_parallel_world_size
         if norm_family == "layernorm":
-            mean = packed_stats[..., 2 * i : 2 * i + 1] / count
-            # Raw-moment variance can be slightly negative from floating-point cancellation.
-            variance = (
-                packed_stats[..., 2 * i + 1 : 2 * i + 2] / count - mean.pow(2)
-            ).clamp_min(0.0)
+            mean = means[..., i : i + 1]
+            variance = variances[..., i : i + 1]
             normed = (layer_float - mean) * torch.rsqrt(variance + norm.eps)
             if getattr(norm, "weight", None) is not None:
                 normed = normed * norm.weight
             if getattr(norm, "bias", None) is not None:
                 normed = normed + norm.bias
         elif norm_family == "rmsnorm":
+            count = layer.size(-1) * model_parallel_world_size
             mean_square = packed_stats[..., i : i + 1] / count
             normed = layer_float * torch.rsqrt(mean_square + norm.eps)
             # Non-parametric RMSNorm has no scale.
@@ -237,7 +241,7 @@ def _apply_qk_norm_across_tp(
     model_parallel_world_size,
     model_parallel_group=None,
 ):
-    """Normalize TP-sharded Q and K with one packed statistics all-reduce."""
+    """Normalize TP-sharded Q and K with one packed statistics collective."""
     if query_layer.shape[:-1] != key_layer.shape[:-1]:
         raise ValueError(
             "Query and key tensors must have matching leading dimensions for "
