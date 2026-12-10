@@ -190,6 +190,7 @@ DEPRECATED_ARGS = {
     "base_shapes_file": None,
     "mup_width_scale": None,
     "mup_init_scale": None,
+    "short_seq_prob": None,
 }
 
 REMOVED_ATTENTION_TYPES = (
@@ -1855,6 +1856,22 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 "bias_gelu_fusion=True requires use_bias_in_mlp=True for GELU. "
                 "Set bias_gelu_fusion=False to use GELU without an MLP bias."
+            )
+
+        if self.gegelu_limit is not None:
+            if self.activation != "gegelu":
+                raise ValueError(
+                    "gegelu_limit is only used by activation='gegelu', but "
+                    f"activation is {self.activation!r}."
+                )
+            if self.gegelu_limit <= 0:
+                raise ValueError(
+                    f"gegelu_limit must be positive, got {self.gegelu_limit}."
+                )
+        if self.activation == "gegelu" and self.moe_num_experts > 1:
+            raise ValueError(
+                "activation='gegelu' is not supported with MoE: the expert MLPs "
+                "apply the activation without its gating and clamping."
             )
 
         norms = {self.norm}
