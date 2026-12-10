@@ -371,6 +371,7 @@ class ParallelLinear(nn.Module):
 
         self.is_rm = neox_args.train_impl == "rm"
         self.output_multiplier = output_multiplier(neox_args)
+        self.final_logit_softcapping = neox_args.final_logit_softcapping
         parallelism = neox_args.output_layer_parallelism if not self.is_rm else "row"
         if parallelism == "column":
             self.final_linear = ColumnParallelLinear(
@@ -418,7 +419,8 @@ class ParallelLinear(nn.Module):
         if self.output_multiplier != 1.0:
             hidden_states = hidden_states * self.output_multiplier
         if not self.is_rm:
-            return self.final_linear(hidden_states)
+            logits, bias = self.final_linear(hidden_states)
+            return softcap_final_logits(logits, self.final_logit_softcapping), bias
         else:
             return self.rm_linear(hidden_states)
 
@@ -1602,6 +1604,13 @@ class NormPipe(nn.Module):
             args, tuple
         ), "NormPipe should only receive a single tensor as input"
         return self.norm(args)
+
+
+def softcap_final_logits(logits, softcap):
+    """Smoothly bound output logits to ``(-softcap, softcap)`` with ``softcap * tanh(logits / softcap)``."""
+    if softcap is None:
+        return logits
+    return softcap * torch.tanh(logits / softcap)
 
 
 def parallel_lm_logits(

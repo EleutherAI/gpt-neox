@@ -513,6 +513,13 @@ def convert(
 
     ARCH = MODEL_KEYS[architecture]
 
+    if get_key(loaded_config, "final_logit_softcapping", None) is not None:
+        raise NotImplementedError(
+            "ERROR: Provided config sets final_logit_softcapping, but none of the"
+            " Huggingface architectures this script exports to soft-cap the output logits, so the"
+            " exported model would not match the NeoX model."
+        )
+
     # Each target HF architecture hardcodes one norm type (GPTNeoXForCausalLM uses LayerNorm,
     # Llama/Mistral use RMSNorm), and the NORM_KEYS mappings above assume the matching NeoX
     # parameter names ("weight"/"bias" for layernorm vs. "scale" for rmsnorm). Fail fast with
