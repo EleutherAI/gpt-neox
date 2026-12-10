@@ -513,6 +513,13 @@ def convert(
 
     ARCH = MODEL_KEYS[architecture]
 
+    qk_norm_position = get_key(loaded_config, "qk_norm_position", "pre_rope")
+    if get_key(loaded_config, "use_qk_norm", False) or qk_norm_position == "post_rope":
+        raise NotImplementedError(
+            f"Cannot export QK normalization (qk_norm_position={qk_norm_position!r}) "
+            f"to Hugging Face. The {architecture} target does not support QK normalization."
+        )
+
     # Each target HF architecture hardcodes one norm type (GPTNeoXForCausalLM uses LayerNorm,
     # Llama/Mistral use RMSNorm), and the NORM_KEYS mappings above assume the matching NeoX
     # parameter names ("weight"/"bias" for layernorm vs. "scale" for rmsnorm). Fail fast with

@@ -225,6 +225,15 @@ class NeoXArgsModel(NeoXArgsTemplate):
           norms with differently sized parameters.
     """
 
+    qk_norm_position: Literal["pre_rope", "post_rope"] = "pre_rope"
+    """
+    Where to apply QK Normalization when `use_qk_norm` is set. Choose from:
+        - "pre_rope": normalize the Q/K projections before rotary embeddings.
+        - "post_rope": normalize Q and K after rotary embeddings (if any) and right
+          before attention, as in Llama 4 Scout. New keys are normalized before
+          they enter the KV cache. Requires `qk_norm_type: "per_head"`.
+    """
+
     qk_norm_across_tp: bool = False
     """
     Compute full-projection Q and K normalization statistics across
