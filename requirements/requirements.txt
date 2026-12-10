@@ -10,7 +10,7 @@ numpy
 packaging
 pybind11>=2.6.2
 regex
-# sentencepiece 0.2.3 needs protobuf 7.36.1 or newer, and requirements-wandb.txt pins 4.25.8
+# sentencepiece 0.2.3 needs protobuf 7.36.1 or newer, and NGC 26.11 has protobuf 6.33.6
 sentencepiece<0.2.3
 six
 tiktoken>=0.1.2
