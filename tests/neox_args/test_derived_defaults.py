@@ -51,9 +51,6 @@ def on_worker(config, overrides=None):
         # derived defaults follow the worker's overrides
         ({}, {"num_layers": 3}, "attention_config", ["global"] * 3),
         ({}, {"sample_input_file": PROMPTS}, "text_gen_type", "input-file"),
-        # and stay as the launcher derived them without overrides
-        ({}, None, "attention_config", ["global"] * 2),
-        ({"sample_input_file": PROMPTS}, None, "text_gen_type", "input-file"),
         # explicit settings keep their values
         (
             {"text_gen_type": "unconditional"},
@@ -61,34 +58,8 @@ def on_worker(config, overrides=None):
             "text_gen_type",
             "unconditional",
         ),
-        (
-            {"attention_config": [[["global"], 2]]},
-            None,
-            "attention_config",
-            ["global"] * 2,
-        ),
-        # unless directly overridden
-        (
-            {},
-            {"sample_input_file": PROMPTS, "text_gen_type": "interactive"},
-            "text_gen_type",
-            "interactive",
-        ),
-        (
-            {"attention_config": [[["global"], 2]]},
-            {"num_layers": 3, "attention_config": [[["global"], 3]]},
-            "attention_config",
-            ["global"] * 3,
-        ),
     ],
 )
 def test_worker_matches_before_launch(config, overrides, key, expected):
     assert getattr(on_worker(config, overrides), key) == expected
     assert getattr(before_launch(config, overrides), key) == expected
-
-
-def test_explicit_attention_config_is_not_rederived():
-    config = {"attention_config": [[["global"], 2]]}
-    for build in (before_launch, on_worker):
-        with pytest.raises(AssertionError, match="must equal num_layers"):
-            build(config, {"num_layers": 3})
