@@ -37,7 +37,9 @@ def _round_trip(rank, port, checkpoint_dir):
     from megatron.neox_arguments import NeoXArgs
     from tests.common import BASE_CONFIG
 
+    # The test runs on the CPU, so hide GPUs: rank 1 would otherwise ask for cuda:1.
     os.environ.update(
+        CUDA_VISIBLE_DEVICES="",
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         RANK=str(rank),
