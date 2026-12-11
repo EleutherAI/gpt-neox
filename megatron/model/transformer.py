@@ -1250,6 +1250,9 @@ class ParallelSelfAttention(nn.Module):
                     seq_len += offset
                 cos, sin = self.rotary_emb(value_layer, seq_len=seq_len)
                 if self.rope_fusion:
+                    # The fused kernel takes one cos/sin row per input row, so
+                    # with a KV cache pass only the new tokens' positions.
+                    cos, sin = cos[offset:seq_len], sin[offset:seq_len]
                     query_layer, key_layer = (
                         fused_apply_rotary_pos_emb_cached(rot, cos, sin)
                         for rot in [query_rot, key_rot]
