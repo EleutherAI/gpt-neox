@@ -658,6 +658,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Use TE attention and enable delayed-scaling FP8 autocast for the whole transformer
     block. Eligible TE MLP and linear operations in the block also use FP8.
     With te_mha alone, TE attention runs in the configured model precision.
+    Attention then also runs in FP8, which needs Hopper (sm_90) or newer.
     """
 
     dim_att: int = None

@@ -29,8 +29,8 @@ def args():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0),
-    reason="FP8 checkpoint test requires Hopper or newer",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason="FP8 matmuls need Ada or newer",
 )
 @pytest.mark.parametrize("history", [1, 4])
 def test_same_version_fp8_checkpoint(integration, args, monkeypatch, history):
@@ -58,8 +58,8 @@ def test_same_version_fp8_checkpoint(integration, args, monkeypatch, history):
 
 @pytest.fixture
 def make_block(integration, monkeypatch):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0):
-        pytest.skip("FP8 attention fixture requires Hopper or newer")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
     from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
     from megatron import mpu
     from megatron.model.gpt2_model import gpt2_attention_mask_func
@@ -72,6 +72,9 @@ def make_block(integration, monkeypatch):
     monkeypatch.setattr(mpu.get_cuda_rng_tracker(), "fork", nullcontext)
 
     def build(fp8, fused_mlp=True, te_linears=False):
+        # te_fp8_mha also runs attention in FP8, which needs Hopper or newer.
+        if fp8 and torch.cuda.get_device_capability() < (9, 0):
+            pytest.skip("FP8 attention needs Hopper or newer")
         if fp8 and torch.backends.cudnn.version() < 90201:
             pytest.skip("causal FP8 attention fixture needs cuDNN 9.2.1 or newer")
         config = NeoXArgs(
