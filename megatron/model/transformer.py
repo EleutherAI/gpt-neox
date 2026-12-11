@@ -1322,9 +1322,8 @@ class ParallelTransformerLayer(nn.Module):
                 parallel_output=self.gpt_j_residual,
             )
 
-        # Transformer Engine's LayerNormMLP normalizes its own input, so a layer
-        # using it skips the post-attention norm. MoE layers never use it, since
-        # ParallelDroplessMoE has no norm of its own, and keep the norm below.
+        # TE's LayerNormMLP applies the post-attention norm itself. MoE layers
+        # don't use it, so they keep a separate norm.
         self.mlp_applies_norm = neox_args.te_layernorm_mlp and self.num_experts <= 1
 
         # Layernorm on the output of the attention layer.
