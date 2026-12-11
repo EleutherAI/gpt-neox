@@ -207,6 +207,39 @@ MUP_ARGS_REMOVED = (
 )
 
 
+def _validate_norm_across_tp_kernel(
+    prefix, label, resolved_norm, layernorm_fusion, rmsnorm_fusion
+):
+    """Reject `<prefix>_norm_across_tp` for norms whose kernels compute their
+    statistics internally, so they can't be reduced across TP ranks."""
+    flag = f"`{prefix}_norm_across_tp=True`"
+    if resolved_norm in ("te_rmsnorm", "te_layernorm"):
+        native_norm = resolved_norm[3:]
+        raise ValueError(
+            f"{flag} does not support "
+            f"`{prefix}_norm={resolved_norm!r}` because Transformer Engine "
+            "computes normalization statistics inside its kernel. Set "
+            f"`{prefix}_norm={native_norm!r}`, or disable "
+            f"`{prefix}_norm_across_tp`."
+        )
+    if resolved_norm == "rmsnorm" and rmsnorm_fusion:
+        raise ValueError(
+            f"{flag} cannot be combined with "
+            f"`rmsnorm_fusion=True` for {label} because the fused kernel computes "
+            "its statistics internally. Set `rmsnorm_fusion=False`, select "
+            f"a different native `{prefix}_norm`, or disable "
+            f"`{prefix}_norm_across_tp`."
+        )
+    if resolved_norm == "layernorm" and layernorm_fusion:
+        raise ValueError(
+            f"{flag} cannot be combined with "
+            f"`layernorm_fusion=True` for {label} because the fused kernel "
+            "computes its statistics internally. Set "
+            f"`layernorm_fusion=False`, select a different native `{prefix}_norm`, "
+            f"or disable `{prefix}_norm_across_tp`."
+        )
+
+
 def _validate_qk_norm_args(
     use_qk_norm,
     qk_norm,
@@ -250,30 +283,9 @@ def _validate_qk_norm_args(
                 "`qk_norm_type='across_heads'`. Disable the flag to use "
                 "per-head QK normalization."
             )
-        if resolved_qk_norm in ("te_rmsnorm", "te_layernorm"):
-            native_qk_norm = resolved_qk_norm[3:]
-            raise ValueError(
-                f"`qk_norm_across_tp=True` does not support "
-                f"`qk_norm={resolved_qk_norm!r}` because Transformer Engine "
-                "computes normalization statistics inside its kernel. Set "
-                f"`qk_norm={native_qk_norm!r}`, or disable "
-                "`qk_norm_across_tp`."
-            )
-        if resolved_qk_norm == "rmsnorm" and rmsnorm_fusion:
-            raise ValueError(
-                "`qk_norm_across_tp=True` cannot be combined with "
-                "`rmsnorm_fusion=True` for Q/K because the fused kernel computes "
-                "its statistics internally. Set `rmsnorm_fusion=False`, select "
-                "a different native `qk_norm`, or disable `qk_norm_across_tp`."
-            )
-        if resolved_qk_norm == "layernorm" and layernorm_fusion:
-            raise ValueError(
-                "`qk_norm_across_tp=True` cannot be combined with "
-                "`layernorm_fusion=True` for Q/K because the fused kernel "
-                "computes its statistics internally. Set "
-                "`layernorm_fusion=False`, select a different native `qk_norm`, "
-                "or disable `qk_norm_across_tp`."
-            )
+        _validate_norm_across_tp_kernel(
+            "qk", "Q/K", resolved_qk_norm, layernorm_fusion, rmsnorm_fusion
+        )
 
     effective_num_kv_heads = num_kv_heads or num_attention_heads
     if (
@@ -293,6 +305,51 @@ def _validate_qk_norm_args(
             "`qk_norm_separate=True`, use `qk_norm_type='per_head'`, or set "
             "`num_kv_heads` equal to "
             "`num_attention_heads`."
+        )
+
+
+def _validate_v_norm_args(
+    use_v_norm,
+    v_norm,
+    v_norm_type,
+    v_norm_across_tp,
+    norm,
+    layernorm_fusion,
+    rmsnorm_fusion,
+    te_mha=False,
+):
+    """Validate V normalization options before model construction."""
+    if use_v_norm and te_mha:
+        raise ValueError(
+            "`use_v_norm=True` is not supported with `te_mha`/`te_fp8_mha`: "
+            "Transformer Engine attention computes Q/K/V internally and does not "
+            "apply V normalization."
+        )
+
+    if v_norm_type not in ("per_head", "across_heads"):
+        raise ValueError(
+            f"Invalid v_norm_type {v_norm_type!r}; expected "
+            "'per_head' or 'across_heads'."
+        )
+
+    if not use_v_norm:
+        if v_norm is not None:
+            raise ValueError("Setting `v_norm` requires `use_v_norm=True`.")
+        if v_norm_type != "per_head":
+            raise ValueError("Setting `v_norm_type` requires `use_v_norm=True`.")
+        if v_norm_across_tp:
+            raise ValueError("`v_norm_across_tp=True` requires `use_v_norm=True`.")
+        return
+
+    if v_norm_across_tp:
+        if v_norm_type != "across_heads":
+            raise ValueError(
+                "`v_norm_across_tp=True` requires "
+                "`v_norm_type='across_heads'`. Disable the flag to use "
+                "per-head V normalization."
+            )
+        _validate_norm_across_tp_kernel(
+            "v", "V", v_norm or norm, layernorm_fusion, rmsnorm_fusion
         )
 
 
@@ -1687,6 +1744,17 @@ class NeoXArgs(*BASE_CLASSES):
             te_mha=self.te_mha or self.te_fp8_mha,
         )
 
+        _validate_v_norm_args(
+            use_v_norm=self.use_v_norm,
+            v_norm=self.v_norm,
+            v_norm_type=self.v_norm_type,
+            v_norm_across_tp=self.v_norm_across_tp,
+            norm=self.norm,
+            layernorm_fusion=self.layernorm_fusion,
+            rmsnorm_fusion=self.rmsnorm_fusion,
+            te_mha=self.te_mha or self.te_fp8_mha,
+        )
+
         _validate_weight_decay_args(
             weight_decay=self.weight_decay,
             weight_decay_exclude=self.weight_decay_exclude,
@@ -1694,6 +1762,26 @@ class NeoXArgs(*BASE_CLASSES):
             pos_emb=self.pos_emb,
             moe_num_experts=self.moe_num_experts,
         )
+
+        if self.moe_num_experts > 1 and self.moe_layer_indices is not None:
+            indices = self.moe_layer_indices
+            # gmlp, amlp, rwkv and mamba layers have no MLP to replace
+            valid = (
+                len(indices) > 0
+                and len(set(indices)) == len(indices)
+                and all(
+                    type(i) is int
+                    and 0 <= i < self.num_layers
+                    and self.attention_config[i]
+                    not in ("gmlp", "amlp", "rwkv", "mamba")
+                    for i in indices
+                )
+            )
+            if not valid:
+                raise ValueError(
+                    "moe_layer_indices must list distinct transformer layers, from 0 to "
+                    f"{self.num_layers - 1}; got {indices}"
+                )
 
         if self.seq_length is not None:
             if not (self.max_position_embeddings >= self.seq_length):
@@ -1877,6 +1965,8 @@ class NeoXArgs(*BASE_CLASSES):
         norms = {self.norm}
         if self.use_qk_norm:
             norms.add(self.qk_norm or self.norm)
+        if self.use_v_norm:
+            norms.add(self.v_norm or self.norm)
         if not self.use_bias_in_norms and (
             "te_layernorm" in norms or ("layernorm" in norms and self.layernorm_fusion)
         ):
@@ -1900,13 +1990,15 @@ class NeoXArgs(*BASE_CLASSES):
 
             actual_type = type(actual_value)
             if actual_type != field_def.type:
+                # plain types such as bool or int have no __origin__; only typing generics do
+                type_origin = getattr(field_def.type, "__origin__", None)
                 if (
                     actual_type == int and field_def.type == float
                 ):  # floats should be able to be configured as ints
                     continue
 
                 # for typing.Literal (i.e a list of choices) - checks that actual value is in accepted values
-                elif field_def.type.__origin__ == Literal:
+                elif type_origin == Literal:
                     accepted_values = field_def.type.__args__
                     if actual_value in accepted_values:
                         continue
@@ -1924,7 +2016,7 @@ class NeoXArgs(*BASE_CLASSES):
                         + f"{field_name}: '{actual_value}' Not in accepted values: '{accepted_values}'"
                     )
                     return False
-                elif field_def.type.__origin__ == Union:
+                elif type_origin == Union:
                     accepted_types = field_def.type.__args__
                     if actual_type in accepted_types:
                         continue
