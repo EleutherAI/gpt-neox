@@ -43,10 +43,33 @@ from glob import glob
 
 from megatron import mpu
 from megatron import print_rank_0
+from megatron.model.norms import get_norm
 from megatron.utils import natural_sort
 from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
 from pprint import pformat
+
+
+def _attention_norm_settings(neox_args):
+    settings = {}
+    for name in ("qk_norm", "v_norm"):
+        if not getattr(neox_args, f"use_{name}"):
+            settings[name] = None
+            continue
+        norm = getattr(neox_args, name) or neox_args.norm
+        _, epsilon = get_norm(neox_args, norm)
+        settings[name] = {
+            "norm": norm,
+            "epsilon": epsilon,
+            "type": getattr(neox_args, f"{name}_type"),
+            "across_tp": getattr(neox_args, f"{name}_across_tp"),
+        }
+        if name == "qk_norm" and norm not in (
+            "non_parametric_layernorm",
+            "non_parametric_rmsnorm",
+        ):
+            settings[name]["separate"] = neox_args.qk_norm_separate
+    return settings
 
 
 def check_checkpoint_args(neox_args, checkpoint_args):
@@ -181,6 +204,7 @@ def save_ds_checkpoint(iteration, model, neox_args):
     """Save a model checkpoint."""
     sd = {
         "iteration": iteration,
+        "attention_norms": _attention_norm_settings(neox_args),
         "args": {
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
@@ -431,6 +455,14 @@ def load_checkpoint(
             )
 
     # Check arguments.
+    if "attention_norms" in state_dict:
+        requested = _attention_norm_settings(neox_args)
+        for name, saved in state_dict["attention_norms"].items():
+            if saved != requested[name]:
+                raise ValueError(
+                    f"{name} mismatch: checkpoint saved {saved!r}, "
+                    f"current config requests {requested[name]!r}."
+                )
     if "args" in state_dict:
         checkpoint_args = state_dict["args"]
         check_checkpoint_args(neox_args=neox_args, checkpoint_args=checkpoint_args)
