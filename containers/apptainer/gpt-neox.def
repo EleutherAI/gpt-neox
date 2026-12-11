@@ -1,24 +1,17 @@
 Bootstrap: docker
-From: ghcr.io/astral-sh/uv:0.13.9
-Stage: uv
-
-Bootstrap: docker
 From: {{ PYTORCH_IMAGE }}
-Stage: gpt-neox
 
 %arguments
-    PYTORCH_IMAGE=nvcr.io/nvidia/pytorch:24.02-py3
+    PYTORCH_IMAGE=nvcr.io/nvidia/pytorch:26.11-py3@sha256:0d31ce7e80cda1b1f07357004530a2f41d6754a6ddae28af508134c63c59fe0b
     BUILD_FUSED_KERNELS=true
-
-%files from uv
-    /uv /usr/local/bin/uv
+    TORCH_CUDA_ARCH_LIST=8.0 8.6 8.9 9.0 10.0+PTX
 
 %files
     requirements/*.txt /requirements/
     megatron/fused_kernels /megatron/fused_kernels
 
 %labels
-    org.opencontainers.image.version "2.0"
+    org.opencontainers.image.version "3.0"
     org.opencontainers.image.authors "contact@eleuther.ai"
     org.opencontainers.image.source "https://www.github.com/eleutherai/gpt-neox"
     org.opencontainers.image.licenses "Apache-2.0"
@@ -29,7 +22,8 @@ Stage: gpt-neox
     export PIP_CONFIG_FILE=/dev/null
     export PIP_INDEX_URL=https://pypi.org/simple
     export PIP_EXTRA_INDEX_URL=""
-    export PATH=/usr/local/mpi/bin:${PATH}
+    export VIRTUAL_ENV=/opt/neox-venv
+    export PATH=/opt/neox-venv/bin:/usr/local/mpi/bin:${PATH}
     export LD_LIBRARY_PATH=/usr/local/lib:/usr/local/mpi/lib:/usr/local/mpi/lib64:${LD_LIBRARY_PATH}
     export PDSH_RCMD_TYPE=ssh
 
@@ -43,24 +37,18 @@ Stage: gpt-neox
     export PIP_CONFIG_FILE=/dev/null
     export PIP_INDEX_URL=https://pypi.org/simple
     export PIP_EXTRA_INDEX_URL=""
-
-    # Carry the NGC pip constraint file over to uv.
-    export UV_DEFAULT_INDEX=https://pypi.org/simple
-    export UV_NO_CONFIG=true
-    export UV_NO_CACHE=true
-    export UV_BREAK_SYSTEM_PACKAGES=true
-    export UV_CONSTRAINT="${PIP_CONSTRAINT:-}"
+    export PIP_DISABLE_PIP_VERSION_CHECK=1
 
     # System packages
     apt-get update -y
     apt-get install -y sudo pdsh htop tmux zstd software-properties-common \
-        nfs-common pdsh cmake htop iftop iotop ssh iputils-ping net-tools libcupti-dev \
-        libmlx4-1 infiniband-diags ibutils rdmacm-utils perftest rdma-core
+        nfs-common cmake iftop iotop ssh openssh-server iputils-ping net-tools libaio-dev \
+        libcupti-dev libmlx4-1 infiniband-diags ibutils rdmacm-utils perftest rdma-core
+    rm -rf /var/lib/apt/lists/*
     update-alternatives --install /usr/bin/python python /usr/bin/python3 1
-    uv pip install --system gpustat
 
     # SSH setup
-    mkdir /var/run/sshd
+    mkdir -p /var/run/sshd
     sed -i 's@session\s*required\s*pam_loginuid.so@session optional pam_loginuid.so@g' /etc/pam.d/sshd
     echo 'AuthorizedKeysFile     .ssh/authorized_keys' >> /etc/ssh/sshd_config
     echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config
@@ -73,7 +61,12 @@ Stage: gpt-neox
     chmod a+x /usr/local/mpi/bin/mpirun
 
     # User account
-    useradd --create-home --uid 1000 --shell /bin/bash mchorse
+    # Prefer UID 1000 for bind mounts, but Ubuntu 24.04 images already use it.
+    if getent passwd 1000 >/dev/null; then
+        useradd --create-home --shell /bin/bash mchorse
+    else
+        useradd --create-home --shell /bin/bash --uid 1000 mchorse
+    fi
     usermod -aG sudo mchorse
     echo "mchorse ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
 
@@ -82,23 +75,40 @@ Stage: gpt-neox
     echo 'Host *' > /home/mchorse/.ssh/config
     echo '    StrictHostKeyChecking no' >> /home/mchorse/.ssh/config
     echo 'export PDSH_RCMD_TYPE=ssh' >> /home/mchorse/.bashrc
-    echo 'export PATH=/home/mchorse/.local/bin:$PATH' >> /home/mchorse/.bashrc
+    echo 'export PATH=/opt/neox-venv/bin:/home/mchorse/.local/bin:$PATH' >> /home/mchorse/.bashrc
     echo 'export PATH=/usr/local/mpi/bin:$PATH' >> /home/mchorse/.bashrc
     echo 'export LD_LIBRARY_PATH=/usr/local/lib:/usr/local/mpi/lib:/usr/local/mpi/lib64:$LD_LIBRARY_PATH' >> /home/mchorse/.bashrc
 
-    # Python packages
-    uv pip install --system -r /requirements/requirements.txt
-    uv pip install --system -r /requirements/requirements-onebitadam.txt
-    uv pip install --system -r /requirements/requirements-wandb.txt
+    # TorchTitan needs datasets 3+, and NVIDIA Resiliency's gRPC tools need protobuf 6+.
+    # NeoX pins datasets 2.x and an older protobuf, so remove them.
+    python -m pip uninstall -y torchtitan nvidia-resiliency-ext grpcio-tools
+
+    # Keep NGC's torch and Transformer Engine, and install NeoX's pins in a venv
+    # that sees the system packages.
+    python -m venv --system-site-packages /opt/neox-venv
+    export VIRTUAL_ENV=/opt/neox-venv
+    export PATH=/opt/neox-venv/bin:${PATH}
+    export PIP_CONSTRAINT=/opt/neox-venv/constraints.txt
+    python -c "from importlib.metadata import version; print(*(p + '==' + version(p) for p in ('torch', 'transformer-engine')), sep='\n')" > "$PIP_CONSTRAINT"
+    printf '#!/bin/sh\nexec /opt/neox-venv/bin/python -m torch.distributed.run "$@"\n' > "$VIRTUAL_ENV/bin/torchrun"
+    chmod +x "$VIRTUAL_ENV/bin/torchrun"
+
+    python -m pip install --no-cache-dir --no-build-isolation \
+        -r /requirements/requirements.txt \
+        -r /requirements/requirements-onebitadam.txt \
+        -r /requirements/requirements-wandb.txt
+    # gpustat ships only as source, and its build needs setuptools-scm.
+    python -m pip install --no-cache-dir gpustat
 
     case '{{ BUILD_FUSED_KERNELS }}' in
         true)
-            TORCH_CUDA_ARCH_LIST="7.0 8.0 8.6 8.9 9.0+PTX" \
-                uv pip install --system --no-build-isolation /megatron/fused_kernels
+            TORCH_CUDA_ARCH_LIST='{{ TORCH_CUDA_ARCH_LIST }}' MAX_JOBS=4 \
+                python -m pip install --no-cache-dir --no-build-isolation /megatron/fused_kernels
             ;;
         false) ;;
         *) echo "BUILD_FUSED_KERNELS must be true or false" >&2; exit 1 ;;
     esac
+    rm -rf /megatron/fused_kernels
 
     # Clear staging
     mkdir -p /tmp && chmod 0777 /tmp

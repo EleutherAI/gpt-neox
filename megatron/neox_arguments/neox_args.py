@@ -692,12 +692,6 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Hybrid uses E4M3 during forward pass, E5M2 during backward pass.
     """
 
-    te_fp8_wgrad: bool = True
-    """
-    When set to False, override FP8 config options and do the wgrad computation
-    in higher precision.
-    """
-
     te_fp8_amax_history_len: int = 1
     """
     The length of the amax history window used for scaling factor computation.
@@ -717,7 +711,9 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     te_fp8_mha: bool = False
     """
-    When set to True, use the FP8 implementation of Multi Head Attention.
+    Use TE attention and run each transformer block under TE's delayed-scaling FP8 autocast,
+    so attention and any TE MLP and linear layers compute in FP8. FP8 attention needs Hopper
+    (sm_90) or newer.
     """
 
     dim_att: int = None

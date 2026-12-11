@@ -71,7 +71,7 @@ Prior to 3/9/2023, GPT-NeoX relied on [DeeperSpeed](https://github.com/EleutherA
 
 ### Host Setup
 
-This codebase has primarily developed and tested for Python 3.8-3.10, and PyTorch 1.8-2.0. This is not a strict requirement, and other versions and combinations of libraries may work.
+GPT-NeoX needs Python 3.11 or newer, because `transformers` 5 does. The container image uses NGC PyTorch 26.11.
 
 To install the remaining basic dependencies, run:
 
@@ -310,7 +310,7 @@ If you prefer to run the prebuilt container image from dockerhub, you can run th
 docker compose --project-directory . -f containers/docker/docker-compose-dockerhub.yml run gpt-neox bash
 ```
 
-Each push to main that changes the images publishes `eleutherai/gpt-neox:main`, `eleutherai/gpt-neox:main-te` (with Transformer Engine) and `eleutherai/gpt-neox:main-b200`.
+Each push to main that changes the image publishes `eleutherai/gpt-neox:main`. It includes Transformer Engine and FlashAttention, and supports Ampere, Hopper and Blackwell GPUs.
 
 #### Apptainer
 
