@@ -1744,15 +1744,13 @@ Training Arguments
 
     Default = 0.0
 
-    Dropout probability for hidden state transformer. Also used for the input embeddings unless embedding_dropout is set.
+    Dropout probability for hidden state transformer.
 
 - **embedding_dropout**: float
 
     Default = None
 
-    Dropout probability for the input embeddings, with tied or untied embeddings.
-    If unset (None), it defaults to hidden_dropout. Set it to give the embeddings their own rate,
-    e.g. 0.0 for no embedding dropout while hidden_dropout stays positive.
+    Dropout probability for the input embeddings. Defaults to hidden_dropout.
 
 - **weight_decay**: float
 
