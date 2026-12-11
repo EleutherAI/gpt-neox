@@ -559,7 +559,8 @@ _fp8_recompute_state = ContextVar("fp8_recompute_state", default=None)
 
 
 def fp8_activation_checkpoint(checkpoint_func, function, *args):
-    """Let DeeperSpeed manage activations and RNG, and identify each FP8 replay."""
+    """Activation checkpointing for FP8 blocks: the recomputation in backward reuses
+    the FP8 scales of the original forward pass."""
     if not torch.is_grad_enabled():
         return function(*args)
 

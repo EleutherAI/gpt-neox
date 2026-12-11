@@ -6,7 +6,7 @@ The image:
 
 - removes TorchTitan, NVIDIA Resiliency and gRPC tools, whose dependencies conflict with the NeoX pins
 - creates a virtual environment at `/opt/neox-venv` that sees the base image's packages, and pins NGC's `torch` and `transformer-engine` there
-- installs `requirements.txt`, `requirements-onebitadam.txt` and `requirements-wandb.txt` into that environment, and checks them with `pip check`
+- installs `requirements.txt`, `requirements-onebitadam.txt` and `requirements-wandb.txt` into that environment
 - builds the GPT-NeoX fused kernels for compute capabilities 8.0, 8.6, 8.9, 9.0 and 10.0
 
 Run the build commands from the `gpt-neox` repository root, so the recipes can read the requirements and the fused kernel sources.
