@@ -83,6 +83,7 @@ def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics
         return loss
     """
     labels, loss_mask = labels[0], labels[1]
+    compute_z_loss = z_loss != 0.0
     if _fp16:
         assert output.dtype == torch.half and loss_mask.dtype == torch.half
     if _fused:
@@ -90,28 +91,23 @@ def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics
             fused_vocab_parallel_cross_entropy,
         )
 
-        losses, penalties = fused_vocab_parallel_cross_entropy(
-            output.contiguous(),
-            labels,
-            mpu.get_model_parallel_group(),
-            z_loss=z_loss,
-            return_components=True,
+        losses = fused_vocab_parallel_cross_entropy(
+            output.contiguous(), labels, mpu.get_model_parallel_group(), compute_z_loss
         )
     elif _fp16:
-        losses, penalties = mpu.vocab_parallel_cross_entropy(
-            output.contiguous(), labels, z_loss=z_loss, return_components=True
+        losses = mpu.vocab_parallel_cross_entropy(
+            output.contiguous(), labels, compute_z_loss
         )
     else:
         # vocab_parallel_cross_entropy overwrites its input, so fp32 logits need a copy
-        losses, penalties = mpu.vocab_parallel_cross_entropy(
-            output.to(torch.float32, copy=True).contiguous(),
-            labels,
-            z_loss=z_loss,
-            return_components=True,
+        losses = mpu.vocab_parallel_cross_entropy(
+            output.to(torch.float32, copy=True).contiguous(), labels, compute_z_loss
         )
+    if compute_z_loss:
+        losses, penalties = losses
     loss_mask = loss_mask.view(-1)
     loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
-    if penalties is not None:
+    if compute_z_loss:
         penalty = torch.sum(penalties.view(-1) * loss_mask) / loss_mask.sum()
         loss = add_z_loss(loss, penalty, z_loss, metrics)
     return loss

@@ -158,13 +158,9 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         return grad_input, None, None
 
 
-def vocab_parallel_cross_entropy(
-    vocab_parallel_logits, target, z_loss=0.0, return_components=False
-):
-    """Return the per-token objective or the separate CE and raw Z-loss."""
+def vocab_parallel_cross_entropy(vocab_parallel_logits, target, compute_z_loss=False):
+    """Per-token cross entropy, and with compute_z_loss also the raw Z-loss (log Z)^2."""
     loss, penalty = _VocabParallelCrossEntropy.apply(
-        vocab_parallel_logits, target, z_loss != 0.0
+        vocab_parallel_logits, target, compute_z_loss
     )
-    if return_components:
-        return loss, penalty
-    return loss if penalty is None else loss + z_loss * penalty
+    return (loss, penalty) if compute_z_loss else loss

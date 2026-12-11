@@ -157,12 +157,11 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
 
 
 def fused_vocab_parallel_cross_entropy(
-    vocab_parallel_logits, target, tp_group, z_loss=0.0, return_components=False
+    vocab_parallel_logits, target, tp_group, compute_z_loss=False
 ):
-    """Return the per-token objective or the separate CE and raw Z-loss over ``tp_group``."""
+    """Calculate per-token CE for logits partitioned over ``tp_group``, and with
+    compute_z_loss also the raw Z-loss (log Z)^2."""
     loss, penalty = _VocabParallelCrossEntropy.apply(
-        vocab_parallel_logits, target, tp_group, z_loss != 0.0
+        vocab_parallel_logits, target, tp_group, compute_z_loss
     )
-    if return_components:
-        return loss, penalty
-    return loss if penalty is None else loss + z_loss * penalty
+    return (loss, penalty) if compute_z_loss else loss
