@@ -36,7 +36,7 @@ from megatron.model.parameterization import (
     output_multiplier,
     residual_branch_multiplier,
 )
-from megatron.model.activations import get_activation
+from megatron.model.activations import gegelu, get_activation
 from megatron.model.utils import (
     exists,
     get_fusion_type,
@@ -278,6 +278,8 @@ class ParallelMLP(nn.Module):
                 (swiglu is not None)
                 and (neox_args.activation == "swiglu")
                 and neox_args.use_flashattn_swiglu,
+                use_gegelu=neox_args.activation == "gegelu",
+                gegelu_limit=neox_args.gegelu_limit,
             )
             # auto scale so gated activations has equal parameters
             ffn_dim = int(ffn_dim * 2 / 3)
@@ -329,10 +331,14 @@ class ParallelMLP(nn.Module):
 
 
 class Gated_Activation(torch.nn.Module):
-    def __init__(self, activation_func, use_swiglu=False):
+    def __init__(
+        self, activation_func, use_swiglu=False, use_gegelu=False, gegelu_limit=None
+    ):
         super().__init__()
         self.activation_func = activation_func
         self.use_swiglu = use_swiglu
+        self.use_gegelu = use_gegelu
+        self.gegelu_limit = gegelu_limit
 
     def forward(self, x, bias=None):
         x, gate = x.chunk(2, dim=-1)
@@ -340,6 +346,10 @@ class Gated_Activation(torch.nn.Module):
             bias_1, bias_2 = bias.chunk(2, dim=-1)
             x = x + bias_1
             gate = gate + bias_2
+        if self.use_gegelu:
+            # Phi-3-small interleaves the halves in its up_proj (gate on even
+            # rows, x on odd rows); converters must move them into this layout.
+            return gegelu(x, gate, self.gegelu_limit)
         if not self.use_swiglu:
             intermediate_parallel = self.activation_func(gate)
             return intermediate_parallel * x
@@ -1248,6 +1258,18 @@ def _scale_stream(residual, multiplier):
     return residual * multiplier
 
 
+def is_moe_layer(neox_args, layer_number):
+    """Whether the decoder layer at zero-based global index `layer_number` uses MoE.
+
+    An explicit `moe_layer_indices` list overrides `moe_expert_interval`.
+    """
+    if neox_args.moe_num_experts <= 1:
+        return False
+    if neox_args.moe_layer_indices is not None:
+        return layer_number in neox_args.moe_layer_indices
+    return layer_number % neox_args.moe_expert_interval == 0
+
+
 class ParallelTransformerLayer(nn.Module):
     """A single transformer layer.
 
@@ -1285,9 +1307,7 @@ class ParallelTransformerLayer(nn.Module):
         self.residual_stream_multiplier = neox_args.residual_stream_multiplier
         self.activation = neox_args.activation
         self.num_experts = (
-            neox_args.moe_num_experts
-            if layer_number % neox_args.moe_expert_interval == 0
-            else 1
+            neox_args.moe_num_experts if is_moe_layer(neox_args, layer_number) else 1
         )
 
         if self.num_experts > 1:
