@@ -442,12 +442,9 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
             self.eps = 1.0e-8
             self.normalization = "RMSNorm"
         else:
-            # Norms TE has no type for, such as non_parametric_layernorm and
-            # scalenorm. NeoX applies the norm itself: ParallelTransformerLayer
-            # runs its input_layernorm on the input before calling this module,
-            # and input_layernorm=False below stops TE from adding a second norm.
-            # TE uses eps and normalization only when input_layernorm=True, so
-            # here they only need values TE accepts.
+            # NeoX applies norms that TE lacks (such as scalenorm) before this
+            # module, and input_layernorm=False keeps TE from adding one, so TE
+            # ignores these two values.
             _, self.eps = get_norm(neox_args)
             self.normalization = "LayerNorm"
 
