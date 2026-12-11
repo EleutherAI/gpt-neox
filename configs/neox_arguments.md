@@ -766,9 +766,7 @@ Model Arguments
 
     Default = False
 
-    If true, the output layer (LM head) has a bias, as in Phi-1, Phi-1.5, Phi-2, GPT-J and CodeGen.
-    The bias starts at zero and is split over the vocab across tensor-parallel ranks, like the
-    LM head weight. Requires no_weight_tying=True, and does not apply to the reward model head.
+    Add a bias to the output layer (LM head), as in Phi-2 and GPT-J. Requires no_weight_tying=True.
     Under mup and completep the bias is not scaled with width.
 
 - **soft_prompt_tuning**: dict

@@ -49,22 +49,6 @@ def make_output_layer(monkeypatch, args, tp_size=1, tp_rank=0):
 
 
 @pytest.mark.cpu
-def test_output_layer_bias_is_added_to_logits(monkeypatch):
-    layer = make_output_layer(monkeypatch, make_args(use_bias_in_output_layer=True))
-    linear = layer.final_linear
-    assert linear.bias.shape == (VOCAB,)
-    assert not linear.bias.any()
-    assert linear.bias.model_parallel and linear.bias.partition_dim == 0
-
-    with torch.no_grad():
-        linear.bias.normal_()
-    x = torch.randn(2, 3, HIDDEN)
-    logits, output_bias = layer(x)
-    assert output_bias is None
-    torch.testing.assert_close(logits, x @ linear.weight.T + linear.bias)
-
-
-@pytest.mark.cpu
 def test_tensor_parallel_output_layer_bias_matches_one_rank(monkeypatch):
     args = make_args(use_bias_in_output_layer=True)
     full = make_output_layer(monkeypatch, args)

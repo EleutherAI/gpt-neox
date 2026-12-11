@@ -395,7 +395,7 @@ class ParallelLinear(nn.Module):
                 #     neox_args=neox_args,
                 #     input_size=neox_args.hidden_size,
                 #     output_size=neox_args.padded_vocab_size,
-                #     bias=neox_args.use_bias_in_output_layer,
+                #     bias=False,
                 #     input_is_parallel=False,
                 #     init_method=init_method,
                 #     parallel_output=parallel_output,
