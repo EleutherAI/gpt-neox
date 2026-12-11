@@ -26,7 +26,13 @@ import torch.multiprocessing as mp
 
 import megatron.model.transformer as transformer
 from megatron import mpu
-from megatron.model.norms import NonParametricLayernorm, RMSNorm, ScaleNorm, get_norm
+from megatron.model.norms import (
+    NonParametricLayernorm,
+    NonParametricRMSNorm,
+    RMSNorm,
+    ScaleNorm,
+    get_norm,
+)
 from megatron.model.utils import mark_norms_for_sequence_parallel_grad_sync
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_qk_norm_args
@@ -499,6 +505,9 @@ def _make_norm_with_matching_shard(norm_type, local_size, rank, device):
     elif norm_type == "non_parametric_layernorm":
         local_norm = NonParametricLayernorm([local_size], eps=eps).to(device)
         full_norm = NonParametricLayernorm([full_size], eps=eps).to(device)
+    elif norm_type == "non_parametric_rmsnorm":
+        local_norm = NonParametricRMSNorm([local_size], eps=eps).to(device)
+        full_norm = NonParametricRMSNorm([full_size], eps=eps).to(device)
     else:
         local_norm = ScaleNorm([local_size], eps=eps).to(device)
         full_norm = ScaleNorm([full_size], eps=eps).to(device)
@@ -586,6 +595,7 @@ def _run_distributed_qk_norm_test(rank, world_size, store_path):
             "rmsnorm",
             "layernorm",
             "non_parametric_layernorm",
+            "non_parametric_rmsnorm",
             "scalenorm",
         ):
             local_query = (

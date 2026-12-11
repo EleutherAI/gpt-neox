@@ -300,6 +300,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+    if get_key(neox_config, "use_v_norm", False):
+        raise NotImplementedError(
+            f"use_v_norm=True is not supported by the '{architecture}' export: "
+            "its HF model class does not normalize the attention values, so the "
+            "exported model would not match the NeoX model."
+        )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -534,6 +540,13 @@ def convert(
             f"ERROR: Provided config uses norm '{norm_type}', but conversion to the Huggingface"
             f" {architecture} architecture requires 'rmsnorm' / 'te_rmsnorm', the only norm"
             " supported by these Huggingface model classes."
+        )
+
+    if get_key(loaded_config, "activation", "gelu") == "gegelu":
+        raise NotImplementedError(
+            "activation='gegelu' (Phi-3-small's MLP activation) cannot be exported:"
+            " none of the supported Huggingface architectures (neox, llama, mistral)"
+            " implement it."
         )
 
     hf_config = create_config(
