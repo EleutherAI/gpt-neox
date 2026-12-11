@@ -275,7 +275,16 @@ Mixture of Expert (MoE) Arguments
 
     Default = 1
 
-    Have one MoE layer every expert_interval layers
+    Have one MoE layer every expert_interval layers. Ignored when moe_layer_indices is set.
+
+- **moe_layer_indices**: list
+
+    Default = None
+
+    Zero-based global decoder layer indices (0 to num_layers - 1) that use an MoE block instead of a dense MLP,
+    e.g. [1, 3, 5]. Overrides moe_expert_interval when set. If None, moe_expert_interval decides which layers use MoE.
+    Each index must be unique and point to a transformer layer (not a gmlp, amlp, rwkv or mamba layer).
+    Ignored when moe_num_experts is 1.
 
 - **moe_top_k**: int
 
@@ -385,23 +394,24 @@ Model Arguments
 
     Maximum number of position embeddings to use. This is the size of position embedding.
 
-- **norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
+- **norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'non_parametric_rmsnorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
 
     Default = layernorm
 
-    Normalization layer to use. Choose from "layernorm", "rmsnorm", "non_parametric_layernorm", "scalenorm", "te_rmsnorm", "te_layernorm".
+    Normalization layer to use. Choose from "layernorm", "rmsnorm", "non_parametric_layernorm", "non_parametric_rmsnorm", "scalenorm", "te_rmsnorm", "te_layernorm".
+    The non-parametric variants have no learned weight or bias.
 
 - **layernorm_fusion**: bool
 
     Default = False
 
-    Use the fused layer norm kernel when `norm` or `qk_norm` is `layernorm`.
+    Use the fused layer norm kernel when `norm`, `qk_norm` or `v_norm` is `layernorm`.
 
 - **rmsnorm_fusion**: bool
 
     Default = False
 
-    Use the fused RMS norm kernel when `norm` or `qk_norm` is `rmsnorm`.
+    Use the fused RMS norm kernel when `norm`, `qk_norm` or `v_norm` is `rmsnorm`.
 
 - **use_qk_norm**: bool
 
@@ -409,7 +419,7 @@ Model Arguments
 
     Use QK Normalization
 
-- **qk_norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
+- **qk_norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'non_parametric_rmsnorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
 
     Default = None
 
@@ -456,6 +466,47 @@ Model Arguments
     when `use_qk_norm` is set. When False, query and key share a single norm.
     GQA/MQA with "across_heads" QK normalization requires this to be True because
     the query and key norm parameter shapes differ; otherwise an error is raised.
+
+- **use_v_norm**: bool
+
+    Default = False
+
+    Normalize the attention values right after the V projection, the way
+    `use_qk_norm` normalizes queries and keys (e.g. Gemma 4). V is normalized
+    before it is written to the KV cache. Not supported with `te_mha` /
+    `te_fp8_mha`.
+
+- **v_norm**: typing.Literal['layernorm', 'rmsnorm', 'non_parametric_layernorm', 'non_parametric_rmsnorm', 'scalenorm', 'te_rmsnorm', 'te_layernorm']
+
+    Default = None
+
+    Normalization to use for V. When unset, this inherits `norm`, as `qk_norm`
+    does. It does not have to match the Q/K normalization; Gemma 4, for example,
+    uses "non_parametric_rmsnorm" for V alongside a learned RMSNorm for Q/K.
+    Requires `use_v_norm`.
+
+- **v_norm_type**: typing.Literal['per_head', 'across_heads']
+
+    Default = per_head
+
+    How to apply V Normalization when `use_v_norm` is set. Choose from:
+        - "per_head": normalize each head independently over the head dimension,
+          i.e. over [*, H], with one set of norm weights shared by all heads.
+        - "across_heads": normalize over all of this rank's KV heads jointly,
+          i.e. over [*, N_kv * H]. Under tensor parallelism this is rank-local
+          by default; enable `v_norm_across_tp` to compute the normalization
+          statistics over the full TP-sharded V projection.
+
+- **v_norm_across_tp**: bool
+
+    Default = False
+
+    Compute full-projection V normalization statistics across tensor-parallel
+    ranks when `v_norm_type` is "across_heads", like `qk_norm_across_tp` does
+    for Q and K. Requires `use_v_norm`. Fused and Transformer Engine V norms are
+    not supported with this flag because their kernels compute statistics
+    internally; select a native `v_norm`, disable norm fusion, or leave this
+    flag disabled.
 
 - **layernorm_epsilon**: float
 

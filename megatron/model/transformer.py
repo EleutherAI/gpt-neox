@@ -93,8 +93,8 @@ torch._C._jit_override_can_fuse_on_gpu(True)
 """
 
 
-def _qk_norm_family(norm_type):
-    if norm_type == "rmsnorm":
+def _norm_family(norm_type):
+    if norm_type in ("rmsnorm", "non_parametric_rmsnorm"):
         return "rmsnorm"
     if norm_type in ("layernorm", "non_parametric_layernorm"):
         return "layernorm"
@@ -103,27 +103,114 @@ def _qk_norm_family(norm_type):
     raise ValueError(f"norm {norm_type} not recognized")
 
 
-def _configure_qk_norm_tp_grads(
-    q_norm, k_norm, qk_norm_type, norm_type, across_tp, world_size
-):
-    """Set how each Q/K norm parameter's gradient is handled across TP ranks."""
-    parameters = list(q_norm.parameters())
-    if k_norm is not q_norm:
-        parameters += list(k_norm.parameters())
+def _configure_attn_norm_tp_grads(norms, norm_layout, norm_type, across_tp, world_size):
+    """Set how each Q/K/V norm parameter's gradient is handled across TP ranks.
+
+    `norm_layout` is the `qk_norm_type` / `v_norm_type` the norms were built for.
+    A norm passed more than once (e.g. a Q/K norm shared by Q and K) is handled once.
+    """
+    # dict.fromkeys dedups by module identity while keeping order.
+    parameters = [
+        parameter for norm in dict.fromkeys(norms) for parameter in norm.parameters()
+    ]
     for parameter in parameters:
         # Handled per mode below, so opt out of the generic sequence-parallel hook.
         parameter.skip_sequence_parallel_grad_sync = True
         if world_size == 1:
             continue
-        if qk_norm_type == "per_head":
+        if norm_layout == "per_head":
             # Replicated on every rank, but each rank only sees its own heads.
             parameter.register_hook(reduce_weight_grads_from_model_parallel_region)
         elif not (across_tp and norm_type == "scalenorm"):
             # Each rank owns a slice. (Cross-TP ScaleNorm's g is replicated and
-            # already summed in _apply_qk_norm_across_tp.)
+            # already summed in _apply_norms_across_tp.)
             parameter.model_parallel = True
             parameter.partition_dim = 0
             parameter.partition_stride = 1
+
+
+def _configure_qk_norm_tp_grads(
+    q_norm, k_norm, qk_norm_type, norm_type, across_tp, world_size
+):
+    """Set how each Q/K norm parameter's gradient is handled across TP ranks."""
+    _configure_attn_norm_tp_grads(
+        (q_norm, k_norm), qk_norm_type, norm_type, across_tp, world_size
+    )
+
+
+def _apply_norms_across_tp(
+    layers,
+    norms,
+    norm_type,
+    model_parallel_world_size,
+    model_parallel_group=None,
+):
+    """Normalize TP-sharded tensors with one packed statistics all-reduce.
+
+    Each tensor in `layers` is normalized over its last dimension, as if that
+    dimension were gathered from every TP rank, by the norm at the same index
+    of `norms`. All of the tensors' statistics are packed into a single
+    collective. The differentiable collective performs the corresponding packed
+    reduction in backward so gradients include contributions from every TP shard.
+    """
+    if any(layer.shape[:-1] != layers[0].shape[:-1] for layer in layers[1:]):
+        raise ValueError(
+            "Tensors must have matching leading dimensions for cross-TP "
+            "normalization."
+        )
+
+    norm_family = _norm_family(norm_type)
+    floats = [layer.float() for layer in layers]
+    stats = []
+    for layer_float in floats:
+        if norm_family == "layernorm":
+            # LayerNorm needs both first and second moments. Raw moments allow
+            # all statistics to use one standard SUM all-reduce.
+            stats.append(layer_float.sum(dim=-1))
+        # RMSNorm and ScaleNorm only need the second moment / squared L2 norm.
+        stats.append(layer_float.pow(2).sum(dim=-1))
+    packed_stats = torch.stack(stats, dim=-1)
+    if model_parallel_world_size > 1:
+        packed_stats = differentiable_all_reduce(
+            packed_stats,
+            op=torch.distributed.ReduceOp.SUM,
+            group=model_parallel_group,
+        )
+
+    if norm_family == "scalenorm":
+        # ScaleNorm's scalar g is replicated, unlike the vector affine
+        # parameters of the other norms. Copy it through the TP autograd region
+        # so its gradient is summed across ranks. Packing every tensor's g keeps
+        # this to one additional backward-only reduction.
+        scales = torch.stack([norm.g[0] for norm in norms])
+        if model_parallel_world_size > 1:
+            scales = mpu.copy_to_model_parallel_region(scales)
+
+    outputs = []
+    for i, (layer, layer_float, norm) in enumerate(zip(layers, floats, norms)):
+        count = layer.size(-1) * model_parallel_world_size
+        if norm_family == "layernorm":
+            mean = packed_stats[..., 2 * i : 2 * i + 1] / count
+            # Raw-moment variance can be slightly negative from floating-point cancellation.
+            variance = (
+                packed_stats[..., 2 * i + 1 : 2 * i + 2] / count - mean.pow(2)
+            ).clamp_min(0.0)
+            normed = (layer_float - mean) * torch.rsqrt(variance + norm.eps)
+            if getattr(norm, "weight", None) is not None:
+                normed = normed * norm.weight
+            if getattr(norm, "bias", None) is not None:
+                normed = normed + norm.bias
+        elif norm_family == "rmsnorm":
+            mean_square = packed_stats[..., i : i + 1] / count
+            normed = layer_float * torch.rsqrt(mean_square + norm.eps)
+            # Non-parametric RMSNorm has no scale.
+            if getattr(norm, "scale", None) is not None:
+                normed = normed * norm.scale
+        else:
+            l2_norm = packed_stats[..., i : i + 1].sqrt().clamp_min(norm.eps)
+            normed = layer_float / l2_norm * scales[i]
+        outputs.append(normed.to(layer.dtype))
+    return outputs
 
 
 def _apply_qk_norm_across_tp(
@@ -135,100 +222,20 @@ def _apply_qk_norm_across_tp(
     model_parallel_world_size,
     model_parallel_group=None,
 ):
-    """Normalize TP-sharded Q and K with one packed statistics all-reduce.
-
-    The differentiable collective performs the corresponding packed reduction
-    in backward so gradients include contributions from every TP shard.
-    """
+    """Normalize TP-sharded Q and K with one packed statistics all-reduce."""
     if query_layer.shape[:-1] != key_layer.shape[:-1]:
         raise ValueError(
             "Query and key tensors must have matching leading dimensions for "
             "cross-TP QK normalization."
         )
-
-    norm_family = _qk_norm_family(norm_type)
-    query_dtype = query_layer.dtype
-    key_dtype = key_layer.dtype
-    query_float = query_layer.float()
-    key_float = key_layer.float()
-    if norm_family == "layernorm":
-        # LayerNorm needs both first and second moments. Keep Q and K separate
-        # while packing all four statistics into the same collective.
-        # Raw moments allow all statistics to use one standard SUM all-reduce.
-        packed_stats = torch.stack(
-            (
-                query_float.sum(dim=-1),
-                query_float.pow(2).sum(dim=-1),
-                key_float.sum(dim=-1),
-                key_float.pow(2).sum(dim=-1),
-            ),
-            dim=-1,
-        )
-    else:
-        # RMSNorm and ScaleNorm only need the second moment / squared L2 norm.
-        packed_stats = torch.stack(
-            (
-                query_float.pow(2).sum(dim=-1),
-                key_float.pow(2).sum(dim=-1),
-            ),
-            dim=-1,
-        )
-    if model_parallel_world_size > 1:
-        packed_stats = differentiable_all_reduce(
-            packed_stats,
-            op=torch.distributed.ReduceOp.SUM,
-            group=model_parallel_group,
-        )
-
-    query_count = query_layer.size(-1) * model_parallel_world_size
-    key_count = key_layer.size(-1) * model_parallel_world_size
-
-    if norm_family == "layernorm":
-        query_mean = packed_stats[..., 0:1] / query_count
-        # Raw-moment variance can be slightly negative from floating-point cancellation.
-        query_variance = (
-            packed_stats[..., 1:2] / query_count - query_mean.pow(2)
-        ).clamp_min(0.0)
-        key_mean = packed_stats[..., 2:3] / key_count
-        key_variance = (packed_stats[..., 3:4] / key_count - key_mean.pow(2)).clamp_min(
-            0.0
-        )
-        query_normed = (query_float - query_mean) * torch.rsqrt(
-            query_variance + q_layernorm.eps
-        )
-        key_normed = (key_float - key_mean) * torch.rsqrt(
-            key_variance + k_layernorm.eps
-        )
-        if q_layernorm.weight is not None:
-            query_normed = query_normed * q_layernorm.weight
-        if q_layernorm.bias is not None:
-            query_normed = query_normed + q_layernorm.bias
-        if k_layernorm.weight is not None:
-            key_normed = key_normed * k_layernorm.weight
-        if k_layernorm.bias is not None:
-            key_normed = key_normed + k_layernorm.bias
-    elif norm_family == "rmsnorm":
-        query_mean_square = packed_stats[..., 0:1] / query_count
-        key_mean_square = packed_stats[..., 1:2] / key_count
-        query_normed = query_float * torch.rsqrt(query_mean_square + q_layernorm.eps)
-        key_normed = key_float * torch.rsqrt(key_mean_square + k_layernorm.eps)
-        query_normed = query_normed * q_layernorm.scale
-        key_normed = key_normed * k_layernorm.scale
-    else:
-        query_l2_norm = packed_stats[..., 0:1].sqrt().clamp_min(q_layernorm.eps)
-        key_l2_norm = packed_stats[..., 1:2].sqrt().clamp_min(k_layernorm.eps)
-
-        # ScaleNorm's scalar g is replicated, unlike the vector affine
-        # parameters above. Copy it through the TP autograd region so its
-        # gradient is summed across ranks. Packing Q and K keeps this to one
-        # additional backward-only reduction even when their norms are separate.
-        scale = torch.stack((q_layernorm.g[0], k_layernorm.g[0]))
-        if model_parallel_world_size > 1:
-            scale = mpu.copy_to_model_parallel_region(scale)
-        query_normed = query_float / query_l2_norm * scale[0]
-        key_normed = key_float / key_l2_norm * scale[1]
-
-    return query_normed.to(query_dtype), key_normed.to(key_dtype)
+    query_layer, key_layer = _apply_norms_across_tp(
+        (query_layer, key_layer),
+        (q_layernorm, k_layernorm),
+        norm_type,
+        model_parallel_world_size,
+        model_parallel_group,
+    )
+    return query_layer, key_layer
 
 
 class ParallelMLP(nn.Module):
@@ -502,6 +509,12 @@ class ParallelSelfAttention(nn.Module):
         self.qk_norm_model_parallel_world_size = world_size
         self.qk_norm_name = neox_args.qk_norm or neox_args.norm
 
+        self.use_v_norm = neox_args.use_v_norm
+        self.v_norm_type = neox_args.v_norm_type
+        self.v_norm_across_tp = neox_args.v_norm_across_tp
+        self.v_norm_model_parallel_world_size = world_size
+        self.v_norm_name = neox_args.v_norm or neox_args.norm
+
         self.sliding_window_width = neox_args.sliding_window_width
 
         if (
@@ -565,6 +578,32 @@ class ParallelSelfAttention(nn.Module):
                 self.qk_norm_type,
                 self.qk_norm_name,
                 self.qk_norm_across_tp,
+                world_size,
+            )
+
+        # V Normalization (e.g. Gemma 4)
+        if self.use_v_norm:
+            norm, eps = get_norm(neox_args, self.v_norm_name)
+            if self.v_norm_type == "per_head":
+                # "per_head": normalize over [*, H], one norm shared by all heads
+                v_norm_size = self.hidden_size_per_attention_head
+            elif self.v_norm_type == "across_heads":
+                # "across_heads": normalize over this rank's KV heads, [*, N_kv * H]
+                v_norm_size = (
+                    self.num_kv_heads_per_partition
+                    * self.hidden_size_per_attention_head
+                )
+            else:
+                raise ValueError(
+                    f"Invalid v_norm_type {self.v_norm_type!r}; "
+                    "expected 'per_head' or 'across_heads'."
+                )
+            self.v_layernorm = norm([v_norm_size], eps=eps)
+            _configure_attn_norm_tp_grads(
+                (self.v_layernorm,),
+                self.v_norm_type,
+                self.v_norm_name,
+                self.v_norm_across_tp,
                 world_size,
             )
 
@@ -1017,6 +1056,37 @@ class ParallelSelfAttention(nn.Module):
             )
         return query_layer, key_layer
 
+    def v_norm(self, value_layer):
+        # [sq, b, kvp, hn]
+        if not self.use_v_norm:
+            return value_layer
+        if self.v_norm_type == "per_head":
+            return self.v_layernorm(value_layer)
+        if self.v_norm_type == "across_heads":
+            # Flatten heads into the last dim so the norm reduces over [*, N_kv * H]
+            v_shape = value_layer.shape
+            value_layer = value_layer.reshape(*v_shape[:-2], -1)
+            if self.v_norm_across_tp:
+                model_parallel_group = (
+                    mpu.get_model_parallel_group()
+                    if self.v_norm_model_parallel_world_size > 1
+                    else None
+                )
+                (value_layer,) = _apply_norms_across_tp(
+                    (value_layer,),
+                    (self.v_layernorm,),
+                    self.v_norm_name,
+                    self.v_norm_model_parallel_world_size,
+                    model_parallel_group,
+                )
+            else:
+                value_layer = self.v_layernorm(value_layer)
+            return value_layer.view(*v_shape)
+        raise ValueError(
+            f"Invalid v_norm_type {self.v_norm_type!r}; "
+            "expected 'per_head' or 'across_heads'."
+        )
+
     def gqa_project(self, hidden_states, attention_mask, layer_past=None):
         # QKV projection and separation into separate Q/K/V layers for GQA,
         # where KV projections may be smaller than Q projection.
@@ -1069,8 +1139,9 @@ class ParallelSelfAttention(nn.Module):
 
         value_layer = value_layer.view(*new_kv_shape)
 
-        # QK norm before repeating KV heads
+        # QK norm and V norm before repeating KV heads
         query_layer, key_layer = self.qk_norm(query_layer, key_layer)
+        value_layer = self.v_norm(value_layer)
 
         # if not using Flash attention, we repeat K/V heads to match Q head counts
         if not self.use_flash_attention:
@@ -1131,11 +1202,12 @@ class ParallelSelfAttention(nn.Module):
                 mixed_x_layer, 3
             )
             query_layer, key_layer = self.qk_norm(query_layer, key_layer)
+            value_layer = self.v_norm(value_layer)
         else:
             # Grouped Query Attention (GQA) - specific logic for performing QKV proj
             # and separating out Q, K, and V outputs.
 
-            # gqa_project does qk layernorm inside
+            # gqa_project does qk layernorm and v layernorm inside
             # output shapes: 1 x [sq, b, np, hn], 2 x [sq, b, kvp, hn] if using flash
             query_layer, key_layer, value_layer = self.gqa_project(
                 hidden_states, attention_mask, layer_past=layer_past
@@ -1251,6 +1323,18 @@ def _scale_branch(output, bias, multiplier):
     return output * multiplier, None if bias is None else bias * multiplier
 
 
+def is_moe_layer(neox_args, layer_number):
+    """Whether the decoder layer at zero-based global index `layer_number` uses MoE.
+
+    An explicit `moe_layer_indices` list overrides `moe_expert_interval`.
+    """
+    if neox_args.moe_num_experts <= 1:
+        return False
+    if neox_args.moe_layer_indices is not None:
+        return layer_number in neox_args.moe_layer_indices
+    return layer_number % neox_args.moe_expert_interval == 0
+
+
 class ParallelTransformerLayer(nn.Module):
     """A single transformer layer.
 
@@ -1287,9 +1371,7 @@ class ParallelTransformerLayer(nn.Module):
         self.residual_multiplier = residual_multiplier(neox_args)
         self.activation = neox_args.activation
         self.num_experts = (
-            neox_args.moe_num_experts
-            if layer_number % neox_args.moe_expert_interval == 0
-            else 1
+            neox_args.moe_num_experts if is_moe_layer(neox_args, layer_number) else 1
         )
 
         if self.num_experts > 1:
