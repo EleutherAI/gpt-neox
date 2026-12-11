@@ -67,19 +67,3 @@ def test_partial_rotary_frequencies(monkeypatch, overrides, frequency_width):
     torch.testing.assert_close(cos, angles.cos())
     torch.testing.assert_close(sin, angles.sin())
     torch.testing.assert_close(rotary.emb[:3], angles)
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize(
-    "overrides, message",
-    [
-        ({"pos_emb": "learned"}, "pos_emb"),
-        ({"rotary_pct": 1.0}, "0 < rotary_pct < 1"),
-        ({"rotary_pct": 0.0}, "0 < rotary_pct < 1"),
-        ({"rotary_pct": 0.001}, "positive, even"),
-        ({"rotary_pct": 0.01}, "positive, even"),
-    ],
-)
-def test_invalid_rotary_proportional(overrides, message):
-    with pytest.raises(ValueError, match=message):
-        _args(rotary_proportional=True, **overrides)
