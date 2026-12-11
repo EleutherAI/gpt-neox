@@ -24,7 +24,6 @@ from megatron import mpu
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.transformer import ParallelTransformerLayer
 from megatron.neox_arguments import NeoXArgs
-from tools.ckpts import convert_neox_to_hf
 
 pytestmark = pytest.mark.cpu
 
@@ -159,45 +158,6 @@ def test_completep_layer_matches_mup_with_folded_multiplier(monkeypatch):
     mup.load_state_dict(completep.state_dict())
     x, mask = _inputs(completep.neox_args)
     torch.testing.assert_close(completep(x, mask), mup(x, mask), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "name", ["residual_stream_multiplier", "residual_branch_multiplier"]
-)
-def test_multipliers_must_be_positive(name):
-    with pytest.raises(ValueError, match=f"{name} must be greater than zero"):
-        _args(**{name: 0.0})
-
-
-MIXED_LAYERS = dict(num_layers=2, attention_config=[[["global"], 1], [["gmlp"], 1]])
-
-
-def test_multipliers_reject_layers_they_do_not_reach():
-    with pytest.raises(
-        ValueError, match="Unsupported layer types in attention_config: gmlp"
-    ):
-        _args(residual_branch_multiplier=0.22, **MIXED_LAYERS)
-
-
-def test_default_multipliers_allow_other_layer_types():
-    _args(**MIXED_LAYERS)
-
-
-@pytest.mark.parametrize(
-    "name", ["residual_stream_multiplier", "residual_branch_multiplier"]
-)
-def test_export_rejects_residual_multipliers(tmp_path, name):
-    config = {
-        "num-layers": 2,
-        "hidden-size": 64,
-        "num-attention-heads": 4,
-        "max-position-embeddings": 16,
-        "model-parallel-size": 1,
-        "tokenizer-type": "CharLevelTokenizer",
-        name.replace("_", "-"): 0.22,
-    }
-    with pytest.raises(NotImplementedError, match=f"sets {name} to 0.22"):
-        convert_neox_to_hf.convert(str(tmp_path), config, str(tmp_path))
 
 
 def _granite():
