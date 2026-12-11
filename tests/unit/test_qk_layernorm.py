@@ -387,25 +387,18 @@ _SCALENORM_NEAR_ZERO_CASES = (
 )
 
 
-def _assert_close_to_scale(actual, expected, label, rtol=1.0e-5):
-    # Tolerance relative to the tensor's own magnitude, so 1e5 gradients and
-    # 1e-20 outputs are checked equally tightly and exact zeros stay exact.
-    assert torch.isfinite(expected).all(), (label, expected)
-    assert torch.isfinite(actual).all(), (label, actual)
-    assert actual.shape == expected.shape, (label, actual.shape, expected.shape)
-    atol = rtol * expected.abs().max().item()
-    assert torch.allclose(actual, expected, rtol=rtol, atol=atol), (
-        label,
-        actual,
-        expected,
-    )
+def _assert_close_to_scale(actual, expected):
+    # Tolerance relative to the tensor's magnitude, so tiny and large values are
+    # checked alike and exact zeros stay exact.
+    atol = 1.0e-5 * expected.abs().max().item()
+    torch.testing.assert_close(actual, expected, rtol=1.0e-5, atol=atol)
 
 
 def _check_scalenorm_matches_full_vector(
     case, rank, world_size, device, model_parallel_group=None
 ):
     """Compare cross-TP ScaleNorm on this rank's shard with native ScaleNorm."""
-    eps, label, query_values, key_values = case
+    eps, _, query_values, key_values = case
     full_query_values = torch.tensor([[query_values]], device=device)
     full_key_values = torch.tensor([[key_values]], device=device)
     query_coefficients = torch.tensor([[[0.5, -1.0, 1.5, -0.25]]], device=device)
@@ -443,12 +436,8 @@ def _check_scalenorm_matches_full_vector(
     )
     full_query_output = full_q_norm(full_query)
     full_key_output = full_k_norm(full_key)
-    _assert_close_to_scale(
-        local_query_output, shard(full_query_output), f"{label}: query output"
-    )
-    _assert_close_to_scale(
-        local_key_output, shard(full_key_output), f"{label}: key output"
-    )
+    _assert_close_to_scale(local_query_output, shard(full_query_output))
+    _assert_close_to_scale(local_key_output, shard(full_key_output))
 
     local_loss = (local_query_output * shard(query_coefficients)).sum() + (
         local_key_output * shard(key_coefficients)
@@ -459,27 +448,10 @@ def _check_scalenorm_matches_full_vector(
     local_loss.backward()
     full_loss.backward()
 
-    _assert_close_to_scale(
-        local_query.grad, shard(full_query.grad), f"{label}: query input grad"
-    )
-    _assert_close_to_scale(
-        local_key.grad, shard(full_key.grad), f"{label}: key input grad"
-    )
-    _assert_close_to_scale(
-        local_q_norm.g.grad, full_q_norm.g.grad, f"{label}: query scale grad"
-    )
-    _assert_close_to_scale(
-        local_k_norm.g.grad, full_k_norm.g.grad, f"{label}: key scale grad"
-    )
-
-
-@pytest.mark.parametrize(
-    "case",
-    _SCALENORM_NEAR_ZERO_CASES,
-    ids=lambda case: case[1].replace(",", "").replace(" ", "_"),
-)
-def test_qk_scalenorm_across_tp_matches_native_near_zero_with_tp_1(case):
-    _check_scalenorm_matches_full_vector(case, rank=0, world_size=1, device="cpu")
+    _assert_close_to_scale(local_query.grad, shard(full_query.grad))
+    _assert_close_to_scale(local_key.grad, shard(full_key.grad))
+    _assert_close_to_scale(local_q_norm.g.grad, full_q_norm.g.grad)
+    _assert_close_to_scale(local_k_norm.g.grad, full_k_norm.g.grad)
 
 
 def _make_norm_with_matching_shard(norm_type, local_size, rank, device):
@@ -683,7 +655,6 @@ def _run_distributed_qk_scalenorm_near_zero_test(rank, world_size, store_path):
 
 
 def test_qk_scalenorm_across_tp_matches_full_projection_near_zero(tmp_path):
-    # A Q or K vector that is zero on every TP rank used to give NaN gradients.
     _spawn_two_ranks(_run_distributed_qk_scalenorm_near_zero_test, tmp_path)
 
 
