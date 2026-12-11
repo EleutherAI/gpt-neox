@@ -2,6 +2,11 @@
 # and https://github.com/huggingface/smollm/blob/main/text/pretraining/smollm2/config_smollm2_1B.yaml
 #
 # Same shape as SmolLM-1.7B.
+#
+# The RoPE base (10000) and the 2048-token context are those of the pretraining
+# stage in the config above. The released model was then trained on longer
+# contexts with a larger RoPE base; see rope_theta and max_position_embeddings in
+# its HF config.json before continuing from the released weights.
 
 {
   "pipe_parallel_size": 1,
