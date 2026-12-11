@@ -753,24 +753,16 @@ Model Arguments
 
     Default = 1.0
 
-    Multiply the skip connection (the residual stream entering each add) by this value:
+    Multiply the residual stream by this value at each residual add in transformer layers:
       x = residual_stream_multiplier * x + residual_branch_multiplier * branch(x)
-    The sequential layout scales it before the attention add and before the MLP add.
-    The gpt_j_residual layout has one add per layer and scales it once. Must be finite
-    and positive. Applies to transformer layers only, not to gmlp, amlp, mamba or rwkv layers.
 
 - **residual_branch_multiplier**: float
 
     Default = 1.0
 
-    Multiply the attention and MLP outputs (branch(x)), including their biases, by this
-    value before they are added to the residual stream:
-      x = residual_stream_multiplier * x + residual_branch_multiplier * branch(x)
-    This applies in both the sequential and gpt_j_residual layouts. It multiplies the
-    completep depth multiplier, so it works under sp, mup and completep. Must be finite
-    and positive. Applies to transformer layers only, not to gmlp, amlp, mamba or rwkv
-    layers. Granite's HF residual_multiplier maps to this (0.22 for its 40-layer models,
-    0.263 for Granite 4.0 350M).
+    Multiply the attention and MLP outputs, including their biases, by this value before each
+    residual add in transformer layers (see residual_stream_multiplier). Under completep it also
+    multiplies the depth multiplier. Granite's HF residual_multiplier maps to this.
 
 - **use_bias_in_norms**: bool
 

@@ -154,7 +154,7 @@ def test_completep_layer_matches_mup_with_folded_multiplier(monkeypatch):
         monkeypatch,
         _args(parameterization="mup", residual_branch_multiplier=0.125, **shared),
     )
-    assert completep.residual_branch_multiplier == mup.residual_branch_multiplier
+    assert completep.residual_multiplier == mup.residual_multiplier
     mup.load_state_dict(completep.state_dict())
     x, mask = _inputs(completep.neox_args)
     torch.testing.assert_close(completep(x, mask), mup(x, mask), rtol=0, atol=0)
