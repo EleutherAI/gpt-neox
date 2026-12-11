@@ -349,12 +349,9 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             return logits
 
         if weight_tying:
-            # The output stage's copy of the tied embedding feeds only its token table
-            # to the logits, so it builds no position or token-type tables. Unused,
-            # they would still be moved by weight decay, yet a pipeline checkpoint saves
-            # only the input stage's copy, so a reload would reset them (#1577). When
-            # both specs share a stage, DeepSpeed builds the module from the first
-            # (input) spec, so the input embedding keeps its tables.
+            # The output stage needs only the token table. Unused position tables
+            # there would drift under weight decay and then reset on reload, since a
+            # pipeline checkpoint saves only the input stage's copy (#1577).
             self.specs.append(
                 TiedLayerSpec(
                     "embed",
