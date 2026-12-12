@@ -287,12 +287,12 @@ def test_qk_norm_layernorm_across_tp_packs_stats_into_one_collective(monkeypatch
     model_parallel_group = object()
     calls = []
 
-    def fake_all_reduce(packed_stats, op, group):
-        calls.append((packed_stats.clone(), op, group))
-        other_rank_stats = torch.tensor([[[12.0, 74.0, 6.0, 36.0]]])
-        return packed_stats + other_rank_stats
+    def fake_all_gather(packed_stats, group):
+        calls.append((packed_stats.clone(), group))
+        other_rank_stats = torch.tensor([[[6.0, 6.0, 1.0, 0.0]]])
+        return packed_stats, other_rank_stats
 
-    monkeypatch.setattr(transformer, "differentiable_all_reduce", fake_all_reduce)
+    monkeypatch.setattr(transformer, "differentiable_all_gather", fake_all_gather)
 
     normalized_query, normalized_key = _apply_qk_norm_across_tp(
         query,
@@ -305,9 +305,8 @@ def test_qk_norm_layernorm_across_tp_packs_stats_into_one_collective(monkeypatch
     )
 
     assert len(calls) == 1
-    assert_close(calls[0][0], torch.tensor([[[4.0, 10.0, 2.0, 4.0]]]))
-    assert calls[0][1] == torch.distributed.ReduceOp.SUM
-    assert calls[0][2] is model_parallel_group
+    assert_close(calls[0][0], torch.tensor([[[2.0, 2.0, 1.0, 0.0]]]))
+    assert calls[0][1] is model_parallel_group
     assert_close(
         normalized_query,
         (query - 4.0) * torch.rsqrt(torch.tensor(5.0)) * q_norm.weight + q_norm.bias,
@@ -324,10 +323,10 @@ def test_non_parametric_layernorm_across_tp_has_no_affine(monkeypatch):
     q_norm = NonParametricLayernorm([2], eps=0.0)
     k_norm = NonParametricLayernorm([1], eps=0.0)
 
-    def fake_all_reduce(packed_stats, op, group):
-        return packed_stats + torch.tensor([[[12.0, 74.0, 6.0, 36.0]]])
+    def fake_all_gather(packed_stats, group):
+        return packed_stats, torch.tensor([[[6.0, 6.0, 1.0, 0.0]]])
 
-    monkeypatch.setattr(transformer, "differentiable_all_reduce", fake_all_reduce)
+    monkeypatch.setattr(transformer, "differentiable_all_gather", fake_all_gather)
 
     normalized_query, normalized_key = _apply_qk_norm_across_tp(
         query,
@@ -499,7 +498,7 @@ def _assert_norm_parameter_grads_match_full_projection(
             expected_grad = full_parameter.grad
         else:
             expected_grad = full_parameter.grad.chunk(2)[rank]
-        assert_close(local_parameter.grad, expected_grad)
+        assert_close(local_parameter.grad, expected_grad.to(local_parameter.grad.dtype))
 
 
 @contextmanager
@@ -556,8 +555,18 @@ def _spawn_two_ranks(worker, tmp_path):
 
 def _run_distributed_qk_norm_test(rank, world_size, store_path):
     with _tp_rank(rank, world_size, store_path) as device:
-        full_query_values = torch.tensor([[[1.0, 2.0, 4.0, 8.0]]], device=device)
-        full_key_values = torch.tensor([[[3.0, 6.0]]], device=device)
+        full_query_values = torch.tensor(
+            [
+                [[1.0, 2.0, 4.0, 8.0]],
+                [[4095.75, 4096.25, 4095.75, 4096.25]],
+                [[4095.25, 4095.75, 4096.25, 4096.75]],
+            ],
+            device=device,
+        )
+        full_key_values = torch.tensor(
+            [[[3.0, 6.0]], [[4095.75, 4096.25]], [[8191.75, 8192.25]]],
+            device=device,
+        )
         full_query_coefficients = torch.tensor(
             [[[0.5, -1.0, 1.5, -0.25]]], device=device
         )
@@ -599,8 +608,13 @@ def _run_distributed_qk_norm_test(rank, world_size, store_path):
                 model_parallel_world_size=world_size,
                 model_parallel_group=mpu.get_model_parallel_group(),
             )
-            full_query_output = full_q_norm(full_query)
-            full_key_output = full_k_norm(full_key)
+            if norm_type in ("layernorm", "non_parametric_layernorm"):
+                # Use a high-precision reference for gradients around the large offsets.
+                full_query_output = full_q_norm.double()(full_query.double()).float()
+                full_key_output = full_k_norm.double()(full_key.double()).float()
+            else:
+                full_query_output = full_q_norm(full_query)
+                full_key_output = full_k_norm(full_key)
             expected_query_output = full_query_output.chunk(world_size, dim=-1)[rank]
             expected_key_output = full_key_output.chunk(world_size, dim=-1)[rank]
             assert_close(
