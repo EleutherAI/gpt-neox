@@ -1575,6 +1575,11 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Dropout probability for hidden state transformer.
     """
 
+    embedding_dropout: float = None
+    """
+    Dropout probability for the input embeddings. Defaults to hidden_dropout.
+    """
+
     weight_decay: float = 0.1
     """
     Weight decay coefficient for L2 regularization.
