@@ -6,6 +6,11 @@ import tqdm
 
 
 def convert_model(hf_state_dict, hf_config, tp_ranks):
+    if getattr(hf_config, "hidden_act", None) == "xielu":
+        raise NotImplementedError(
+            "hidden_act='xielu' cannot be imported from Huggingface yet: converting"
+            " xIELU's learnable per-layer alpha_p and alpha_n is not implemented."
+        )
     conv_state_dicts = [{} for _ in range(tp_ranks)]
     # get embeddings...
     for i, chunk in enumerate(

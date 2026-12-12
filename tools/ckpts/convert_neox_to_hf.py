@@ -222,24 +222,6 @@ ATTENTION_BIAS_KEYS = {
     "attention.proj.bias",
 }
 
-# xIELU's learnable scalars (`activation: xielu`), one pair per layer. Every TP rank
-# holds the same values. HF's XIELUActivation also saves its fixed beta and eps as
-# buffers, which come from the NeoX config.
-XIELU_KEYS = {
-    "mlp.activation_func.alpha_p": "mlp.act.alpha_p",
-    "mlp.activation_func.alpha_n": "mlp.act.alpha_n",
-}
-
-
-def check_hf_supports_xielu():
-    from transformers.activations import ACT2CLS
-
-    if "xielu" not in ACT2CLS:
-        raise ImportError(
-            "Exporting `activation: xielu` needs a version of transformers with "
-            "XIELUActivation (4.56 or later)."
-        )
-
 
 def load_partitions(
     input_checkpoint_path: str, mp_partitions: int, layer_idx: int, sequential: bool
@@ -348,14 +330,6 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"activation='squared_relu' cannot be exported to {architecture}: its "
             "Hugging Face MLP is gated. Export with --architecture neox instead."
         )
-    if activation == "xielu":
-        if architecture != "neox":
-            raise NotImplementedError(
-                "`activation: xielu` cannot be exported to "
-                f"'{architecture}': xIELU is not gated, and the MLP of that HF "
-                "model class is. Use --architecture neox."
-            )
-        check_hf_supports_xielu()
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -464,15 +438,6 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         )
         if activation == "squared_relu":
             args["hidden_act"] = "relu2"
-        elif activation == "xielu":
-            args["hidden_act"] = "xielu"
-            print(
-                "NOTE: transformers' GPT-NeoX model builds xIELU with its own defaults: "
-                "from_pretrained loads alpha_p and alpha_n in bfloat16 whatever the "
-                "dtype, and its optional fused CUDA kernel uses beta=0.5 and "
-                "eps=-1e-6 whatever the checkpoint holds (its Python path uses the "
-                "exported values)."
-            )
         hf_config = GPTNeoXConfig(attention_bias=bias_mode == "all", **args)
     if is_rm:
         hf_config.num_labels = 1
@@ -608,6 +573,11 @@ def convert(
             "activation='gegelu' (Phi-3-small's MLP activation) cannot be exported:"
             " none of the supported Huggingface architectures (neox, llama, mistral)"
             " implement it."
+        )
+    if get_key(loaded_config, "activation", "gelu") == "xielu":
+        raise NotImplementedError(
+            "activation='xielu' cannot be exported to Huggingface yet: converting"
+            " xIELU's learnable per-layer alpha_p and alpha_n is not implemented."
         )
 
     hf_config = create_config(
@@ -781,24 +751,6 @@ def convert(
                 loaded_tp_ranks, key, layer_idx=layer_i + 2, sequential=sequential
             )
             state_dict[hf_key] = sum(biases) if gpt_j_residual else biases[0]
-
-        if get_key(loaded_config, "activation") == "xielu":
-            # replicated across TP ranks, so average them like the norms
-            for key, hf_key in XIELU_KEYS.items():
-                state_dict[hf_key] = sum(
-                    get_state(
-                        loaded_tp_ranks,
-                        key,
-                        layer_idx=layer_i + 2,
-                        sequential=sequential,
-                    )
-                ) / len(loaded_tp_ranks)
-            state_dict["mlp.act.beta"] = torch.tensor(
-                float(get_key(loaded_config, "xielu-beta", 0.5))
-            )
-            state_dict["mlp.act.eps"] = torch.tensor(
-                float(get_key(loaded_config, "xielu-eps", -1.0e-6))
-            )
 
         # Just take one
         if "attention.bias" in hf_layer.state_dict():

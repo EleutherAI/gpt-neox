@@ -396,7 +396,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
     "xielu" is xIELU (https://arxiv.org/abs/2411.13010), used by Apertus. Unlike the others it has
     learnable parameters: each MLP owns two scalars, alpha_p and alpha_n, set up by the `xielu_*`
     arguments. It is not gated and is only supported in dense MLPs, not with mixture-of-experts or
-    `te_layernorm_mlp`.
+    `te_layernorm_mlp`. The Hugging Face converters do not support it yet.
     """
 
     xielu_alpha_p_init: float = 0.8
