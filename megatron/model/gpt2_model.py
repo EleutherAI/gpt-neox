@@ -349,6 +349,9 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             return logits
 
         if weight_tying:
+            # The output stage needs only the token table. Unused position tables
+            # there would drift under weight decay and then reset on reload, since a
+            # pipeline checkpoint saves only the input stage's copy (#1577).
             self.specs.append(
                 TiedLayerSpec(
                     "embed",
@@ -359,7 +362,8 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                     self.neox_args.max_position_embeddings,
                     self.neox_args.hidden_dropout,
                     self.init_method,
-                    self.num_tokentypes,
+                    num_tokentypes=0,
+                    use_pos_emb=False,
                     forward_fn=_logits_helper,
                     tied_weight_attr="word_embeddings_weight",
                 )
