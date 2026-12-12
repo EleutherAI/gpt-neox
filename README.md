@@ -387,6 +387,12 @@ Most MoE related configuration arguments are prefixed with `moe`. The bare minim
 moe_num_experts: 1 # 1 disables MoE. 8 is a common value.
 ```
 
+By default every layer uses MoE. To use MoE only in some layers, either set `moe_expert_interval` (MoE in every layer whose zero-based index is a multiple of the interval), or list the layers explicitly with `moe_layer_indices`, which overrides `moe_expert_interval`:
+
+```yaml
+moe_layer_indices: [1, 3, 5, 7] # zero-based global decoder layer indices; null uses moe_expert_interval
+```
+
 # Datasets
 
 ## Preconfigured Datasets

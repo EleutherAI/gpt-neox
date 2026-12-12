@@ -43,10 +43,33 @@ from glob import glob
 
 from megatron import mpu
 from megatron import print_rank_0
+from megatron.model.norms import get_norm
 from megatron.utils import natural_sort
 from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
 from pprint import pformat
+
+
+def _attention_norm_settings(neox_args):
+    settings = {}
+    for name in ("qk_norm", "v_norm"):
+        if not getattr(neox_args, f"use_{name}"):
+            settings[name] = None
+            continue
+        norm = getattr(neox_args, name) or neox_args.norm
+        _, epsilon = get_norm(neox_args, norm)
+        settings[name] = {
+            "norm": norm,
+            "epsilon": epsilon,
+            "type": getattr(neox_args, f"{name}_type"),
+            "across_tp": getattr(neox_args, f"{name}_across_tp"),
+        }
+        if name == "qk_norm" and norm not in (
+            "non_parametric_layernorm",
+            "non_parametric_rmsnorm",
+        ):
+            settings[name]["separate"] = neox_args.qk_norm_separate
+    return settings
 
 
 def check_checkpoint_args(neox_args, checkpoint_args):
@@ -181,10 +204,13 @@ def save_ds_checkpoint(iteration, model, neox_args):
     """Save a model checkpoint."""
     sd = {
         "iteration": iteration,
+        "attention_norms": _attention_norm_settings(neox_args),
         "args": {
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
             "num_attention_heads": neox_args.num_attention_heads,
+            "residual_stream_multiplier": neox_args.residual_stream_multiplier,
+            "residual_branch_multiplier": neox_args.residual_branch_multiplier,
             "max_position_embeddings": neox_args.max_position_embeddings,
             "make_vocab_size_divisible_by": neox_args.make_vocab_size_divisible_by,
             "padded_vocab_size": neox_args.padded_vocab_size,
@@ -192,6 +218,22 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "model_parallel_size": neox_args.model_parallel_size,
         },
     }
+    # optimizer and lr scheduler states.
+    if neox_args.no_save_optim:
+        if model.zero_optimization_partition_weights():
+            raise ValueError(
+                "no_save_optim can't be used with ZeRO-3, which saves the model "
+                "weights with the optimizer states."
+            )
+        if model.zero_nvme_offload_optimizer():
+            raise ValueError(
+                "no_save_optim is not supported with ZeRO NVMe optimizer offload."
+            )
+        # DeepSpeed fills in these keys of the model states file itself and then
+        # applies client_state on top, so None keeps the states out of it.
+        sd["optimizer"] = None
+        sd["lr_scheduler"] = None
+
     # rng states.
     if not neox_args.no_save_rng:
         sd["random_rng_state"] = random.getstate()
@@ -208,7 +250,16 @@ def save_ds_checkpoint(iteration, model, neox_args):
     tag = get_checkpoint_tag(iteration)
 
     # save checkpoint
-    model.save_checkpoint(neox_args.save, tag=tag, client_state=sd)
+    # ZeRO and bf16 optimizers write their states (fp32 master weights included)
+    # to separate *optim_states.pt files, which DeepSpeed only writes on ranks
+    # where save_zero_checkpoint is set.
+    save_zero_checkpoint = model.save_zero_checkpoint
+    if neox_args.no_save_optim:
+        model.save_zero_checkpoint = False
+    try:
+        model.save_checkpoint(neox_args.save, tag=tag, client_state=sd)
+    finally:
+        model.save_zero_checkpoint = save_zero_checkpoint
 
     # save config files
     if torch.distributed.get_rank() == 0 and neox_args.config_files is not None:
@@ -431,6 +482,14 @@ def load_checkpoint(
             )
 
     # Check arguments.
+    if "attention_norms" in state_dict:
+        requested = _attention_norm_settings(neox_args)
+        for name, saved in state_dict["attention_norms"].items():
+            if saved != requested[name]:
+                raise ValueError(
+                    f"{name} mismatch: checkpoint saved {saved!r}, "
+                    f"current config requests {requested[name]!r}."
+                )
     if "args" in state_dict:
         checkpoint_args = state_dict["args"]
         check_checkpoint_args(neox_args=neox_args, checkpoint_args=checkpoint_args)

@@ -21,6 +21,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
+          sudo apt-get update
           sudo apt-get install libopenmpi-dev -y
           constraints="$RUNNER_TEMP/cpu-constraints.txt"
           printf '%s\n' 'torch==2.6.0+cpu' > "$constraints"

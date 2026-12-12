@@ -1,0 +1,40 @@
+# Based on https://huggingface.co/IFM/K2/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (64)
+  "model_parallel_size": 1,
+  # The K2 tokenizer has 32,018 tokens. Pads the vocab to 32,032 rows, the HF
+  # embedding size (see #1396), for model_parallel_size up to 32.
+  "make_vocab_size_divisible_by": 1001,
+
+  # model settings
+  "num_layers": 80,
+  "hidden_size": 8192,
+  "intermediate_size": 66048, # 22016*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 64, # head_dim 128
+  "seq_length": 8192,
+  "max_position_embeddings": 8192,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 500000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 80]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/K2/tokenizer.json",
+
+  "init_method_std": 0.02
+}

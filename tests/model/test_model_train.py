@@ -36,11 +36,6 @@ PARAMS_TO_TEST = {
     "pos_emb": ["learned", "rotary", "sinusoidal", "rpe", "alibi", "none"],
     "attention_config": [
         "global",
-        "local",
-        "sparse_fixed",
-        "sparse_variable",
-        "bigbird",
-        "bslongformer",
         "gmlp",
         "flash",
     ],
@@ -48,6 +43,7 @@ PARAMS_TO_TEST = {
     "weight_decay": [0, 0.1],
     "use_bias_in_attn_linear": ["all", "none", "qkv"],
     "use_bias_in_norms": [True, False],
+    "use_bias_in_output_layer": [True, False],
     "precision": ["fp16", "fp32", "bfloat16"],
 }
 

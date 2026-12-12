@@ -21,6 +21,7 @@ from torch.nn.parameter import Parameter
 
 from megatron.model.transformer import Gated_Activation
 from megatron.model.activations import get_activation
+from megatron.model.norms import get_norm
 from megatron.mpu.initialize import get_model_parallel_rank
 from megatron.mpu.initialize import get_model_parallel_world_size
 from megatron.mpu.initialize import get_tensor_model_parallel_group
@@ -214,6 +215,10 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
             raise ValueError(
                 "Only gelu, geglu, relu, reglu, squared_relu, swiglu, qgelu, and srelu are supported with TransformerEngine"
             )
+        # Transformer Engine calls squared ReLU "srelu"
+        te_activation = {"squared_relu": "srelu"}.get(
+            self.activation_type, self.activation_type
+        )
 
         super(TELayerNormMLP, self).__init__(
             hidden_size=neox_args.hidden_size,
@@ -221,7 +226,7 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
             eps=self.eps,
             bias=self.bias,
             normalization=self.normalization,
-            activation=self.activation_type,
+            activation=te_activation,
             init_method=self.init_method,
             output_layer_init_method=self.output_layer_init_method,
             device=torch.cuda.current_device(),
@@ -440,6 +445,12 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
         elif neox_args.norm in ["rmsnorm", "te_rmsnorm"]:
             self.eps = 1.0e-8
             self.normalization = "RMSNorm"
+        else:
+            # NeoX applies norms that TE lacks (such as scalenorm) before this
+            # module, and input_layernorm=False keeps TE from adding one, so TE
+            # ignores these two values.
+            _, self.eps = get_norm(neox_args)
+            self.normalization = "LayerNorm"
 
         if (
             not neox_args.num_kv_heads
@@ -509,6 +520,11 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
                 precision=neox_args.params_dtype,
                 save_inv_freqs=neox_args.rotary_save_freqs_buffer,
                 rope_scaling=neox_args.rope_scaling,
+                frequency_dim=(
+                    self.hidden_size_per_attention_head
+                    if neox_args.rotary_proportional
+                    else dim
+                ),
             )
             self.rope_emb = self.rotary_embeddings.get_emb()
 

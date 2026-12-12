@@ -76,6 +76,59 @@ def test_gradient_clipping_is_passed_to_deepspeed():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("maximum_tokens", -1),
+        ("temperature", -0.1),
+        ("temperature", float("nan")),
+        ("top_k", -1),
+        ("top_p", 1.01),
+    ],
+)
+def test_config_rejects_invalid_sampling_before_model_setup(name, value):
+    from megatron.neox_arguments import NeoXArgs
+
+    with pytest.raises(ValueError, match=name):
+        NeoXArgs.from_ymls(
+            get_configs_with_path(
+                ["125M.yml", "local_setup.yml", "cpu_mock_config.yml"]
+            ),
+            overwrite_values={"log_dir": None, name: value},
+        )
+
+
+def load_with_rotary_save_freqs_buffer(tmp_path, yaml_value):
+    from megatron.neox_arguments import NeoXArgs
+
+    override = tmp_path / "rotary_save_freqs_buffer.yml"
+    override.write_text(f"rotary_save_freqs_buffer: {yaml_value}\n")
+    return NeoXArgs.from_ymls(
+        get_configs_with_path(["125M.yml", "local_setup.yml", "cpu_mock_config.yml"])
+        + [str(override)],
+        overwrite_values={"log_dir": None},
+    )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("yaml_value,expected", [("false", False), ("true", True)])
+def test_yaml_bool_loads_for_bool_field(tmp_path, yaml_value, expected):
+    args = load_with_rotary_save_freqs_buffer(tmp_path, yaml_value)
+    assert args.rotary_save_freqs_buffer is expected
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("yaml_value", ['"false"', "1"])
+def test_non_bool_for_bool_field_reports_field_and_type(tmp_path, caplog, yaml_value):
+    """Regression test for #1592: this used to raise an AttributeError."""
+    with pytest.raises(ValueError, match="types cannot be validated"):
+        load_with_rotary_save_freqs_buffer(tmp_path, yaml_value)
+
+    assert "rotary_save_freqs_buffer" in caplog.text
+    assert "instead of '<class 'bool'>'" in caplog.text
+
+
+@pytest.mark.cpu
 def test_clip_grad_with_gradient_clipping_raises():
     from megatron.neox_arguments import NeoXArgs
 
@@ -85,6 +138,51 @@ def test_clip_grad_with_gradient_clipping_raises():
                 ["125M.yml", "local_setup.yml", "cpu_mock_config.yml"]
             ),
             overwrite_values={"clip_grad": 0.5},
+        )
+
+
+MOE_CONFIGS = ["125M-dmoe.yml", "local_setup.yml", "cpu_mock_config.yml"]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "moe_layer_indices, expected", [(None, [0, 2, 4, 6, 8, 10]), ([1, 5], [1, 5])]
+)
+def test_moe_layer_indices_override_expert_interval(moe_layer_indices, expected):
+    from megatron.model.transformer import is_moe_layer
+    from megatron.neox_arguments import NeoXArgs
+
+    args_loaded = NeoXArgs.from_ymls(
+        get_configs_with_path(MOE_CONFIGS),
+        overwrite_values={
+            "moe_expert_interval": 2,
+            "moe_layer_indices": moe_layer_indices,
+        },
+    )
+
+    layers = range(args_loaded.num_layers)
+    assert [i for i in layers if is_moe_layer(args_loaded, i)] == expected
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "overwrite_values",
+    [
+        {"moe_layer_indices": []},
+        {"moe_layer_indices": [12]},
+        {"moe_layer_indices": [1, 1]},
+        {
+            "moe_layer_indices": [11],
+            "attention_config": [[["global"], 11], [["rwkv"], 1]],
+        },
+    ],
+)
+def test_invalid_moe_layer_indices_raise(overwrite_values):
+    from megatron.neox_arguments import NeoXArgs
+
+    with pytest.raises(ValueError, match="moe_layer_indices must list distinct"):
+        NeoXArgs.from_ymls(
+            get_configs_with_path(MOE_CONFIGS), overwrite_values=overwrite_values
         )
 
 
@@ -100,6 +198,8 @@ def test_strip_deprecated_config_keys(monkeypatch):
         strip({"removed_option": 1})
     with pytest.raises(ValueError, match="'sparse_attention' has been removed"):
         strip({"sparse_attention": {"block": 32}})
+    with pytest.raises(ValueError, match="'short_seq_prob' has been removed"):
+        strip({"short_seq_prob": 0.1})
 
 
 @pytest.mark.cpu

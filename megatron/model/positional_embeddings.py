@@ -64,11 +64,10 @@ class RotaryEmbedding(torch.nn.Module):
         precision=torch.half,
         save_inv_freqs=False,
         rope_scaling=None,
+        frequency_dim=None,
     ):
         super().__init__()
         self.rope_scaling = rope_scaling
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=save_inv_freqs)
         self.seq_len_cached = None
         self.cos_cached = None
         self.sin_cached = None
@@ -76,6 +75,7 @@ class RotaryEmbedding(torch.nn.Module):
         self.max_seq_len = max_seq_len
         self.base = base
         self.dim = dim
+        self.frequency_dim = dim if frequency_dim is None else frequency_dim
 
         # precompute cos_cached, sin_cached in fp32
         cos_cached, sin_cached, inv_freq = self._prepare_cache(
@@ -88,7 +88,10 @@ class RotaryEmbedding(torch.nn.Module):
 
     def _prepare_cache(self, seq_len, precision, base):
         # precompute cos_cached, sin_cached in fp32
-        inv_freq = 1.0 / (base ** (torch.arange(0, self.dim, 2).float() / self.dim))
+        # For proportional RoPE, take the first dim / 2 pairs of a full head.
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, self.dim, 2).float() / self.frequency_dim)
+        )
         inv_freq = scale_rope_inv_freq(inv_freq, self.rope_scaling)
 
         t = torch.arange(seq_len).type_as(inv_freq)
@@ -107,7 +110,9 @@ class RotaryEmbedding(torch.nn.Module):
         )
 
     def get_emb(self):
-        return self.emb.to(self.precision).cuda()
+        # Transformer Engine takes cos/sin of these angles itself, so keep them in
+        # fp32: casting to bf16/fp16 first rounds positions past 256/2048
+        return self.emb.float().cuda()
 
     def forward(self, x, seq_dim=0, seq_len=None):
         if seq_len is None:

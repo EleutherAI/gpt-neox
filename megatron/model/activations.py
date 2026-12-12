@@ -15,6 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 
@@ -30,6 +32,12 @@ def get_activation(neox_args):
     if neox_args.activation == "geglu":
         is_gated = True
         activation_func = F.gelu
+    elif neox_args.activation == "gegelu":
+        # ParallelMLP applies the full GeGeLU (clamping and the +1 on the
+        # linear half) through GeGeLU_Activation; this is only the gate's
+        # nonlinearity.
+        is_gated = True
+        activation_func = quick_gelu
     elif neox_args.activation == "reglu":
         is_gated = True
         activation_func = F.relu
@@ -61,6 +69,8 @@ def get_activation(neox_args):
         activation_func = mish
     elif neox_args.activation == "silu":
         activation_func = F.silu
+    elif neox_args.activation == "squared_relu":
+        activation_func = squared_relu
     else:
         raise ValueError(f"Activation function {neox_args.activation} not recognized")
     return activation_func, is_gated
@@ -129,6 +139,33 @@ def swish(x, beta: float = 1.0):
     return x * torch.sigmoid(beta * x)
 
 
+# relu(x)^2, as in Primer (https://arxiv.org/abs/2109.08668) and Nemotron-4
+@torch.jit.script
+def squared_relu(x):
+    return torch.square(F.relu(x))
+
+
 @torch.jit.script
 def mish(x):
     return x * torch.tanh(F.softplus(x))
+
+
+@torch.jit.script
+def quick_gelu(x):
+    """Sigmoid approximation of GELU, x * sigmoid(1.702 * x)."""
+    return x * torch.sigmoid(1.702 * x)
+
+
+@torch.jit.script
+def gegelu(x, gate, limit: Optional[float] = None):
+    """Phi-3-small's GeGeLU: quick_gelu(gate) * (x + 1).
+
+    With ``limit`` set, ``gate`` is clamped from above to ``limit`` and ``x``
+    to ``[-limit, limit]``; infinite values are left unclamped, as in the
+    reference implementation. ``x`` and ``gate`` are the two halves of the
+    up-projection, already split by the caller.
+    """
+    if limit is not None:
+        gate = torch.where(torch.isinf(gate), gate, gate.clamp(max=limit))
+        x = torch.where(torch.isinf(x), x, x.clamp(min=-limit, max=limit))
+    return quick_gelu(gate) * (x + 1)

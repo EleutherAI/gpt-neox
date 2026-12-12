@@ -102,6 +102,10 @@ BF16_DEFAULTS = {
     "immediate_grad_update": False,
 }
 
+# Defaults that calculate_derived() fills in from other arguments. They are not
+# sent to workers, so each worker derives them after its own overwrite_values.
+DERIVED_DEFAULT_ARGS = ("attention_config", "text_gen_type")
+
 
 def _resolve_precision(precision, config):
     """Validate DeepSpeed precision options and enable the selected mode."""
@@ -183,18 +187,62 @@ AUTOTUNING_ARGS = (
 DEPRECATED_ARGS = {
     "clip_grad": "gradient_clipping",
     "sparse_attention": None,
+    "sparsity_config": None,
     "deepscale": None,
     "use_mup": None,
     "save_base_shapes": None,
     "base_shapes_file": None,
     "mup_width_scale": None,
     "mup_init_scale": None,
+    "short_seq_prob": None,
+    "moe_lbl_in_fp32": None,
 }
+
+REMOVED_ATTENTION_TYPES = (
+    "local",
+    "sparse_fixed",
+    "sparse_variable",
+    "bigbird",
+    "bslongformer",
+)
 
 MUP_ARGS_REMOVED = (
     "μP no longer uses the mup package or base shapes files. "
     "Set parameterization: mup and mup_base_hidden_size instead."
 )
+
+
+def _validate_norm_across_tp_kernel(
+    prefix, label, resolved_norm, layernorm_fusion, rmsnorm_fusion
+):
+    """Reject `<prefix>_norm_across_tp` for norms whose kernels compute their
+    statistics internally, so they can't be reduced across TP ranks."""
+    flag = f"`{prefix}_norm_across_tp=True`"
+    if resolved_norm in ("te_rmsnorm", "te_layernorm"):
+        native_norm = resolved_norm[3:]
+        raise ValueError(
+            f"{flag} does not support "
+            f"`{prefix}_norm={resolved_norm!r}` because Transformer Engine "
+            "computes normalization statistics inside its kernel. Set "
+            f"`{prefix}_norm={native_norm!r}`, or disable "
+            f"`{prefix}_norm_across_tp`."
+        )
+    if resolved_norm == "rmsnorm" and rmsnorm_fusion:
+        raise ValueError(
+            f"{flag} cannot be combined with "
+            f"`rmsnorm_fusion=True` for {label} because the fused kernel computes "
+            "its statistics internally. Set `rmsnorm_fusion=False`, select "
+            f"a different native `{prefix}_norm`, or disable "
+            f"`{prefix}_norm_across_tp`."
+        )
+    if resolved_norm == "layernorm" and layernorm_fusion:
+        raise ValueError(
+            f"{flag} cannot be combined with "
+            f"`layernorm_fusion=True` for {label} because the fused kernel "
+            "computes its statistics internally. Set "
+            f"`layernorm_fusion=False`, select a different native `{prefix}_norm`, "
+            f"or disable `{prefix}_norm_across_tp`."
+        )
 
 
 def _validate_qk_norm_args(
@@ -240,30 +288,9 @@ def _validate_qk_norm_args(
                 "`qk_norm_type='across_heads'`. Disable the flag to use "
                 "per-head QK normalization."
             )
-        if resolved_qk_norm in ("te_rmsnorm", "te_layernorm"):
-            native_qk_norm = resolved_qk_norm[3:]
-            raise ValueError(
-                f"`qk_norm_across_tp=True` does not support "
-                f"`qk_norm={resolved_qk_norm!r}` because Transformer Engine "
-                "computes normalization statistics inside its kernel. Set "
-                f"`qk_norm={native_qk_norm!r}`, or disable "
-                "`qk_norm_across_tp`."
-            )
-        if resolved_qk_norm == "rmsnorm" and rmsnorm_fusion:
-            raise ValueError(
-                "`qk_norm_across_tp=True` cannot be combined with "
-                "`rmsnorm_fusion=True` for Q/K because the fused kernel computes "
-                "its statistics internally. Set `rmsnorm_fusion=False`, select "
-                "a different native `qk_norm`, or disable `qk_norm_across_tp`."
-            )
-        if resolved_qk_norm == "layernorm" and layernorm_fusion:
-            raise ValueError(
-                "`qk_norm_across_tp=True` cannot be combined with "
-                "`layernorm_fusion=True` for Q/K because the fused kernel "
-                "computes its statistics internally. Set "
-                "`layernorm_fusion=False`, select a different native `qk_norm`, "
-                "or disable `qk_norm_across_tp`."
-            )
+        _validate_norm_across_tp_kernel(
+            "qk", "Q/K", resolved_qk_norm, layernorm_fusion, rmsnorm_fusion
+        )
 
     effective_num_kv_heads = num_kv_heads or num_attention_heads
     if (
@@ -283,6 +310,110 @@ def _validate_qk_norm_args(
             "`qk_norm_separate=True`, use `qk_norm_type='per_head'`, or set "
             "`num_kv_heads` equal to "
             "`num_attention_heads`."
+        )
+
+
+def _validate_v_norm_args(
+    use_v_norm,
+    v_norm,
+    v_norm_type,
+    v_norm_across_tp,
+    norm,
+    layernorm_fusion,
+    rmsnorm_fusion,
+    te_mha=False,
+):
+    """Validate V normalization options before model construction."""
+    if use_v_norm and te_mha:
+        raise ValueError(
+            "`use_v_norm=True` is not supported with `te_mha`/`te_fp8_mha`: "
+            "Transformer Engine attention computes Q/K/V internally and does not "
+            "apply V normalization."
+        )
+
+    if v_norm_type not in ("per_head", "across_heads"):
+        raise ValueError(
+            f"Invalid v_norm_type {v_norm_type!r}; expected "
+            "'per_head' or 'across_heads'."
+        )
+
+    if not use_v_norm:
+        if v_norm is not None:
+            raise ValueError("Setting `v_norm` requires `use_v_norm=True`.")
+        if v_norm_type != "per_head":
+            raise ValueError("Setting `v_norm_type` requires `use_v_norm=True`.")
+        if v_norm_across_tp:
+            raise ValueError("`v_norm_across_tp=True` requires `use_v_norm=True`.")
+        return
+
+    if v_norm_across_tp:
+        if v_norm_type != "across_heads":
+            raise ValueError(
+                "`v_norm_across_tp=True` requires "
+                "`v_norm_type='across_heads'`. Disable the flag to use "
+                "per-head V normalization."
+            )
+        _validate_norm_across_tp_kernel(
+            "v", "V", v_norm or norm, layernorm_fusion, rmsnorm_fusion
+        )
+
+
+DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases")
+WEIGHT_DECAY_EXCLUDE_GROUPS = (
+    *DEFAULT_WEIGHT_DECAY_EXCLUSIONS,
+    "input_embeddings",
+    "position_embeddings",
+    "output_layer",
+    "router",
+    "non_matrix",
+)
+
+
+def _validate_weight_decay_args(
+    weight_decay,
+    weight_decay_exclude,
+    no_weight_tying,
+    pos_emb,
+    moe_num_experts,
+):
+    """Validate the weight decay exemption options before model construction."""
+    if weight_decay_exclude is None:
+        return
+    if weight_decay == 0:
+        raise ValueError(
+            "`weight_decay_exclude` cannot be set when `weight_decay` is 0."
+        )
+
+    exclude = weight_decay_exclude
+    unknown = [group for group in exclude if group not in WEIGHT_DECAY_EXCLUDE_GROUPS]
+    if unknown:
+        raise ValueError(
+            f"Unknown `weight_decay_exclude` group(s) {unknown}; choose from "
+            + ", ".join(repr(group) for group in WEIGHT_DECAY_EXCLUDE_GROUPS)
+            + "."
+        )
+
+    if not no_weight_tying and ("input_embeddings" in exclude) != (
+        "output_layer" in exclude
+    ):
+        raise ValueError(
+            "With tied embeddings (`no_weight_tying: false`) the input embedding "
+            "and the output layer are the same tensor, so exempting one exempts "
+            "the other. List both 'input_embeddings' and 'output_layer' in "
+            "`weight_decay_exclude`, or neither."
+        )
+
+    if "position_embeddings" in exclude and pos_emb not in ("learned", "rpe"):
+        raise ValueError(
+            "`weight_decay_exclude: ['position_embeddings']` requires learned "
+            f"position parameters (`pos_emb: learned` or `rpe`), but `pos_emb` is "
+            f"{pos_emb!r}."
+        )
+
+    if "router" in exclude and moe_num_experts <= 1:
+        raise ValueError(
+            "`weight_decay_exclude: ['router']` requires a mixture-of-experts "
+            "model (`moe_num_experts` > 1)."
         )
 
 
@@ -342,6 +473,9 @@ class NeoXArgs(*BASE_CLASSES):
 
         self.enable_logging()
 
+        self._derived_defaults = [
+            key for key in DERIVED_DEFAULT_ARGS if getattr(self, key) is None
+        ]
         self.calculate_derived()
 
         if not self.validate_types():
@@ -862,6 +996,8 @@ class NeoXArgs(*BASE_CLASSES):
         neox_args = self.get_parent_class_value_dict(
             *self.__class__.__bases__, only_non_defaults=True
         )
+        for key in self._derived_defaults:
+            neox_args.pop(key, None)
         # Linux limits a single argument to 128 KiB, and long lists of data paths
         # exceed that unless the config is compressed
         encoded_mega_config = base64.urlsafe_b64encode(
@@ -1000,6 +1136,8 @@ class NeoXArgs(*BASE_CLASSES):
             print("-------------------- arguments --------------------", flush=True)
             str_list = []
             for arg in vars(self):
+                if arg.startswith("_"):
+                    continue
                 # add arg + value
                 dots = "." * (32 - len(arg))
                 value = getattr(self, arg)
@@ -1253,6 +1391,8 @@ class NeoXArgs(*BASE_CLASSES):
             raise ke
 
         # optimizer and scheduler
+        if self.weight_decay_exclude is None and self.weight_decay != 0:
+            self.weight_decay_exclude = list(DEFAULT_WEIGHT_DECAY_EXCLUSIONS)
         opt_params = self.optimizer or {
             "type": OPT_DEFAULT,
             "params": OPT_PARAMS_DEFAULTS,
@@ -1307,6 +1447,9 @@ class NeoXArgs(*BASE_CLASSES):
             normalize_attention_bias(self.use_bias_in_attn_linear),
         )
 
+        if self.embedding_dropout is None:
+            self.update_value("embedding_dropout", self.hidden_dropout)
+
         # Attention config
         if self.attention_config is None:
             self.update_value("attention_config", [[["global"], self.num_layers]])
@@ -1317,6 +1460,13 @@ class NeoXArgs(*BASE_CLASSES):
         assert (
             len(self.attention_config) == self.num_layers
         ), "Length of attention config list must equal num_layers"
+        removed = set(self.attention_config) & set(REMOVED_ATTENTION_TYPES)
+        if removed:
+            raise ValueError(
+                f"Attention types {sorted(removed)} used DeepSpeed's block-sparse attention, "
+                "which has been removed. For sliding window attention, use flash attention "
+                "with sliding_window_width."
+            )
         for item in self.attention_config:
             assert (
                 item in ATTENTION_TYPE_CHOICES
@@ -1383,11 +1533,6 @@ class NeoXArgs(*BASE_CLASSES):
                     "flash"
                 }, "inter_document_attention_masking requires flash attention in every layer"
 
-        # Sparsity config
-        if self.sparsity_config is None:
-            # Can't have a default value as an empty dict so need to set it here
-            self.update_value("sparsity_config", {})
-
         # Multi-query or grouped-query attention settings
         if self.num_kv_heads is not None:
             # need KV heads <= query heads, and KV heads dividing query heads evenly
@@ -1396,10 +1541,6 @@ class NeoXArgs(*BASE_CLASSES):
             ), "num_kv_heads must evenly divide num_attention_heads and be no greater than it"
 
             if self.num_kv_heads < self.num_attention_heads:
-                # GQA / MQA not compatible with sparse attention configurations
-                assert (
-                    not self.sparsity_config
-                ), "Sparse attention not compatible with GQA or MQA"
                 assert all(
                     (attn_type == "flash") or (attn_type == "global")
                     for attn_type in self.attention_config
@@ -1520,6 +1661,15 @@ class NeoXArgs(*BASE_CLASSES):
         if not self.deepspeed:
             return False
 
+        for name, valid in (
+            ("temperature", self.temperature >= 0),
+            ("top_k", self.top_k >= 0),
+            ("top_p", 0 <= self.top_p <= 1),
+            ("maximum_tokens", self.maximum_tokens >= 0),
+        ):
+            if not valid:
+                raise ValueError(f"{name} is out of range: {getattr(self, name)}")
+
         if self.attn_softmax_clipping:
             if self.attn_softmax_clipping_zeta < 1.0:
                 raise ValueError(
@@ -1536,21 +1686,9 @@ class NeoXArgs(*BASE_CLASSES):
                     "`attn_softmax_clipping` is not supported with "
                     "`te_mha` or `te_fp8_mha`."
                 )
-            unsupported_attention = sorted(
-                set(self.attention_config)
-                & {
-                    "flash",
-                    "local",
-                    "sparse_fixed",
-                    "sparse_variable",
-                    "bigbird",
-                    "bslongformer",
-                }
-            )
-            if unsupported_attention:
+            if "flash" in self.attention_config:
                 raise ValueError(
-                    "`attn_softmax_clipping` is not supported by attention "
-                    f"types: {', '.join(unsupported_attention)}."
+                    "`attn_softmax_clipping` is not supported by attention types: flash."
                 )
 
         # learning rate
@@ -1585,6 +1723,10 @@ class NeoXArgs(*BASE_CLASSES):
         if self.parameterization != "sp":
             self._validate_parameterization()
 
+        for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be greater than zero")
+
         # Checks.
         if self.hidden_size % self.num_attention_heads != 0 and not (
             "mamba" in self.attention_config
@@ -1597,6 +1739,19 @@ class NeoXArgs(*BASE_CLASSES):
             logging.error(error_message)
             raise ValueError(error_message)
             return False
+
+        if self.rotary_proportional:
+            if self.pos_emb != "rotary":
+                raise ValueError("`rotary_proportional` requires `pos_emb: rotary`.")
+            if not 0 < self.rotary_pct < 1:
+                raise ValueError("`rotary_proportional` requires 0 < rotary_pct < 1.")
+            head_dim = self.hidden_size // self.num_attention_heads
+            rotary_dim = int(head_dim * self.rotary_pct)
+            if rotary_dim == 0 or rotary_dim % 2:
+                raise ValueError(
+                    "`rotary_proportional` requires a positive, even rotated width, "
+                    f"but int({head_dim} * {self.rotary_pct}) = {rotary_dim}."
+                )
 
         if self.use_bias_in_attn_linear == "qkv" and (self.te_mha or self.te_fp8_mha):
             raise ValueError(
@@ -1620,6 +1775,45 @@ class NeoXArgs(*BASE_CLASSES):
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
         )
+
+        _validate_v_norm_args(
+            use_v_norm=self.use_v_norm,
+            v_norm=self.v_norm,
+            v_norm_type=self.v_norm_type,
+            v_norm_across_tp=self.v_norm_across_tp,
+            norm=self.norm,
+            layernorm_fusion=self.layernorm_fusion,
+            rmsnorm_fusion=self.rmsnorm_fusion,
+            te_mha=self.te_mha or self.te_fp8_mha,
+        )
+
+        _validate_weight_decay_args(
+            weight_decay=self.weight_decay,
+            weight_decay_exclude=self.weight_decay_exclude,
+            no_weight_tying=self.no_weight_tying,
+            pos_emb=self.pos_emb,
+            moe_num_experts=self.moe_num_experts,
+        )
+
+        if self.moe_num_experts > 1 and self.moe_layer_indices is not None:
+            indices = self.moe_layer_indices
+            # gmlp, amlp, rwkv and mamba layers have no MLP to replace
+            valid = (
+                len(indices) > 0
+                and len(set(indices)) == len(indices)
+                and all(
+                    type(i) is int
+                    and 0 <= i < self.num_layers
+                    and self.attention_config[i]
+                    not in ("gmlp", "amlp", "rwkv", "mamba")
+                    for i in indices
+                )
+            )
+            if not valid:
+                raise ValueError(
+                    "moe_layer_indices must list distinct transformer layers, from 0 to "
+                    f"{self.num_layers - 1}; got {indices}"
+                )
 
         if self.seq_length is not None:
             if not (self.max_position_embeddings >= self.seq_length):
@@ -1784,9 +1978,34 @@ class NeoXArgs(*BASE_CLASSES):
                 "Set bias_gelu_fusion=False to use GELU without an MLP bias."
             )
 
+        if self.gegelu_limit is not None:
+            if self.activation != "gegelu":
+                raise ValueError(
+                    "gegelu_limit is only used by activation='gegelu', but "
+                    f"activation is {self.activation!r}."
+                )
+            if self.gegelu_limit <= 0:
+                raise ValueError(
+                    f"gegelu_limit must be positive, got {self.gegelu_limit}."
+                )
+        if self.activation == "gegelu" and self.moe_num_experts > 1:
+            raise ValueError(
+                "activation='gegelu' is not supported with MoE: the expert MLPs "
+                "apply the activation without its gating and clamping."
+            )
+
+        if self.use_bias_in_output_layer and not self.no_weight_tying:
+            raise ValueError(
+                "use_bias_in_output_layer=True requires no_weight_tying=True: with "
+                "tied embeddings the logits come from the input embedding weights, "
+                "which have no bias."
+            )
+
         norms = {self.norm}
         if self.use_qk_norm:
             norms.add(self.qk_norm or self.norm)
+        if self.use_v_norm:
+            norms.add(self.v_norm or self.norm)
         if not self.use_bias_in_norms and (
             "te_layernorm" in norms or ("layernorm" in norms and self.layernorm_fusion)
         ):
@@ -1810,13 +2029,15 @@ class NeoXArgs(*BASE_CLASSES):
 
             actual_type = type(actual_value)
             if actual_type != field_def.type:
+                # plain types such as bool or int have no __origin__; only typing generics do
+                type_origin = getattr(field_def.type, "__origin__", None)
                 if (
                     actual_type == int and field_def.type == float
                 ):  # floats should be able to be configured as ints
                     continue
 
                 # for typing.Literal (i.e a list of choices) - checks that actual value is in accepted values
-                elif field_def.type.__origin__ == Literal:
+                elif type_origin == Literal:
                     accepted_values = field_def.type.__args__
                     if actual_value in accepted_values:
                         continue
@@ -1834,7 +2055,7 @@ class NeoXArgs(*BASE_CLASSES):
                         + f"{field_name}: '{actual_value}' Not in accepted values: '{accepted_values}'"
                     )
                     return False
-                elif field_def.type.__origin__ == Union:
+                elif type_origin == Union:
                     accepted_types = field_def.type.__args__
                     if actual_type in accepted_types:
                         continue

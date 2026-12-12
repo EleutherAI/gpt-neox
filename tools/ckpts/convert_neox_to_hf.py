@@ -286,9 +286,21 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
+    if get_key(neox_config, "rotary_proportional", False):
+        raise NotImplementedError(
+            "Hugging Face export does not support rotary_proportional. "
+            "The converter would discard the full-head frequency spacing."
+        )
+
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
     )
+    for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
+        value = get_key(neox_config, name, 1.0)
+        if value != 1.0:
+            raise NotImplementedError(
+                f"The '{architecture}' Hugging Face export requires {name}=1.0."
+            )
     if architecture == "mistral" and bias_mode != "none":
         raise NotImplementedError(
             f"use_bias_in_attn_linear={bias_mode!r} cannot be exported to Mistral: "
@@ -299,6 +311,24 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "use_bias_in_attn_linear='qkv' is not supported by the "
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
+        )
+    if get_key(neox_config, "use_v_norm", False):
+        raise NotImplementedError(
+            f"use_v_norm=True is not supported by the '{architecture}' export: "
+            "its HF model class does not normalize the attention values, so the "
+            "exported model would not match the NeoX model."
+        )
+    if get_key(neox_config, "use_bias_in_output_layer", False) and not is_rm:
+        raise NotImplementedError(
+            "use_bias_in_output_layer=True is not supported by the "
+            f"'{architecture}' export: its HF LM head has no bias, so the "
+            "final_linear bias would be dropped."
+        )
+    activation = get_key(neox_config, "activation", "gelu")
+    if architecture in ("llama", "mistral") and activation == "squared_relu":
+        raise NotImplementedError(
+            f"activation='squared_relu' cannot be exported to {architecture}: its "
+            "Hugging Face MLP is gated. Export with --architecture neox instead."
         )
 
     def gated_ffn_size(neox_config):
@@ -406,6 +436,8 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 ),
             }
         )
+        if activation == "squared_relu":
+            args["hidden_act"] = "relu2"
         hf_config = GPTNeoXConfig(attention_bias=bias_mode == "all", **args)
     if is_rm:
         hf_config.num_labels = 1
@@ -534,6 +566,13 @@ def convert(
             f"ERROR: Provided config uses norm '{norm_type}', but conversion to the Huggingface"
             f" {architecture} architecture requires 'rmsnorm' / 'te_rmsnorm', the only norm"
             " supported by these Huggingface model classes."
+        )
+
+    if get_key(loaded_config, "activation", "gelu") == "gegelu":
+        raise NotImplementedError(
+            "activation='gegelu' (Phi-3-small's MLP activation) cannot be exported:"
+            " none of the supported Huggingface architectures (neox, llama, mistral)"
+            " implement it."
         )
 
     hf_config = create_config(
