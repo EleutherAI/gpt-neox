@@ -107,7 +107,9 @@ class RotaryEmbedding(torch.nn.Module):
         )
 
     def get_emb(self):
-        return self.emb.to(self.precision).cuda()
+        # Transformer Engine takes cos/sin of these angles itself, so keep them in
+        # fp32: casting to bf16/fp16 first rounds positions past 256/2048
+        return self.emb.float().cuda()
 
     def forward(self, x, seq_dim=0, seq_len=None):
         if seq_len is None:
