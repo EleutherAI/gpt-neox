@@ -25,12 +25,12 @@
   "norm": "rmsnorm",
   "rms_norm_epsilon": 1.0e-5,
   "attention_config": [[["flash"], 40]],
-  # Granite's multipliers: muP with base width 256 gives attention 1/head_dim,
-  # embeddings x12 and logits / (hidden_size / 256)
-  "parameterization": "mup",
-  "mup_base_hidden_size": 256,
-  "mup_embedding_mult": 12,
+  # Granite's multipliers (HF embedding_multiplier, attention_multiplier,
+  # residual_multiplier and logits_scaling)
+  "embedding_multiplier": 12,
+  "attention_softmax_scale": 0.015625, # 1/head_dim (64)
   "residual_branch_multiplier": 0.22,
+  "output_logit_scale": 0.1, # 1/logits_scaling (10)
 
   "scaled_upper_triang_masked_softmax_fusion": true,
   "bias_gelu_fusion": false,
