@@ -1,0 +1,40 @@
+# Based on https://huggingface.co/tiiuae/falcon-rw-1b/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (32)
+  "model_parallel_size": 1,
+  # The GPT-2 tokenizer has 50,257 tokens. Pads the vocab to 50,304 rows, the HF
+  # embedding size (see #1396), for any valid model_parallel_size.
+  "make_vocab_size_divisible_by": 393,
+
+  # model settings
+  "num_layers": 24,
+  "hidden_size": 2048,
+  "intermediate_size": 8192,
+  "num_attention_heads": 32, # head_dim 64
+  "seq_length": 2048,
+  "max_position_embeddings": 2048,
+  "pos_emb": "alibi",
+  "alibi_slope_scale": 0.125, # 1/sqrt(head_dim) to match HF Falcon (see #1545)
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 24]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": true,
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": true,
+  # Unfused GELU is exact, matching HF Falcon
+  "activation": "gelu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/falcon-rw-1b/tokenizer.json",
+
+  "init_method_std": 0.02
+}
