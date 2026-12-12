@@ -12,15 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from datetime import timedelta
-
 import pytest
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 
-from megatron import mpu
 from megatron.model.gpt2_model import cross_entropy
+from tests.unit.test_qk_layernorm import _spawn_two_ranks, _tp_rank
 
 pytestmark = pytest.mark.cpu
 
@@ -83,19 +80,8 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
         )
 
 
-def _run_tensor_parallel_lm_loss(rank, store_path, world_size, use_cuda):
-    device = torch.device("cuda", rank) if use_cuda else torch.device("cpu")
-    if use_cuda:
-        torch.cuda.set_device(device)
-    dist.init_process_group(
-        "nccl" if use_cuda else "gloo",
-        store=dist.FileStore(str(store_path), world_size),
-        rank=rank,
-        world_size=world_size,
-        timeout=timedelta(seconds=60),
-    )
-    try:
-        mpu.initialize_model_parallel(world_size)
+def _run_tensor_parallel_lm_loss(rank, world_size, store_path):
+    with _tp_rank(rank, world_size, store_path) as device:
         for coefficient in (0.0, 0.025):
             for dtype in (torch.float32, torch.float16, torch.bfloat16):
                 for fused in (False, True):
@@ -106,19 +92,7 @@ def _run_tensor_parallel_lm_loss(rank, store_path, world_size, use_cuda):
             _check_sharded_lm_loss(
                 rank, world_size, device, torch.float16, False, coefficient, True
             )
-    finally:
-        mpu.destroy_model_parallel()
-        dist.destroy_process_group()
 
 
 def test_tensor_parallel_lm_loss_matches_dense_loss_and_gradients(tmp_path):
-    world_size = 2
-    torch.multiprocessing.spawn(
-        _run_tensor_parallel_lm_loss,
-        args=(
-            tmp_path / "tp-store",
-            world_size,
-            torch.cuda.device_count() >= world_size,
-        ),
-        nprocs=world_size,
-    )
+    _spawn_two_ranks(_run_tensor_parallel_lm_loss, tmp_path)
