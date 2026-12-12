@@ -306,6 +306,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "its HF model class does not normalize the attention values, so the "
             "exported model would not match the NeoX model."
         )
+    if get_key(neox_config, "use_bias_in_output_layer", False) and not is_rm:
+        raise NotImplementedError(
+            "use_bias_in_output_layer=True is not supported by the "
+            f"'{architecture}' export: its HF LM head has no bias, so the "
+            "final_linear bias would be dropped."
+        )
     activation = get_key(neox_config, "activation", "gelu")
     if architecture in ("llama", "mistral") and activation == "squared_relu":
         raise NotImplementedError(

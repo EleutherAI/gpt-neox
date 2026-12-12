@@ -102,6 +102,10 @@ BF16_DEFAULTS = {
     "immediate_grad_update": False,
 }
 
+# Defaults that calculate_derived() fills in from other arguments. They are not
+# sent to workers, so each worker derives them after its own overwrite_values.
+DERIVED_DEFAULT_ARGS = ("attention_config", "text_gen_type")
+
 
 def _resolve_precision(precision, config):
     """Validate DeepSpeed precision options and enable the selected mode."""
@@ -468,6 +472,9 @@ class NeoXArgs(*BASE_CLASSES):
 
         self.enable_logging()
 
+        self._derived_defaults = [
+            key for key in DERIVED_DEFAULT_ARGS if getattr(self, key) is None
+        ]
         self.calculate_derived()
 
         if not self.validate_types():
@@ -988,6 +995,8 @@ class NeoXArgs(*BASE_CLASSES):
         neox_args = self.get_parent_class_value_dict(
             *self.__class__.__bases__, only_non_defaults=True
         )
+        for key in self._derived_defaults:
+            neox_args.pop(key, None)
         # Linux limits a single argument to 128 KiB, and long lists of data paths
         # exceed that unless the config is compressed
         encoded_mega_config = base64.urlsafe_b64encode(
@@ -1126,6 +1135,8 @@ class NeoXArgs(*BASE_CLASSES):
             print("-------------------- arguments --------------------", flush=True)
             str_list = []
             for arg in vars(self):
+                if arg.startswith("_"):
+                    continue
                 # add arg + value
                 dots = "." * (32 - len(arg))
                 value = getattr(self, arg)
@@ -1960,6 +1971,13 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 "activation='gegelu' is not supported with MoE: the expert MLPs "
                 "apply the activation without its gating and clamping."
+            )
+
+        if self.use_bias_in_output_layer and not self.no_weight_tying:
+            raise ValueError(
+                "use_bias_in_output_layer=True requires no_weight_tying=True: with "
+                "tied embeddings the logits come from the input embedding weights, "
+                "which have no bias."
             )
 
         norms = {self.norm}

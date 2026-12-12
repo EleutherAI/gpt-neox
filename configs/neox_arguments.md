@@ -813,6 +813,13 @@ Model Arguments
 
     If false, mlps will not have bias terms
 
+- **use_bias_in_output_layer**: bool
+
+    Default = False
+
+    Add a bias to the output layer (LM head), as in Phi-2 and GPT-J. Requires no_weight_tying=True.
+    Under mup and completep the bias is not scaled with width.
+
 - **soft_prompt_tuning**: dict
 
     Default = None
@@ -1686,7 +1693,9 @@ Training Arguments
 
     Default = False
 
-    Do not save current optimizer.
+    Do not save optimizer or lr scheduler states in checkpoints. With fp16 or bf16 this also leaves out the fp32 master weights.
+    Not supported with ZeRO-3 or ZeRO NVMe optimizer offload.
+    Load these checkpoints with `no_load_optim: true` for inference, or with `finetune: true` to train from their weights.
 
 - **no_save_rng**: bool
 
@@ -1698,7 +1707,8 @@ Training Arguments
 
     Default = False
 
-    Do not load optimizer when loading checkpoint.
+    Do not load optimizer or lr scheduler states, for inference. NeoX then builds a dummy SGD optimizer
+    with learning rate 0, so use `finetune: true` instead to train from checkpoint weights.
 
 - **no_load_rng**: bool
 
@@ -1710,7 +1720,8 @@ Training Arguments
 
     Default = False
 
-    Load model for finetuning. Do not load optimizer or rng state from checkpoint and set iteration to 0. Assumed when loading a release checkpoint.
+    Load checkpoint weights and start training at iteration 0. Optimizer, learning-rate scheduler,
+    and RNG states start fresh.
 
 - **batch_size**: int
 
@@ -1834,8 +1845,8 @@ Training Arguments
     Parameters marked `_no_weight_decay` in code, such as Mamba's `A_log` and `D`,
     are always exempt.
 
-    Changing the list changes the optimizer's parameter groups, so a run that resumes
-    from a checkpoint saved with a different list needs `no_load_optim: true`.
+    Changing the list can change the optimizer's parameter groups. To train from a checkpoint
+    with different groups, set `finetune: true`.
 
 - **checkpoint_activations**: bool
 
