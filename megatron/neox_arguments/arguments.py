@@ -195,6 +195,7 @@ DEPRECATED_ARGS = {
     "mup_width_scale": None,
     "mup_init_scale": None,
     "short_seq_prob": None,
+    "moe_lbl_in_fp32": None,
 }
 
 REMOVED_ATTENTION_TYPES = (
