@@ -89,7 +89,7 @@ def _run_tensor_parallel_lm_loss(rank, store_path, world_size, use_cuda):
         torch.cuda.set_device(device)
     dist.init_process_group(
         "nccl" if use_cuda else "gloo",
-        init_method=store_path.as_uri(),
+        store=dist.FileStore(str(store_path), world_size),
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=60),
