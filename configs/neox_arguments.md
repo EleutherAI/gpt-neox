@@ -924,7 +924,8 @@ Model Arguments
 
     Default = False
 
-    Use TransformerEngine for LayerNormMLP layer.
+    Use TransformerEngine's LayerNormMLP for dense MLP layers. MoE layers keep a separate
+    post-attention norm.
 
 - **te_mha**: bool
 

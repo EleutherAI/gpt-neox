@@ -689,7 +689,8 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     te_layernorm_mlp: bool = False
     """
-    Use TransformerEngine for LayerNormMLP layer.
+    Use TransformerEngine's LayerNormMLP for dense MLP layers. MoE layers keep a separate
+    post-attention norm.
     """
 
     te_mha: bool = False
