@@ -407,6 +407,15 @@ Model Arguments
 
     Use the fused RMS norm kernel when `norm`, `qk_norm` or `v_norm` is `rmsnorm`.
 
+- **zero_centered_gamma**: bool
+
+    Default = False
+
+    Store transformer layer norm and final norm weights as offsets from 1 (initialized to 0
+    and applied as `1 + weight`), as used by Nemotron-4, Minitron (LayerNorm1p), and Gemma
+    (RMSNorm). Supported for `layernorm`, `rmsnorm` (fused and unfused), `te_layernorm`, and
+    `te_rmsnorm`. QK and V norms keep standard 1-centered weights.
+
 - **use_qk_norm**: bool
 
     Default = False

@@ -1727,6 +1727,17 @@ class NeoXArgs(*BASE_CLASSES):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be greater than zero")
 
+        if self.zero_centered_gamma and self.norm not in (
+            "layernorm",
+            "rmsnorm",
+            "te_layernorm",
+            "te_rmsnorm",
+        ):
+            raise ValueError(
+                f"`zero_centered_gamma` is not supported with `norm={self.norm!r}`; "
+                "use layernorm, rmsnorm, te_layernorm, or te_rmsnorm."
+            )
+
         # Checks.
         if self.hidden_size % self.num_attention_heads != 0 and not (
             "mamba" in self.attention_config
