@@ -286,16 +286,15 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
+    bias_mode = normalize_attention_bias(
+        get_key(neox_config, "use_bias_in_attn_linear", "all")
+    )
     for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
         value = get_key(neox_config, name, 1.0)
         if value != 1.0:
             raise NotImplementedError(
                 f"The '{architecture}' Hugging Face export requires {name}=1.0."
             )
-
-    bias_mode = normalize_attention_bias(
-        get_key(neox_config, "use_bias_in_attn_linear", "all")
-    )
     if architecture == "mistral" and bias_mode != "none":
         raise NotImplementedError(
             f"use_bias_in_attn_linear={bias_mode!r} cannot be exported to Mistral: "
