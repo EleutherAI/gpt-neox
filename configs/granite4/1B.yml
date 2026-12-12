@@ -30,7 +30,7 @@
   "parameterization": "mup",
   "mup_base_hidden_size": 256,
   "mup_embedding_mult": 12,
-  "residual_multiplier": 0.22,
+  "residual_branch_multiplier": 0.22,
 
   "scaled_upper_triang_masked_softmax_fusion": true,
   "bias_gelu_fusion": false,
