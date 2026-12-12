@@ -1723,6 +1723,10 @@ class NeoXArgs(*BASE_CLASSES):
         if self.parameterization != "sp":
             self._validate_parameterization()
 
+        for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be greater than zero")
+
         # Checks.
         if self.hidden_size % self.num_attention_heads != 0 and not (
             "mamba" in self.attention_config

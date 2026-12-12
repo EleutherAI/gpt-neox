@@ -792,6 +792,21 @@ Model Arguments
       y = ln(x)
       x = x + attn(y) + mlp(y)
 
+- **residual_stream_multiplier**: float
+
+    Default = 1.0
+
+    Multiply the residual stream by this value at each residual add in transformer layers:
+      x = residual_stream_multiplier * x + residual_branch_multiplier * branch(x)
+
+- **residual_branch_multiplier**: float
+
+    Default = 1.0
+
+    Multiply the attention and MLP outputs, including their biases, by this value before each
+    residual add in transformer layers (see residual_stream_multiplier). Under completep it also
+    multiplies the depth multiplier. Granite's HF residual_multiplier maps to this.
+
 - **use_bias_in_norms**: bool
 
     Default = True
