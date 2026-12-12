@@ -138,6 +138,19 @@ def _configure_qk_norm_tp_grads(
     )
 
 
+def _clamped_l2_norm_from_sum_of_squares(sum_of_squares, eps):
+    """Return ``max(sqrt(sum_of_squares), eps)`` with a zero gradient where the sum
+    is zero, as ``torch.norm`` has, instead of the NaN from sqrt's infinite slope."""
+    is_zero = sum_of_squares == 0
+    safe_sum_of_squares = torch.where(
+        is_zero, torch.ones_like(sum_of_squares), sum_of_squares
+    )
+    l2_norm = torch.where(
+        is_zero, torch.zeros_like(sum_of_squares), safe_sum_of_squares.sqrt()
+    )
+    return l2_norm.clamp_min(eps)
+
+
 def _apply_norms_across_tp(
     layers,
     norms,
@@ -207,7 +220,9 @@ def _apply_norms_across_tp(
             if getattr(norm, "scale", None) is not None:
                 normed = normed * norm.scale
         else:
-            l2_norm = packed_stats[..., i : i + 1].sqrt().clamp_min(norm.eps)
+            l2_norm = _clamped_l2_norm_from_sum_of_squares(
+                packed_stats[..., i : i + 1], norm.eps
+            )
             normed = layer_float / l2_norm * scales[i]
         outputs.append(normed.to(layer.dtype))
     return outputs
