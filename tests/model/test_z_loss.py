@@ -84,6 +84,8 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
 
 
 def _run_tensor_parallel_lm_loss(rank, store_path, world_size, use_cuda):
+    import faulthandler, sys
+    faulthandler.dump_traceback_later(120, repeat=False, file=sys.stderr, exit=True)
     device = torch.device("cuda", rank) if use_cuda else torch.device("cpu")
     if use_cuda:
         torch.cuda.set_device(device)
@@ -99,9 +101,11 @@ def _run_tensor_parallel_lm_loss(rank, store_path, world_size, use_cuda):
         for coefficient in (0.0, 0.025):
             for dtype in (torch.float32, torch.float16, torch.bfloat16):
                 for fused in (False, True):
+                    print(f'rank {rank} start {coefficient} {dtype} fused={fused}', flush=True)
                     _check_sharded_lm_loss(
                         rank, world_size, device, dtype, fused, coefficient, False
                     )
+                    print(f'rank {rank} done', flush=True)
             # fp16_lm_cross_entropy
             _check_sharded_lm_loss(
                 rank, world_size, device, torch.float16, False, coefficient, True

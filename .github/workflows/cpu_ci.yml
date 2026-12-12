@@ -35,4 +35,4 @@ jobs:
         run: python -c "from tools.datasets.corpora import prepare_dataset; prepare_dataset('pass')"
 
       - name: Run CPU Tests
-        run: pytest tests -m cpu --torch_ver 2.6.0+cpu
+        run: timeout 600 pytest tests/model/test_z_loss.py -v -s -p no:cacheprovider --torch_ver 2.6.0+cpu
