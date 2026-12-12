@@ -30,6 +30,7 @@ from typing import Any, Dict, Iterable
 NORM_MODULES = (
     "GroupNorm",
     "LayerNorm",
+    "LayerNorm1p",
     "RMSNorm",
     "ScaleNorm",
     "TELayerNorm",
