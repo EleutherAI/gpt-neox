@@ -35,6 +35,7 @@ def args(monkeypatch):
     monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
     return SimpleNamespace(
         tokenizer=SimpleNamespace(eod=0),
+        attention_config=["global"],
         seq_length=16,
         padded_vocab_size=2,
         eod_mask_loss=False,
@@ -68,6 +69,28 @@ def test_return_logits_starts_at_first_decode_step(args, prompt, recompute):
         [p, p + 1] for p in range(first_position, first_position + maximum_tokens)
     ]
     torch.testing.assert_close(logits, logits.new_tensor(expected))
+
+
+@pytest.mark.parametrize("gate", ["gmlp", "amlp"])
+def test_generation_with_a_spatial_gate_requires_recompute(args, gate):
+    args.attention_config = ["global", gate]
+
+    def prefix_logits(inputs):
+        sums = inputs[0].float().cumsum(dim=1)
+        return torch.stack((sums, sums + 1), dim=-1)
+
+    model = Mock(device=torch.device("cpu"), module=Mock(side_effect=prefix_logits))
+    with pytest.raises(ValueError, match="recompute: true"):
+        next(generation.stream_tokens(args, model, [[1, 1]], recompute=False))
+    model.module.assert_not_called()
+
+    *_, last = generation.stream_tokens(
+        args, model, [[1, 1]], maximum_tokens=3, recompute=True
+    )
+
+    expected = torch.tensor([[2.0, 3.0], [3.0, 4.0], [4.0, 5.0]])
+    torch.testing.assert_close(last[3], expected)
+    model.module.inference_mode.assert_called_once_with(use_cache=False)
 
 
 class TokenSum(torch.nn.Module):
