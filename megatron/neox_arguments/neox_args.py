@@ -494,6 +494,12 @@ class NeoXArgsModel(NeoXArgsTemplate):
     pct of hidden dims to apply rotary positional embedding to
     """
 
+    rotary_proportional: bool = False
+    """
+    With partial RoPE (0 < rotary_pct < 1), space the rotary frequencies as for a full head
+    instead of the rotated width, so the rotated dimensions keep the full head's highest frequencies.
+    """
+
     rotary_emb_base: int = 10000
     """
     Base for rotary positional embedding

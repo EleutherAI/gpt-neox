@@ -286,6 +286,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
+    if get_key(neox_config, "rotary_proportional", False):
+        raise NotImplementedError(
+            "Hugging Face export does not support rotary_proportional. "
+            "The converter would discard the full-head frequency spacing."
+        )
+
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
     )

@@ -723,6 +723,13 @@ Model Arguments
 
     pct of hidden dims to apply rotary positional embedding to
 
+- **rotary_proportional**: bool
+
+    Default = False
+
+    With partial RoPE (0 < rotary_pct < 1), space the rotary frequencies as for a full head
+    instead of the rotated width, so the rotated dimensions keep the full head's highest frequencies.
+
 - **rotary_emb_base**: int
 
     Default = 10000
