@@ -649,6 +649,7 @@ Model Arguments
     Default = False
 
     Move the cross entropy unreduced loss calculation for lm head to fp16.
+    With a nonzero z_loss, training computes it in fp32.
 
 - **cross_entropy_fusion**: bool
 
@@ -1592,7 +1593,9 @@ Training Arguments
 
     Default = 0.0
 
-    Z-loss parameter, only implemented for RM training currently.
+    Z-loss coefficient for language-model and reward-model training; 0.0 disables it. Evaluation
+    reports the loss without Z-loss. With a nonzero coefficient, training logs train/lm_loss without
+    Z-loss, train/z_loss (the raw penalty) and train/lm_loss_with_z_loss.
     https://arxiv.org/pdf/2204.02311
     https://arxiv.org/pdf/2309.10305
 

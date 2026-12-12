@@ -69,7 +69,7 @@ from megatron.utils import (
     CharCounter,
 )
 from megatron.model.weight_server import start_server
-from megatron.model.gpt2_model import cross_entropy
+from megatron.model.gpt2_model import add_z_loss, cross_entropy
 from megatron.mpu import vocab_parallel_cross_entropy
 
 from pickle import dump
@@ -624,6 +624,8 @@ def forward_step(
             (labels, loss_mask),
             _fp16=neox_args.fp16_lm_cross_entropy,
             _fused=neox_args.cross_entropy_fusion,
+            z_loss=neox_args.z_loss if is_train else 0.0,
+            metrics=metrics,
         )
     elif neox_args.train_impl == "rm":
         maybe_tuple = model((tokens, position_ids, attention_mask), neox_args=neox_args)
@@ -648,9 +650,10 @@ def forward_step(
             metrics["neg_values"] = neg.clone().detach().mean()
             metrics["margin"] = (pos - neg).clone().detach().mean()
             metrics["accuracy"] = ((pos - neg) > 0).clone().detach().float().mean()
-        loss = (-F.logsigmoid(pos - neg).mean()) + (
-            (neox_args.z_loss * (pos**2 + neg**2)).mean()
-        )
+        loss = -F.logsigmoid(pos - neg).mean()
+        if is_train and neox_args.z_loss != 0:
+            penalty = (pos.square() + neg.square()).mean()
+            loss = add_z_loss(loss, penalty, neox_args.z_loss, metrics)
     elif neox_args.train_impl == "dpo":
         # Based on https://github.com/eric-mitchell/direct-preference-optimization/blob/main/trainers.py#L90
         with torch.inference_mode():
@@ -1365,7 +1368,9 @@ def train_step(
         reduce_metrics = {
             key: reduce_losses(metric_dicts[key]).mean() for key in metric_dicts.keys()
         }
-        reduce_metrics["lm_loss"] = reduce_losses(losses).mean()
+        # With z_loss, lm_loss holds the cross entropy alone
+        loss_name = "lm_loss_with_z_loss" if "z_loss" in reduce_metrics else "lm_loss"
+        reduce_metrics[loss_name] = reduce_losses(losses).mean()
 
     if neox_args.precision == "fp16" and model.optimizer.overflow:
         skipped_iter = 1
@@ -1382,6 +1387,8 @@ def train_step_pipe(neox_args, timers, model, data_iterator):
     assert neox_args.deepspeed
     loss = model.train_batch(data_iter=data_iterator)
     loss_dict = {"lm_loss": loss}
+    if neox_args.z_loss != 0.0:
+        loss_dict = {**model.get_additional_losses(), "lm_loss_with_z_loss": loss}
     # Don't break Megatron's timers because we changed code paths.
     for t in [
         "forward",
