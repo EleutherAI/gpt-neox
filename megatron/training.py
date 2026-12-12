@@ -548,6 +548,39 @@ def get_pos_neg_logp(logits, labels, force_fp32=False):
     return torch.chunk(-vocab_parallel_cross_entropy(logits, labels), 2, 0)
 
 
+def kto_loss(
+    policy_logp,
+    ref_logp,
+    rewards,
+    loss_mask,
+    beta,
+    desirable_weight,
+    undesirable_weight,
+):
+    """KTO loss (Ethayarajh et al., 2024), following trl/trainer/kto_trainer.py.
+
+    policy_logp and ref_logp are per-token log probabilities with masked tokens
+    set to 0, and rewards holds each document's reward (+1 desirable, -1
+    undesirable) on its tokens. The batch is split in two halves, and the
+    reference point of each half is the clamped mean KL of the other half.
+    """
+    # One label per sequence; padding does not change it.
+    label = torch.sign((rewards * loss_mask).sum(-1))
+    weight = (label > 0).float() * desirable_weight + (
+        label < 0
+    ).float() * undesirable_weight
+    log_ratio = (policy_logp - ref_logp).sum(-1)
+    log_ratio1, log_ratio2 = torch.chunk(log_ratio, 2, 0)
+    label1, label2 = torch.chunk(label, 2, 0)
+    weight1, weight2 = torch.chunk(weight, 2, 0)
+    # KL estimate: mean over sequences, then clamped at 0.
+    kl1 = torch.clamp(log_ratio1.mean(), min=0).detach()
+    kl2 = torch.clamp(log_ratio2.mean(), min=0).detach()
+    loss1 = weight1 * (1 - torch.sigmoid(beta * label1 * (log_ratio1 - kl2)))
+    loss2 = weight2 * (1 - torch.sigmoid(beta * label2 * (log_ratio2 - kl1)))
+    return 0.5 * (loss1.mean() + loss2.mean())
+
+
 def forward_step(
     data_iterator,
     model,
@@ -781,46 +814,16 @@ def forward_step(
             metrics["reward_acc"] = reward_acc.mean()
             metrics["policy_rewards"] = policy_rewards.sum()
             print(metrics)
-        pol_logp1, pol_logp2 = torch.chunk(chosen_logp, 2, 0)
-        ref_logp1, ref_logp2 = torch.chunk(ref_logp, 2, 0)
-        reward1, reward2 = torch.chunk(rewards, 2, 0)
-        scaling1, scaling2 = torch.chunk(scaling, 2, 0)
-        kl1 = torch.clamp((pol_logp1 - ref_logp1).sum(-1), min=0).mean()
-        kl2 = torch.clamp((pol_logp2 - ref_logp2).sum(-1), min=0).mean()
-        log_ratio1 = pol_logp1 - ref_logp1
-        log_ratio2 = pol_logp2 - ref_logp2
-
         # TODO: Add pack_until_overflow sequence support
-        loss = (
-            0.5
-            * scaling1.mean(-1)
-            * (
-                1
-                - F.sigmoid(
-                    (
-                        neox_args.kto_beta
-                        * reward1.mean(-1)
-                        * (log_ratio1.sum(-1) - kl2.clone().detach())
-                    )
-                )
-            )
-        ) + (
-            0.5
-            * scaling2.mean(-1)
-            * (
-                1
-                - F.sigmoid(
-                    (
-                        neox_args.kto_beta
-                        * reward2.mean(-1)
-                        * (log_ratio2.sum(-1) - kl1.clone().detach())
-                    )
-                )
-            )
+        loss = kto_loss(
+            chosen_logp,
+            ref_logp,
+            rewards,
+            loss_mask,
+            beta=neox_args.kto_beta,
+            desirable_weight=neox_args.kto_desirable_weight,
+            undesirable_weight=neox_args.kto_undesirable_weight,
         )
-        # print(loss.shape)
-        loss = loss.mean()
-        # print(loss.shape)
     elif neox_args.train_impl == "reinforce":
         if reference_model is not None:
             with torch.no_grad():
@@ -879,12 +882,12 @@ def forward_step(
             with torch.no_grad():
                 metrics["kl"] = kl.clone().detach().mean()
             loss = (-per_token_logp * rewards) + (neox_args.kl_div_beta * kl)
-            loss = (loss * loss_mask).sum(-1) / loss_mask_sum
-            loss = loss.mean()
+            # mean over all unmasked tokens in the batch
+            loss = (loss * loss_mask).sum() / loss_mask_sum
         else:
             loss = -(rewards * per_token_logp)
-            loss = (loss * loss_mask).sum(-1) / loss_mask_sum
-            loss = loss.mean()
+            # mean over all unmasked tokens in the batch
+            loss = (loss * loss_mask).sum() / loss_mask_sum
     if neox_args.memory_profiling:
         torch.cuda.nvtx.range_pop()
     if return_logits:
