@@ -594,6 +594,11 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     If false, mlps will not have bias terms
     """
+    use_bias_in_output_layer: bool = False
+    """
+    Add a bias to the output layer (LM head), as in Phi-2 and GPT-J. Requires no_weight_tying=True.
+    Under mup and completep the bias is not scaled with width.
+    """
 
     soft_prompt_tuning: dict = None
     """

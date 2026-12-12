@@ -1962,6 +1962,13 @@ class NeoXArgs(*BASE_CLASSES):
                 "apply the activation without its gating and clamping."
             )
 
+        if self.use_bias_in_output_layer and not self.no_weight_tying:
+            raise ValueError(
+                "use_bias_in_output_layer=True requires no_weight_tying=True: with "
+                "tied embeddings the logits come from the input embedding weights, "
+                "which have no bias."
+            )
+
         norms = {self.norm}
         if self.use_qk_norm:
             norms.add(self.qk_norm or self.norm)

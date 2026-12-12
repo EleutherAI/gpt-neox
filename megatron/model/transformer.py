@@ -384,7 +384,9 @@ class ParallelLinear(nn.Module):
                 neox_args=neox_args,
                 input_size=neox_args.hidden_size,
                 output_size=neox_args.padded_vocab_size,
-                bias=False,
+                # Under mup / completep the bias is added after output_multiplier
+                # scales the input in forward(), so it is not scaled with width.
+                bias=neox_args.use_bias_in_output_layer,
                 init_method=init_method,
                 gather_output=not parallel_output,
                 skip_bias_add=False,
