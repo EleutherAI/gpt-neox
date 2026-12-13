@@ -32,6 +32,9 @@ def get_activation(neox_args):
     if neox_args.activation == "geglu":
         is_gated = True
         activation_func = F.gelu
+    elif neox_args.activation == "geglu_tanh":
+        is_gated = True
+        activation_func = gelu_tanh
     elif neox_args.activation == "gegelu":
         # ParallelMLP applies the full GeGeLU (clamping and the +1 on the
         # linear half) through GeGeLU_Activation; this is only the gate's

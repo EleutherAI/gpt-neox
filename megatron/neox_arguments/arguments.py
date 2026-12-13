@@ -251,6 +251,7 @@ def _validate_norm_across_tp_kernel(
 # are left out: TE would silently compute a different activation.
 TE_LAYERNORM_MLP_ACTIVATIONS = {
     "gelu_tanh": "gelu",
+    "geglu_tanh": "geglu",
     "relu": "relu",
     "reglu": "reglu",
     "swiglu": "swiglu",
@@ -263,17 +264,14 @@ def _validate_te_layernorm_mlp_activation(activation, te_layernorm_mlp):
     compute exactly as NeoX does."""
     if not te_layernorm_mlp or activation in TE_LAYERNORM_MLP_ACTIVATIONS:
         return
-    if activation == "gelu":
+    tanh_counterparts = {"gelu": "gelu_tanh", "geglu": "geglu_tanh"}
+    if activation in tanh_counterparts:
         reason = (
-            "it is the exact (erf) GELU, but Transformer Engine's GELU is the tanh "
-            "approximation. Use activation='gelu_tanh', which is what Transformer "
-            "Engine computes, or set te_layernorm_mlp=False to keep the exact GELU."
-        )
-    elif activation == "geglu":
-        reason = (
-            "it gates with the exact (erf) GELU, but Transformer Engine's GeGLU "
-            "uses the tanh approximation, which no NeoX activation matches. Set "
-            "te_layernorm_mlp=False to use 'geglu'."
+            "it uses the exact (erf) GELU, but Transformer Engine's GELU is the "
+            "tanh approximation. Use "
+            f"activation={tanh_counterparts[activation]!r}, which is what "
+            "Transformer Engine computes, or set te_layernorm_mlp=False to keep "
+            "the exact GELU."
         )
     else:
         reason = (

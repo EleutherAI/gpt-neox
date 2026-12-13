@@ -42,12 +42,14 @@ def test_te_layernorm_mlp_only_takes_identical_activations(activation):
         assert "te_layernorm_mlp=False" in str(error.value)
 
 
-@pytest.mark.parametrize("activation", ["gelu", "geglu"])
-def test_te_layernorm_mlp_rejects_exact_gelu(activation):
+@pytest.mark.parametrize(
+    "activation, alternative", [("gelu", "gelu_tanh"), ("geglu", "geglu_tanh")]
+)
+def test_te_layernorm_mlp_rejects_exact_gelu(activation, alternative):
     with pytest.raises(ValueError, match="tanh approximation") as error:
         _validate_te_layernorm_mlp_activation(activation, te_layernorm_mlp=True)
-    if activation == "gelu":
-        assert "activation='gelu_tanh'" in str(error.value)
+    assert f"activation='{alternative}'" in str(error.value)
+    _validate_te_layernorm_mlp_activation(alternative, te_layernorm_mlp=True)
 
 
 @pytest.mark.parametrize(

@@ -333,6 +333,21 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"activation={activation!r} cannot be exported to {architecture}: its "
             "Hugging Face MLP is gated. Export with --architecture neox instead."
         )
+    if architecture == "neox" and activation == "geglu_tanh":
+        raise NotImplementedError(
+            "activation='geglu_tanh' cannot be exported to neox: its Hugging Face "
+            "MLP is not gated. Export with --architecture llama or mistral instead."
+        )
+    # bias_gelu_fusion and Transformer Engine's MLP compute the tanh approximation
+    # of GELU (new configs reject activation="gelu" with te_layernorm_mlp, but
+    # older checkpoints were trained that way)
+    gelu_is_tanh = activation == "gelu_tanh" or (
+        activation == "gelu"
+        and (
+            get_key(neox_config, "bias_gelu_fusion", False)
+            or get_key(neox_config, "te_layernorm_mlp", False)
+        )
+    )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -395,6 +410,11 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         "use_cache": True,
     }
     if architecture == "mistral" or architecture == "llama":
+        # HF's gated MLP applies hidden_act to the gate half
+        gated_activation = get_key(neox_config, "activation", default="silu")
+        gated_activation = {"swiglu": "silu", "geglu_tanh": "gelu_pytorch_tanh"}.get(
+            gated_activation, gated_activation
+        )
         args.update(
             {
                 "intermediate_size": gated_ffn_size(neox_config),
@@ -403,9 +423,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                     "num-kv-heads",
                     get_key(neox_config, "num-attention-heads"),
                 ),
-                "hidden_act": get_key(
-                    neox_config, "activation", default="silu"
-                ).replace("swiglu", "silu"),
+                "hidden_act": gated_activation,
                 "rms_norm_eps": get_key(neox_config, "rms-norm-epsilon", 1.0e-6),
                 "bos_token_id": tokenizer.eod,
                 "eos_token_id": tokenizer.eod,
@@ -441,7 +459,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         )
         if activation == "squared_relu":
             args["hidden_act"] = "relu2"
-        elif activation == "gelu_tanh":
+        elif gelu_is_tanh:
             args["hidden_act"] = "gelu_pytorch_tanh"
         hf_config = GPTNeoXConfig(attention_bias=bias_mode == "all", **args)
     if is_rm:

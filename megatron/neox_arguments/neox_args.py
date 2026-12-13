@@ -376,6 +376,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "gelu",
         "gelu_tanh",
         "geglu",
+        "geglu_tanh",
         "relu",
         "softsign",
         "swish",
@@ -389,13 +390,15 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "squared_relu",
     ] = "gelu"
     """
-    Activation function to use - choose from ["gelu", "gelu_tanh", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
+    Activation function to use - choose from ["gelu", "gelu_tanh", "geglu", "geglu_tanh", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
 
     "gelu" is the exact (erf) GELU, except with bias_gelu_fusion, whose kernel computes the tanh approximation.
 
     With te_layernorm_mlp, only the activations Transformer Engine computes exactly are allowed; see te_layernorm_mlp.
 
     "gelu_tanh" is the tanh approximation of GELU, 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3))), the same as torch.nn.functional.gelu(x, approximate="tanh") and Hugging Face's "gelu_pytorch_tanh". It is the function bias_gelu_fusion computes, without the fusion, so it does not need bias_gelu_fusion or an MLP bias, and bias_gelu_fusion has no effect on it.
+
+    "geglu" is GeGLU, gelu(gate) * x, with the exact (erf) GELU. "geglu_tanh" is GeGLU with the tanh approximation, gelu_tanh(gate) * x: the same as Transformer Engine's "geglu" and as a Hugging Face gated MLP with hidden_act="gelu_pytorch_tanh".
 
     "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
     """
@@ -424,7 +427,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     Fuse the MLP bias addition with GELU. Requires ``use_bias_in_mlp=True``. Only used with activation="gelu".
 
-    The fused kernel computes the tanh approximation of GELU, not the exact (erf) GELU that activation="gelu" uses without fusion, so turning this on changes the model's outputs slightly. For the tanh approximation without the fusion, use activation="gelu_tanh".
+    The fused kernel computes the tanh approximation of GELU, not the exact (erf) GELU that activation="gelu" uses without fusion, so turning this on changes the model's outputs slightly. For the tanh approximation without the fusion, use activation="gelu_tanh". The Hugging Face export gives models trained with it hidden_act="gelu_pytorch_tanh".
     """
 
     bias_dropout_fusion: bool = False
@@ -716,10 +719,10 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Use TransformerEngine's LayerNormMLP for dense MLP layers. MoE layers keep a separate
     post-attention norm.
 
-    Only activations that Transformer Engine computes exactly as NeoX does are allowed: "gelu_tanh", "relu", "reglu", "swiglu" and "squared_relu". Any other activation raises an error. Transformer Engine's GELU and GeGLU use the tanh approximation of GELU, so:
+    Only activations that Transformer Engine computes exactly as NeoX does are allowed: "gelu_tanh", "geglu_tanh", "relu", "reglu", "swiglu" and "squared_relu". Any other activation raises an error. Transformer Engine's GELU and GeGLU use the tanh approximation of GELU, so:
 
     - instead of "gelu" (the exact GELU), use "gelu_tanh", which is what Transformer Engine computes, or set te_layernorm_mlp=False to keep the exact GELU;
-    - "geglu" (gated with the exact GELU) has no Transformer Engine equivalent: set te_layernorm_mlp=False;
+    - instead of "geglu" (gated with the exact GELU), use "geglu_tanh", or set te_layernorm_mlp=False;
     - any other activation is not available in Transformer Engine's LayerNormMLP: set te_layernorm_mlp=False.
     """
 

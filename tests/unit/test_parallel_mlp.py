@@ -62,7 +62,7 @@ def test_bias_free_unfused_gelu_forward_and_backward(monkeypatch):
 
 
 def _build_mlp(**overrides):
-    args = NeoXArgs(
+    kwargs = dict(
         global_num_gpus=1,
         train_micro_batch_size_per_gpu=1,
         use_cpu_initialization=True,
@@ -71,8 +71,8 @@ def _build_mlp(**overrides):
         intermediate_size=16,
         num_attention_heads=2,
         max_position_embeddings=4,
-        **overrides,
     )
+    args = NeoXArgs(**{**kwargs, **overrides})
     return ParallelMLP(
         args,
         init_method=torch.nn.init.xavier_uniform_,
@@ -132,26 +132,39 @@ def test_gelu_tanh_matches_bias_gelu_fusion(monkeypatch):
     torch.testing.assert_close(grads_unfused, grads_fused)
 
 
+HF_EXPORT_CONFIG = {
+    "num-layers": 1,
+    "hidden-size": 8,
+    "num-attention-heads": 2,
+    "max-position-embeddings": 16,
+    "model-parallel-size": 1,
+    "tokenizer-type": "CharLevelTokenizer",
+}
+
+
 @pytest.mark.cpu
-def test_hf_export_maps_gelu_tanh_to_gelu_pytorch_tanh():
+@pytest.mark.parametrize(
+    "overrides, hidden_act",
+    [
+        ({"activation": "gelu"}, "gelu"),
+        ({"activation": "gelu", "bias-gelu-fusion": True}, "gelu_pytorch_tanh"),
+        # older Transformer Engine checkpoints; new configs reject this pair
+        ({"activation": "gelu", "te-layernorm-mlp": True}, "gelu_pytorch_tanh"),
+        ({"activation": "gelu_tanh"}, "gelu_pytorch_tanh"),
+    ],
+)
+def test_hf_export_gelu_hidden_act(overrides, hidden_act):
     from transformers.activations import ACT2FN
 
     from megatron.model.activations import gelu_tanh
     from tools.ckpts import convert_neox_to_hf
 
-    config = {
-        "num-layers": 1,
-        "hidden-size": 8,
-        "num-attention-heads": 2,
-        "max-position-embeddings": 16,
-        "model-parallel-size": 1,
-        "tokenizer-type": "CharLevelTokenizer",
-        "activation": "gelu_tanh",
-    }
+    config = {**HF_EXPORT_CONFIG, **overrides}
     hf_config = convert_neox_to_hf.create_config(config, architecture="neox")
-    assert hf_config.hidden_act == "gelu_pytorch_tanh"
+    assert hf_config.hidden_act == hidden_act
     x = torch.randn(64)
-    torch.testing.assert_close(ACT2FN[hf_config.hidden_act](x), gelu_tanh(x))
+    expected = gelu_tanh(x) if hidden_act == "gelu_pytorch_tanh" else F.gelu(x)
+    torch.testing.assert_close(ACT2FN[hf_config.hidden_act](x), expected)
 
 
 @pytest.mark.cpu
@@ -164,3 +177,65 @@ def test_hf_export_rejects_gelu_tanh_for_gated_mlps(architecture):
         config["use-bias-in-attn-linear"] = "none"
     with pytest.raises(NotImplementedError, match="gelu_tanh"):
         convert_neox_to_hf.create_config(config, architecture=architecture)
+
+
+@pytest.mark.cpu
+def test_hf_export_rejects_geglu_tanh_for_neox():
+    from tools.ckpts import convert_neox_to_hf
+
+    with pytest.raises(NotImplementedError, match="geglu_tanh"):
+        convert_neox_to_hf.create_config(
+            {"activation": "geglu_tanh"}, architecture="neox"
+        )
+
+
+@pytest.mark.cpu
+def test_geglu_tanh_gates_with_tanh_gelu(monkeypatch):
+    monkeypatch.setattr(mpu.initialize, "_MPU_WORLD_SIZE", 1)
+    monkeypatch.setattr(mpu.initialize, "_MPU_RANK", 0)
+    mlp = _build_mlp(activation="geglu_tanh", use_bias_in_mlp=True)
+    exact = _build_mlp(activation="geglu", use_bias_in_mlp=True)
+    torch.nn.init.normal_(mlp.linear1.bias)
+    exact.load_state_dict(mlp.state_dict())
+    x = torch.randn(4, 2, 8)
+
+    output, _ = mlp(x)
+    projected, projection_bias = mlp.linear1(x)
+    value, gate = (projected + projection_bias).chunk(2, dim=-1)
+    expected, _ = mlp.linear2(F.gelu(gate, approximate="tanh") * value)
+    torch.testing.assert_close(output, expected)
+    exact_output, _ = exact(x)
+    assert not torch.allclose(output, exact_output)
+
+
+@pytest.mark.cpu
+def test_geglu_tanh_matches_exported_hf_gated_mlp(monkeypatch):
+    from transformers.models.llama.modeling_llama import LlamaMLP
+
+    from tools.ckpts import convert_neox_to_hf
+
+    monkeypatch.setattr(mpu.initialize, "_MPU_WORLD_SIZE", 1)
+    monkeypatch.setattr(mpu.initialize, "_MPU_RANK", 0)
+    mlp = _build_mlp(
+        activation="geglu_tanh", intermediate_size=24, use_bias_in_mlp=False
+    )
+    config = {**HF_EXPORT_CONFIG, "activation": "geglu_tanh", "intermediate-size": 24}
+    hf_config = convert_neox_to_hf.create_config(config, architecture="llama")
+    assert hf_config.hidden_act == "gelu_pytorch_tanh"
+    hf_mlp = LlamaMLP(hf_config)
+
+    # Copy the weights the way the exporter does
+    keys = convert_neox_to_hf.MODEL_KEYS["llama"]["new"]
+    hf_state = {}
+    for hf_key, half in zip(
+        keys["COLUMN_PARALLEL_LINEAR_KEYS"]["mlp.linear1.weight"],
+        mlp.linear1.weight.chunk(2, dim=0),
+    ):
+        hf_state[hf_key.removeprefix("mlp.")] = half
+    down_key = keys["ROW_PARALLEL_LINEAR_KEYS"]["mlp.linear2.weight"]
+    hf_state[down_key.removeprefix("mlp.")] = mlp.linear2.weight
+    hf_mlp.load_state_dict(hf_state)
+
+    x = torch.randn(4, 2, 8)
+    output, _ = mlp(x)
+    torch.testing.assert_close(output, hf_mlp(x))
