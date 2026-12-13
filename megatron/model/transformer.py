@@ -32,6 +32,7 @@ from importlib.metadata import version
 from .norms import get_norm
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
+from megatron.utils import get_layer_sliding_window_width
 from megatron.model.parameterization import output_multiplier, residual_multiplier
 from megatron.model.activations import gegelu, get_activation
 from megatron.model.utils import (
@@ -530,7 +531,9 @@ class ParallelSelfAttention(nn.Module):
         self.v_norm_model_parallel_world_size = world_size
         self.v_norm_name = neox_args.v_norm or neox_args.norm
 
-        self.sliding_window_width = neox_args.sliding_window_width
+        self.sliding_window_width = get_layer_sliding_window_width(
+            neox_args, layer_number
+        )
 
         if (
             not neox_args.num_kv_heads
@@ -706,7 +709,7 @@ class ParallelSelfAttention(nn.Module):
 
         self.rope_fusion = neox_args.rope_fusion
         self.attention_type = neox_args.attention_config[layer_number]
-        self.use_flash_attention = self.attention_type == "flash"
+        self.use_flash_attention = self.attention_type in ("flash", "flash_sliding")
         self.use_triton = (
             self.use_flash_attention
             and self.pos_emb == "alibi"

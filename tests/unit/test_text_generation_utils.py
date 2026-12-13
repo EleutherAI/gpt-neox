@@ -39,6 +39,7 @@ def args(monkeypatch):
         padded_vocab_size=2,
         eod_mask_loss=False,
         sliding_window_width=None,
+        attention_config=["global"],
         is_pipe_parallel=False,
         return_logits=True,
     )
