@@ -234,6 +234,7 @@ def test_te_rotary_uses_effective_head_dim(
     assert attention.rotary_embeddings.dim == expected_rope_dim
 
 
+@pytest.mark.unforked
 def test_real_te_attention_forward_backward_when_available(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required for Transformer Engine")
