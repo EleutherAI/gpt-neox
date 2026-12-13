@@ -6,7 +6,8 @@
   # model settings
   "num_layers": 60,
   "hidden_size": 6656,
-  "intermediate_size": 53248,
+  "intermediate_size": 17920,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 52,
   "seq_length": 2048,
   "max_position_embeddings": 2048,

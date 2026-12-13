@@ -11,7 +11,8 @@
   # model settings
   "num_layers": 34,
   "hidden_size": 4096,
-  "intermediate_size": 43008, # 14336*3 as 3x needed for swiglu with neox
+  "intermediate_size": 14336,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 32, # head_dim 128
   "num_kv_heads": 8,
   # Text decoder for the 16K short-context pretraining stage. Mistral

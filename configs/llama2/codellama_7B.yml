@@ -6,7 +6,8 @@
   # model settings
   "num_layers": 32,
   "hidden_size": 4096,
-  "intermediate_size": 32768,
+  "intermediate_size": 11008,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 32,
   # Codellama was uptrained on 16k token sequence lengths
   # with rotary_emb_base adjusted to 1_000_000.

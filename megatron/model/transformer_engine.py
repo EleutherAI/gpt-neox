@@ -22,6 +22,7 @@ from torch.nn.parameter import Parameter
 from megatron.model.transformer import Gated_Activation
 from megatron.model.activations import get_activation
 from megatron.model.norms import get_norm
+from megatron.neox_arguments.neox_args import GATED_ACTIVATIONS, resolve_mlp_widths
 from megatron.mpu.initialize import get_model_parallel_rank
 from megatron.mpu.initialize import get_model_parallel_world_size
 from megatron.mpu.initialize import get_tensor_model_parallel_group
@@ -183,7 +184,17 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
         if world_size > 1:
             self.set_parallel_mode = True
 
-        if neox_args.intermediate_size:
+        # TE's ffn_hidden_size is the width of each branch of a gated MLP
+        if neox_args.intermediate_size_mode == "exact":
+            _, ffn_dim = resolve_mlp_widths(
+                hidden_size=neox_args.hidden_size,
+                intermediate_size=neox_args.intermediate_size,
+                expansion_factor=neox_args.expansion_factor,
+                multiple_of=multiple_of,
+                gated=neox_args.activation in GATED_ACTIVATIONS,
+                mode="exact",
+            )
+        elif neox_args.intermediate_size:
             ffn_dim = neox_args.intermediate_size
         elif neox_args.expansion_factor:
             ffn_dim = int(neox_args.expansion_factor * neox_args.hidden_size)

@@ -34,6 +34,7 @@ from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
 from megatron.model.activations import gegelu, get_activation
+from megatron.neox_arguments.neox_args import resolve_mlp_widths
 from megatron.model.utils import (
     exists,
     get_fusion_type,
@@ -282,14 +283,16 @@ class ParallelMLP(nn.Module):
 
         ColumnParallelLinear, RowParallelLinear = get_parallel_linear(neox_args)
 
-        if neox_args.intermediate_size:
-            ffn_dim = neox_args.intermediate_size
-        elif neox_args.expansion_factor:
-            ffn_dim = int(neox_args.expansion_factor * neox_args.hidden_size)
-        else:
-            # 4h is default for ffn_dim
-            ffn_dim = 4 * neox_args.hidden_size
-        ffn_dim_in = ffn_dim
+        # ffn_dim is the first projection's output width (the fused gate/up
+        # projection when gated), ffn_dim_in the down projection's input width
+        ffn_dim, ffn_dim_in = resolve_mlp_widths(
+            hidden_size=neox_args.hidden_size,
+            intermediate_size=neox_args.intermediate_size,
+            expansion_factor=neox_args.expansion_factor,
+            multiple_of=multiple_of,
+            gated=self.is_gated,
+            mode=neox_args.intermediate_size_mode,
+        )
         if self.is_gated:
             # set activation function to be gated implementation
             self.activation_func = Gated_Activation(
@@ -300,17 +303,6 @@ class ParallelMLP(nn.Module):
                 use_gegelu=neox_args.activation == "gegelu",
                 gegelu_limit=neox_args.gegelu_limit,
             )
-            # auto scale so gated activations has equal parameters
-            ffn_dim = int(ffn_dim * 2 / 3)
-            ffn_dim_in = ffn_dim // 2
-        # set multiple
-        ffn_dim = int(
-            (2 * self.multiple_of)
-            * ((ffn_dim + (2 * multiple_of) - 1) // (2 * multiple_of))
-        )
-        ffn_dim_in = int(
-            self.multiple_of * ((ffn_dim_in + multiple_of - 1) // multiple_of)
-        )
         self.linear1 = ColumnParallelLinear(
             neox_args=neox_args,
             input_size=neox_args.hidden_size,

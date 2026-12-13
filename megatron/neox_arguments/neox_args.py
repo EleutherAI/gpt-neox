@@ -46,6 +46,86 @@ def normalize_attention_bias(value):
     )
 
 
+# Activations whose MLP splits its first projection into a gate and an up branch.
+# Must match the is_gated flag of megatron.model.activations.get_activation.
+GATED_ACTIVATIONS = frozenset(("geglu", "gegelu", "reglu", "bilinear", "swiglu", "glu"))
+
+
+def _round_up(value, multiple):
+    return multiple * ((value + multiple - 1) // multiple)
+
+
+def resolve_mlp_widths(
+    hidden_size,
+    intermediate_size=None,
+    expansion_factor=None,
+    multiple_of=1,
+    gated=False,
+    mode="legacy",
+):
+    """
+    Return (up_width, branch_width) for a dense ParallelMLP.
+
+    up_width is the output width of the first projection, which a gated MLP
+    fuses from its gate and up branches. branch_width is the input width of the
+    down projection, i.e. what Hugging Face and Megatron-LM configs call the
+    intermediate size. A gated MLP has up_width == 2 * branch_width, and an
+    ungated one has up_width == branch_width.
+
+    See NeoXArgsModel.intermediate_size_mode for the two modes.
+    """
+    if intermediate_size and expansion_factor:
+        raise ValueError("Set either intermediate_size or expansion_factor, not both.")
+    if multiple_of < 1:
+        raise ValueError(f"mlp_multiple_of must be at least 1, got {multiple_of}.")
+
+    def derived_width():
+        if expansion_factor:
+            return int(expansion_factor * hidden_size)
+        return 4 * hidden_size
+
+    if mode == "exact":
+        if intermediate_size:
+            if intermediate_size % multiple_of:
+                raise ValueError(
+                    f"intermediate_size={intermediate_size} must be a multiple of "
+                    f"mlp_multiple_of={multiple_of} when "
+                    "intermediate_size_mode is 'exact'."
+                )
+            branch_width = intermediate_size
+        else:
+            branch_width = derived_width()
+            if gated:
+                # Keep the parameter count of an ungated MLP of the derived width
+                branch_width = int(2 * branch_width / 3)
+            branch_width = _round_up(branch_width, multiple_of)
+        return (2 * branch_width if gated else branch_width), branch_width
+
+    if mode != "legacy":
+        raise ValueError(
+            f"Invalid intermediate_size_mode={mode!r}; expected 'legacy' or 'exact'."
+        )
+
+    # The original NeoX sizing, kept so existing configs and checkpoints keep
+    # their shapes. For gated activations it scales the width by 2/3 and splits
+    # the result between the two branches.
+    up_width = intermediate_size or derived_width()
+    branch_width = up_width
+    if gated:
+        up_width = int(up_width * 2 / 3)
+        branch_width = up_width // 2
+    up_width = _round_up(up_width, 2 * multiple_of)
+    branch_width = _round_up(branch_width, multiple_of)
+    if up_width != (2 * branch_width if gated else branch_width):
+        raise ValueError(
+            f"Legacy MLP sizing gives a first projection {up_width} wide but a "
+            f"down projection {branch_width} wide, so the MLP cannot run. Set "
+            "intermediate_size_mode to 'exact' and intermediate_size to the "
+            "width of each MLP branch."
+        )
+    return up_width, branch_width
+
+
 def get_git_commit_hash():
     """Gets the git commit hash of your current repo (if it exists)"""
     try:
@@ -122,12 +202,36 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     intermediate_size: int = None
     """
-    Transformer intermediate size. Default = 4h
+    Transformer intermediate size. Default = 4h. For gated MLP activations,
+    intermediate_size_mode sets how it maps to the MLP's projection widths.
+    """
+
+    intermediate_size_mode: Literal["legacy", "exact"] = "legacy"
+    """
+    How the MLP width is set from intermediate_size.
+
+    "exact": intermediate_size is the width of each MLP branch, as in Hugging
+    Face and Megatron-LM configs. A gated activation such as swiglu gets a
+    fused gate/up projection with 2 * intermediate_size outputs and a down
+    projection with intermediate_size inputs. intermediate_size must be a
+    multiple of mlp_multiple_of. Without intermediate_size, the width is
+    expansion_factor * hidden_size (default 4 * hidden_size), scaled by 2/3 for
+    gated activations to keep the parameter count of an ungated MLP, then
+    rounded up to a multiple of mlp_multiple_of.
+
+    "legacy": the original NeoX sizing, kept so existing configs resume from
+    their checkpoints. For gated activations the width is scaled by 2/3 even
+    when intermediate_size is set, and split between the gate and up branches,
+    so each branch is about a third of intermediate_size. With
+    te_layernorm_mlp, Transformer Engine uses intermediate_size (or the
+    unscaled default) as the branch width instead.
     """
 
     mlp_multiple_of: int = 1
     """
-    force mlp size to be a multiple of this value
+    Round MLP widths up to a multiple of this value. With
+    intermediate_size_mode "exact", an explicit intermediate_size is not
+    rounded and must already be a multiple of it.
     """
 
     expansion_factor: float = None
