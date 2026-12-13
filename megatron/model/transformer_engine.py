@@ -204,6 +204,7 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
 
         if self.activation_type not in [
             "gelu",
+            "gelu_tanh",
             "geglu",
             "relu",
             "reglu",
@@ -213,10 +214,11 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
             "srelu",
         ]:
             raise ValueError(
-                "Only gelu, geglu, relu, reglu, squared_relu, swiglu, qgelu, and srelu are supported with TransformerEngine"
+                "Only gelu, gelu_tanh, geglu, relu, reglu, squared_relu, swiglu, qgelu, and srelu are supported with TransformerEngine"
             )
-        # Transformer Engine calls squared ReLU "srelu"
-        te_activation = {"squared_relu": "srelu"}.get(
+        # Transformer Engine calls squared ReLU "srelu". Its "gelu" kernel is
+        # the tanh approximation, so it computes gelu_tanh exactly.
+        te_activation = {"squared_relu": "srelu", "gelu_tanh": "gelu"}.get(
             self.activation_type, self.activation_type
         )
 

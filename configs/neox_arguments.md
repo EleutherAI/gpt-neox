@@ -588,11 +588,15 @@ Model Arguments
 
     Pad the vocab size to be divisible by this value. This is added for computational efficiency reasons.
 
-- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu', 'squared_relu']
+- **activation**: typing.Literal['gelu', 'gelu_tanh', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu', 'squared_relu']
 
     Default = gelu
 
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
+    Activation function to use - choose from ["gelu", "gelu_tanh", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
+
+    "gelu" is the exact (erf) GELU, except with bias_gelu_fusion or te_layernorm_mlp, whose kernels compute the tanh approximation.
+
+    "gelu_tanh" is the tanh approximation of GELU, 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3))), the same as torch.nn.functional.gelu(x, approximate="tanh") and Hugging Face's "gelu_pytorch_tanh". It is the function bias_gelu_fusion computes, without the fusion, so it does not need bias_gelu_fusion or an MLP bias, and bias_gelu_fusion has no effect on it.
 
     "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
 
@@ -624,7 +628,9 @@ Model Arguments
 
     Default = False
 
-    Fuse the MLP bias addition with GELU. Requires ``use_bias_in_mlp=True``.
+    Fuse the MLP bias addition with GELU. Requires ``use_bias_in_mlp=True``. Only used with activation="gelu".
+
+    The fused kernel computes the tanh approximation of GELU, not the exact (erf) GELU that activation="gelu" uses without fusion, so turning this on changes the model's outputs slightly. For the tanh approximation without the fusion, use activation="gelu_tanh".
 
 - **bias_dropout_fusion**: bool
 

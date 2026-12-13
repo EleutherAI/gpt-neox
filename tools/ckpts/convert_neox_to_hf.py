@@ -325,9 +325,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "final_linear bias would be dropped."
         )
     activation = get_key(neox_config, "activation", "gelu")
-    if architecture in ("llama", "mistral") and activation == "squared_relu":
+    if architecture in ("llama", "mistral") and activation in (
+        "squared_relu",
+        "gelu_tanh",
+    ):
         raise NotImplementedError(
-            f"activation='squared_relu' cannot be exported to {architecture}: its "
+            f"activation={activation!r} cannot be exported to {architecture}: its "
             "Hugging Face MLP is gated. Export with --architecture neox instead."
         )
 
@@ -438,6 +441,8 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         )
         if activation == "squared_relu":
             args["hidden_act"] = "relu2"
+        elif activation == "gelu_tanh":
+            args["hidden_act"] = "gelu_pytorch_tanh"
         hf_config = GPTNeoXConfig(attention_bias=bias_mode == "all", **args)
     if is_rm:
         hf_config.num_labels = 1
