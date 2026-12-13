@@ -391,7 +391,9 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     Activation function to use - choose from ["gelu", "gelu_tanh", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
 
-    "gelu" is the exact (erf) GELU, except with bias_gelu_fusion or te_layernorm_mlp, whose kernels compute the tanh approximation.
+    "gelu" is the exact (erf) GELU, except with bias_gelu_fusion, whose kernel computes the tanh approximation.
+
+    With te_layernorm_mlp, only the activations Transformer Engine computes exactly are allowed; see te_layernorm_mlp.
 
     "gelu_tanh" is the tanh approximation of GELU, 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3))), the same as torch.nn.functional.gelu(x, approximate="tanh") and Hugging Face's "gelu_pytorch_tanh". It is the function bias_gelu_fusion computes, without the fusion, so it does not need bias_gelu_fusion or an MLP bias, and bias_gelu_fusion has no effect on it.
 
@@ -713,6 +715,12 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     Use TransformerEngine's LayerNormMLP for dense MLP layers. MoE layers keep a separate
     post-attention norm.
+
+    Only activations that Transformer Engine computes exactly as NeoX does are allowed: "gelu_tanh", "relu", "reglu", "swiglu" and "squared_relu". Any other activation raises an error. Transformer Engine's GELU and GeGLU use the tanh approximation of GELU, so:
+
+    - instead of "gelu" (the exact GELU), use "gelu_tanh", which is what Transformer Engine computes, or set te_layernorm_mlp=False to keep the exact GELU;
+    - "geglu" (gated with the exact GELU) has no Transformer Engine equivalent: set te_layernorm_mlp=False;
+    - any other activation is not available in Transformer Engine's LayerNormMLP: set te_layernorm_mlp=False.
     """
 
     te_mha: bool = False
