@@ -36,7 +36,10 @@ sys.path.append(
         os.path.join(os.path.dirname(__file__), os.path.pardir, os.path.pardir)
     )
 )
-from megatron.neox_arguments.neox_args import normalize_attention_bias
+from megatron.neox_arguments.neox_args import (
+    normalize_attention_bias,
+    resolve_mlp_widths,
+)
 from megatron.tokenizer import build_tokenizer
 
 
@@ -331,15 +334,17 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "Hugging Face MLP is gated. Export with --architecture neox instead."
         )
 
-    def gated_ffn_size(neox_config):
-        # The width of the gated MLP that NeoX builds (see ParallelMLP)
-        ffn_dim = get_key(neox_config, "intermediate-size") or int(
-            (get_key(neox_config, "expansion-factor") or 4)
-            * get_key(neox_config, "hidden-size")
-        )
-        multiple_of = get_key(neox_config, "mlp-multiple-of", 1)
-        ffn_dim = int(ffn_dim * 2 / 3) // 2
-        return multiple_of * ((ffn_dim + multiple_of - 1) // multiple_of)
+    def mlp_intermediate_size(neox_config, gated):
+        # The width of each MLP branch that NeoX builds (see ParallelMLP),
+        # which is what HF calls intermediate_size
+        return resolve_mlp_widths(
+            hidden_size=get_key(neox_config, "hidden-size"),
+            intermediate_size=get_key(neox_config, "intermediate-size"),
+            expansion_factor=get_key(neox_config, "expansion-factor"),
+            multiple_of=get_key(neox_config, "mlp-multiple-of", 1),
+            gated=gated,
+            mode=get_key(neox_config, "intermediate-size-mode", "legacy"),
+        )[1]
 
     class TokenizerArgs:
         # kinda hacky.
@@ -394,7 +399,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     if architecture == "mistral" or architecture == "llama":
         args.update(
             {
-                "intermediate_size": gated_ffn_size(neox_config),
+                "intermediate_size": mlp_intermediate_size(neox_config, gated=True),
                 "num_key_value_heads": get_key(
                     neox_config,
                     "num-kv-heads",
@@ -429,11 +434,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 ),
                 "use_parallel_residual": get_key(neox_config, "gpt-j-residual", False),
                 "layer_norm_eps": get_key(neox_config, "layernorm-epsilon", 1e-5),
-                "intermediate_size": get_key(
-                    neox_config,
-                    "intermediate-size",
-                    4 * get_key(neox_config, "hidden-size"),
-                ),
+                "intermediate_size": mlp_intermediate_size(neox_config, gated=False),
             }
         )
         if activation == "squared_relu":

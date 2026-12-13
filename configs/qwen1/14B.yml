@@ -11,7 +11,8 @@
   "num_layers": 40,
   "hidden_size": 5120,
   # HF's intermediate_size (27392) counts w1 and w2 together; each is 13696
-  "intermediate_size": 41088, # 13696*3 as 3x needed for swiglu with neox
+  "intermediate_size": 13696,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 40,
   # HF's dynamic NTK RoPE and logN scaling past seq_length are not implemented
   "seq_length": 2048,

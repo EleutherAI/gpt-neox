@@ -11,7 +11,8 @@
   # model settings
   "num_layers": 88,
   "hidden_size": 12288,
-  "intermediate_size": 86016, # 28672*3 as 3x needed for swiglu with neox
+  "intermediate_size": 28672,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 96, # head_dim 128
   "num_kv_heads": 8,
   # The 4K training length and plain RoPE are inferred from the original

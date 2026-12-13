@@ -335,13 +335,38 @@ Model Arguments
 
     Default = None
 
-    Transformer intermediate size. Default = 4h
+    Transformer intermediate size. Default = 4h. For gated MLP activations,
+    intermediate_size_mode sets how it maps to the MLP's projection widths.
+
+- **intermediate_size_mode**: typing.Literal['legacy', 'exact']
+
+    Default = legacy
+
+    How the MLP width is set from intermediate_size.
+
+    "exact": intermediate_size is the width of each MLP branch, as in Hugging
+    Face and Megatron-LM configs. A gated activation such as swiglu gets a
+    fused gate/up projection with 2 * intermediate_size outputs and a down
+    projection with intermediate_size inputs. intermediate_size must be a
+    multiple of mlp_multiple_of. Without intermediate_size, the width is
+    expansion_factor * hidden_size (default 4 * hidden_size), scaled by 2/3 for
+    gated activations to keep the parameter count of an ungated MLP, then
+    rounded up to a multiple of mlp_multiple_of.
+
+    "legacy": the original NeoX sizing, kept so existing configs resume from
+    their checkpoints. For gated activations the width is scaled by 2/3 even
+    when intermediate_size is set, and split between the gate and up branches,
+    so each branch is about a third of intermediate_size. With
+    te_layernorm_mlp, Transformer Engine uses intermediate_size (or the
+    unscaled default) as the branch width instead.
 
 - **mlp_multiple_of**: int
 
     Default = 1
 
-    force mlp size to be a multiple of this value
+    Round MLP widths up to a multiple of this value. With
+    intermediate_size_mode "exact", an explicit intermediate_size is not
+    rounded and must already be a multiple of it.
 
 - **expansion_factor**: float
 

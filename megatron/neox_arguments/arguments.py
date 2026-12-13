@@ -51,7 +51,9 @@ from .neox_args import (
     NeoXArgsOptimizer,
     NeoXArgsLRScheduler,
     ATTENTION_TYPE_CHOICES,
+    GATED_ACTIVATIONS,
     normalize_attention_bias,
+    resolve_mlp_widths,
 )
 
 ### ANSI escape codes ###
@@ -367,6 +369,46 @@ WEIGHT_DECAY_EXCLUDE_GROUPS = (
     "router",
     "non_matrix",
 )
+
+
+# Layer types that build their own feed-forward block instead of the dense MLP
+_NON_MLP_LAYER_TYPES = ("gmlp", "amlp", "rwkv", "mamba")
+
+
+def _validate_mlp_width_args(
+    intermediate_size_mode,
+    intermediate_size,
+    expansion_factor,
+    mlp_multiple_of,
+    hidden_size,
+    activation,
+    te_layernorm_mlp,
+    attention_config,
+):
+    """Check the dense MLP widths before model construction."""
+    if all(layer in _NON_MLP_LAYER_TYPES for layer in attention_config):
+        return
+    if intermediate_size_mode == "legacy" and te_layernorm_mlp:
+        # Transformer Engine keeps its own legacy sizing
+        return
+
+    gated = activation in GATED_ACTIVATIONS
+    _, branch_width = resolve_mlp_widths(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        expansion_factor=expansion_factor,
+        multiple_of=mlp_multiple_of,
+        gated=gated,
+        mode=intermediate_size_mode,
+    )
+    if gated and intermediate_size_mode == "legacy":
+        logging.warning(
+            "intermediate_size_mode is 'legacy', so each branch of the "
+            f"{activation} MLP is {branch_width} wide. To build the same MLP with "
+            "intermediate_size as the branch width, as in Hugging Face configs, "
+            "set intermediate_size_mode: 'exact' and intermediate_size: "
+            f"{branch_width}."
+        )
 
 
 def _validate_weight_decay_args(
@@ -1785,6 +1827,17 @@ class NeoXArgs(*BASE_CLASSES):
             layernorm_fusion=self.layernorm_fusion,
             rmsnorm_fusion=self.rmsnorm_fusion,
             te_mha=self.te_mha or self.te_fp8_mha,
+        )
+
+        _validate_mlp_width_args(
+            intermediate_size_mode=self.intermediate_size_mode,
+            intermediate_size=self.intermediate_size,
+            expansion_factor=self.expansion_factor,
+            mlp_multiple_of=self.mlp_multiple_of,
+            hidden_size=self.hidden_size,
+            activation=self.activation,
+            te_layernorm_mlp=self.te_layernorm_mlp,
+            attention_config=self.attention_config,
         )
 
         _validate_weight_decay_args(
