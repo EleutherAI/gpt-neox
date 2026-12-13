@@ -245,6 +245,46 @@ def _validate_norm_across_tp_kernel(
         )
 
 
+# Activations that Transformer Engine's LayerNormMLP (te_layernorm_mlp) computes
+# exactly as NeoX does, mapped to TE's names for them. TE's "gelu" and "geglu"
+# use the tanh approximation of GELU, so NeoX's exact (erf) "gelu" and "geglu"
+# are left out: TE would silently compute a different activation.
+TE_LAYERNORM_MLP_ACTIVATIONS = {
+    "gelu_tanh": "gelu",
+    "geglu_tanh": "geglu",
+    "relu": "relu",
+    "reglu": "reglu",
+    "swiglu": "swiglu",
+    "squared_relu": "srelu",
+}
+
+
+def _validate_te_layernorm_mlp_activation(activation, te_layernorm_mlp):
+    """Reject activations that Transformer Engine's LayerNormMLP would not
+    compute exactly as NeoX does."""
+    if not te_layernorm_mlp or activation in TE_LAYERNORM_MLP_ACTIVATIONS:
+        return
+    tanh_counterparts = {"gelu": "gelu_tanh", "geglu": "geglu_tanh"}
+    if activation in tanh_counterparts:
+        reason = (
+            "it uses the exact (erf) GELU, but Transformer Engine's GELU is the "
+            "tanh approximation. Use "
+            f"activation={tanh_counterparts[activation]!r}, which is what "
+            "Transformer Engine computes, or set te_layernorm_mlp=False to keep "
+            "the exact GELU."
+        )
+    else:
+        reason = (
+            "Transformer Engine's LayerNormMLP has no such activation. Set "
+            "te_layernorm_mlp=False to use it."
+        )
+    supported = ", ".join(repr(name) for name in TE_LAYERNORM_MLP_ACTIVATIONS)
+    raise ValueError(
+        f"te_layernorm_mlp=True does not support activation={activation!r}: "
+        f"{reason} Activations it supports: {supported}."
+    )
+
+
 def _validate_qk_norm_args(
     use_qk_norm,
     qk_norm,
@@ -1759,6 +1799,8 @@ class NeoXArgs(*BASE_CLASSES):
                 "`te_fp8_mha`: Transformer Engine's MultiheadAttention has a single "
                 "`bias` flag for both the Q/K/V and output projections."
             )
+
+        _validate_te_layernorm_mlp_activation(self.activation, self.te_layernorm_mlp)
 
         _validate_qk_norm_args(
             use_qk_norm=self.use_qk_norm,

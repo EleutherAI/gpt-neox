@@ -22,6 +22,10 @@ from torch.nn.parameter import Parameter
 from megatron.model.transformer import Gated_Activation
 from megatron.model.activations import get_activation
 from megatron.model.norms import get_norm
+from megatron.neox_arguments.arguments import (
+    TE_LAYERNORM_MLP_ACTIVATIONS,
+    _validate_te_layernorm_mlp_activation,
+)
 from megatron.mpu.initialize import get_model_parallel_rank
 from megatron.mpu.initialize import get_model_parallel_world_size
 from megatron.mpu.initialize import get_tensor_model_parallel_group
@@ -202,23 +206,10 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
                 "Only LayerNorm and RMSNorm are supported with TransformerEngine"
             )
 
-        if self.activation_type not in [
-            "gelu",
-            "geglu",
-            "relu",
-            "reglu",
-            "squared_relu",
-            "swiglu",
-            "qgelu",
-            "srelu",
-        ]:
-            raise ValueError(
-                "Only gelu, geglu, relu, reglu, squared_relu, swiglu, qgelu, and srelu are supported with TransformerEngine"
-            )
-        # Transformer Engine calls squared ReLU "srelu"
-        te_activation = {"squared_relu": "srelu"}.get(
-            self.activation_type, self.activation_type
-        )
+        # Only activations TE computes exactly as NeoX does; NeoXArgs runs the
+        # same check when the config is loaded.
+        _validate_te_layernorm_mlp_activation(self.activation_type, True)
+        te_activation = TE_LAYERNORM_MLP_ACTIVATIONS[self.activation_type]
 
         super(TELayerNormMLP, self).__init__(
             hidden_size=neox_args.hidden_size,
