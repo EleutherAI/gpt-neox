@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from megatron.training import evaluate_eval_tasks_and_print_results, train
 
@@ -127,3 +128,41 @@ def test_eval_tasks_only_results_are_logged_like_validation_results():
         "validation/lambada_openai_acc,none": (0.5, 2),
         "validation/lambada_openai_perplexity,none": (12.0, 2),
     }
+
+
+@pytest.mark.cpu
+def test_packed_harness_scoring_preserves_request_boundaries_and_logits(monkeypatch):
+    from eval_tasks import EvalHarnessAdapter
+    from megatron import mpu
+    from megatron.training import get_batch
+
+    # On one rank the model receives the local batch and gathers its own logits.
+    monkeypatch.setattr(mpu, "broadcast_data", lambda keys, data, dtype: data)
+    monkeypatch.setattr(mpu, "get_data_parallel_group", lambda: None)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather", lambda out, x, group: out[0].copy_(x)
+    )
+    args = SimpleNamespace(
+        inter_document_attention_masking=True,
+        is_pipe_parallel=False,
+        eod_mask_loss=False,
+        tokenizer=SimpleNamespace(eod=0),
+        train_impl="normal",
+        train_label_data_paths=None,
+    )
+    requests = torch.tensor([[3, 5, 7], [11, 13, 0]])
+
+    def forward_step(model, data_iterator):
+        batch = get_batch(args, data_iterator)
+        assert batch.cu_seqlens.dtype == batch.max_seqlen.dtype == torch.int32
+        assert batch.cu_seqlens[: batch.num_documents + 1].tolist() == [0, 3, 6]
+        assert batch.max_seqlen.item() == 3
+        assert batch.position_ids.tolist() == [[0, 1, 2, 0, 1, 2]]
+        return None, batch.tokens.unsqueeze(-1).float(), {}
+
+    adapter = EvalHarnessAdapter.__new__(EvalHarnessAdapter)
+    adapter.neox_args, adapter.model = args, None
+    adapter.dp_world_size, adapter.dp_rank = 1, 0
+    adapter._forward_step_fn = forward_step
+    logits = adapter._model_call(requests)
+    torch.testing.assert_close(logits.squeeze(-1), requests.float())

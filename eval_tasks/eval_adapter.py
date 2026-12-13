@@ -161,6 +161,8 @@ class EvalHarnessAdapter(TemplateLM):
             torch.distributed.broadcast(lls, src=src, group=group)
             torch.distributed.broadcast(greedy, src=src, group=group)
             res = list(zip(lls.tolist(), map(bool, greedy.tolist())))
+            # The next training batch can have a different shape from the last request.
+            self.model.reset_activation_shape()
 
         self.model.module.train_mode()
         return res
@@ -173,12 +175,16 @@ class EvalHarnessAdapter(TemplateLM):
         inps = torch.cat([inps] + [inps[:1]] * padded_size)
         chunk = inps.shape[0] // self.dp_world_size
         inps = inps[self.dp_rank * chunk : (self.dp_rank + 1) * chunk]
-        data_iterator = iter([{"text": F.pad(inps, pad=(0, 1))}])
+        batch = {"text": F.pad(inps, pad=(0, 1))}
+        if self.neox_args.inter_document_attention_masking:
+            # Each right-padded request is one causal document.
+            widths = inps.new_full((chunk,), inps.size(1), dtype=torch.int32)
+            batch["cu_seqlens"] = torch.stack((torch.zeros_like(widths), widths), dim=1)
+            batch["max_seqlen"] = widths
+        data_iterator = iter([batch])
 
         if self.neox_args.is_pipe_parallel:
-            # stops deepspeed pipe parallel from hanging
-            self.model.first_output_send = True
-            self.model.pipe_recv_buf = None
+            self.model.reset_activation_shape()
             _, logits = self._forward_step_fn(
                 model=self.model, data_iterator=data_iterator
             )
@@ -189,6 +195,9 @@ class EvalHarnessAdapter(TemplateLM):
 
         if logits is None:
             return None
+        if self.neox_args.inter_document_attention_masking:
+            # The packed forward flattens all local requests into one token sequence.
+            logits = logits.reshape(*inps.shape, logits.size(-1))
         gathered = [torch.zeros_like(logits) for _ in range(self.dp_world_size)]
         torch.distributed.all_gather(
             gathered, logits, group=mpu.get_data_parallel_group()
