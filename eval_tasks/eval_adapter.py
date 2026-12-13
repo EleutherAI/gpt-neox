@@ -176,6 +176,9 @@ class EvalHarnessAdapter(TemplateLM):
         chunk = inps.shape[0] // self.dp_world_size
         inps = inps[self.dp_rank * chunk : (self.dp_rank + 1) * chunk]
         batch = {"text": F.pad(inps, pad=(0, 1))}
+        if self.neox_args.train_label_data_paths:
+            # The training forward shifts these request tokens to form next-token labels.
+            batch["label"] = batch["text"]
         if self.neox_args.inter_document_attention_masking:
             # Each right-padded request is one causal document.
             widths = inps.new_full((chunk,), inps.size(1), dtype=torch.int32)

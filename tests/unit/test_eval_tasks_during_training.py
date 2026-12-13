@@ -131,34 +131,48 @@ def test_eval_tasks_only_results_are_logged_like_validation_results():
 
 
 @pytest.mark.cpu
-def test_packed_harness_scoring_preserves_request_boundaries_and_logits(monkeypatch):
+@pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
+@pytest.mark.parametrize(
+    "label_paths", [None, ["train_labels"]], ids=["text", "labeled"]
+)
+def test_harness_scoring_preserves_request_labels_and_logits(
+    monkeypatch, packed, label_paths
+):
     from eval_tasks import EvalHarnessAdapter
     from megatron import mpu
     from megatron.training import get_batch
 
     # On one rank the model receives the local batch and gathers its own logits.
-    monkeypatch.setattr(mpu, "broadcast_data", lambda keys, data, dtype: data)
+    monkeypatch.setattr(
+        mpu,
+        "broadcast_data",
+        lambda keys, data, dtype: {key: data[key] for key in keys},
+    )
     monkeypatch.setattr(mpu, "get_data_parallel_group", lambda: None)
     monkeypatch.setattr(
         torch.distributed, "all_gather", lambda out, x, group: out[0].copy_(x)
     )
     args = SimpleNamespace(
-        inter_document_attention_masking=True,
+        inter_document_attention_masking=packed,
         is_pipe_parallel=False,
         eod_mask_loss=False,
+        sliding_window_width=None,
         tokenizer=SimpleNamespace(eod=0),
         train_impl="normal",
-        train_label_data_paths=None,
+        train_label_data_paths=label_paths,
     )
     requests = torch.tensor([[3, 5, 7], [11, 13, 0]])
 
     def forward_step(model, data_iterator):
         batch = get_batch(args, data_iterator)
-        assert batch.cu_seqlens.dtype == batch.max_seqlen.dtype == torch.int32
-        assert batch.cu_seqlens[: batch.num_documents + 1].tolist() == [0, 3, 6]
-        assert batch.max_seqlen.item() == 3
-        assert batch.position_ids.tolist() == [[0, 1, 2, 0, 1, 2]]
-        return None, batch.tokens.unsqueeze(-1).float(), {}
+        tokens, labels = batch[:2]
+        assert labels.reshape_as(requests).tolist() == [[5, 7, 0], [13, 0, 0]]
+        if packed:
+            assert batch.cu_seqlens.dtype == batch.max_seqlen.dtype == torch.int32
+            assert batch.cu_seqlens[: batch.num_documents + 1].tolist() == [0, 3, 6]
+            assert batch.max_seqlen.item() == 3
+            assert batch.position_ids.tolist() == [[0, 1, 2, 0, 1, 2]]
+        return None, tokens.unsqueeze(-1).float(), {}
 
     adapter = EvalHarnessAdapter.__new__(EvalHarnessAdapter)
     adapter.neox_args, adapter.model = args, None
