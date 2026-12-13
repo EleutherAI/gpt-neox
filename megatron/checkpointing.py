@@ -44,6 +44,7 @@ from glob import glob
 from megatron import mpu
 from megatron import print_rank_0
 from megatron.model.norms import get_norm
+from megatron.model.utils import get_attention_head_dim
 from megatron.utils import natural_sort
 from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
@@ -72,12 +73,28 @@ def _attention_norm_settings(neox_args):
     return settings
 
 
+def _checkpoint_head_dim(neox_args):
+    # Mixer-only models (e.g. Mamba) do not build Q/K/V projections and need
+    # not have an integer hidden_size / num_attention_heads quotient.
+    if any(kind in ("global", "flash") for kind in neox_args.attention_config):
+        return get_attention_head_dim(neox_args)
+    return None
+
+
 def check_checkpoint_args(neox_args, checkpoint_args):
     """Ensure fixed arguments for a model are the same for the input
     arguments and the one retrieved from checkpoint."""
 
     assert isinstance(checkpoint_args, dict), "args stored in checkpoint is a dict"
     for checkpoint_arg_name, checkpoint_arg_value in checkpoint_args.items():
+        if checkpoint_arg_name == "head_dim":
+            requested = _checkpoint_head_dim(neox_args)
+            if checkpoint_arg_value != requested:
+                raise ValueError(
+                    f"head_dim mismatch: checkpoint saved {checkpoint_arg_value}, "
+                    f"current config resolves to {requested}."
+                )
+            continue
         args_value = getattr(neox_args, checkpoint_arg_name)
         error_message = "{} value from checkpoint ({}) is not equal to the currently set argument value ({}).".format(
             checkpoint_arg_name, checkpoint_arg_value, args_value
@@ -209,6 +226,7 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
             "num_attention_heads": neox_args.num_attention_heads,
+            "head_dim": _checkpoint_head_dim(neox_args),
             "residual_stream_multiplier": neox_args.residual_stream_multiplier,
             "residual_branch_multiplier": neox_args.residual_branch_multiplier,
             "max_position_embeddings": neox_args.max_position_embeddings,
