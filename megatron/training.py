@@ -267,6 +267,7 @@ def pretrain(neox_args):
             valid_eval_weights=data_loaders.get("eval_weights", {}).get("valid", {}),
         )
 
+    final_task_results = None
     if neox_args.do_valid:
         prefix = "the end of training for val data"
         if isinstance(valid_data_iterator, dict):
@@ -296,7 +297,7 @@ def pretrain(neox_args):
                 reference_model=reference_model,
             )
     elif neox_args.eval_tasks:
-        evaluate_eval_tasks_and_print_results(
+        final_task_results = evaluate_eval_tasks_and_print_results(
             neox_args=neox_args,
             prefix="the end of training",
             forward_step_func=forward_step,
@@ -329,6 +330,7 @@ def pretrain(neox_args):
                 chart_name="test",
                 weights=data_loaders.get("eval_weights", {}).get("test", {}),
                 reference_model=reference_model,
+                eval_task_results=final_task_results,
             )
         else:
             evaluate_and_print_results(
@@ -342,6 +344,7 @@ def pretrain(neox_args):
                 timers=timers,
                 chart_name="test",
                 reference_model=reference_model,
+                eval_task_results=final_task_results,
             )
 
 
@@ -1601,6 +1604,7 @@ def evaluate(
     verbose=False,
     timers=None,
     reference_model=None,
+    eval_task_results=None,
 ):
     """Evaluation.
     neox_args: NeoX Arguments
@@ -1610,6 +1614,7 @@ def evaluate(
                     {'text': np.array([tokens], dtype=np.int64)}
                     where the size of the array is the model's context size + 1
                     (`get_batch` transforms it into inputs / labels)
+    eval_task_results: Optional harness metrics already computed for these model weights.
     """
     # Turn on evaluation mode which disables dropout.
     model.eval()
@@ -1672,7 +1677,9 @@ def evaluate(
         )
 
     if neox_args.eval_tasks:
-        eval_results.update(run_eval_tasks(neox_args, forward_step_fn, model))
+        if eval_task_results is None:
+            eval_task_results = run_eval_tasks(neox_args, forward_step_fn, model)
+        eval_results.update(eval_task_results)
     # Move model back to the train mode.
     model.train()
     return eval_results
@@ -1770,6 +1777,7 @@ def evaluate_named_data_iterators(
     chart_name="validation",
     weights=None,
     reference_model=None,
+    eval_task_results=None,
 ):
     """Evaluate each named iterator, log subset metrics, and optionally synthesize a blended result."""
     named_eval_results = {}
@@ -1782,6 +1790,7 @@ def evaluate_named_data_iterators(
             verbose=verbose,
             timers=timers,
             reference_model=reference_model,
+            eval_task_results=eval_task_results,
         )
         named_eval_results[name] = total_loss_dict
         log_eval_results(
@@ -1819,6 +1828,7 @@ def evaluate_and_print_results(
     timers=None,
     chart_name="validation",
     reference_model=None,
+    eval_task_results=None,
 ):
     """Helper function to evaluate and dump results on screen."""
     total_loss_dict = evaluate(
@@ -1829,6 +1839,7 @@ def evaluate_and_print_results(
         verbose=verbose,
         timers=timers,
         reference_model=reference_model,
+        eval_task_results=eval_task_results,
     )
     log_eval_results(
         neox_args=neox_args,
@@ -1846,13 +1857,15 @@ def evaluate_eval_tasks_and_print_results(
 
     Results are logged under the same names as when they run alongside the validation loss.
     """
+    task_results = run_eval_tasks(neox_args, forward_step_func, model)
     log_eval_results(
         neox_args=neox_args,
         prefix=prefix,
-        total_loss_dict=run_eval_tasks(neox_args, forward_step_func, model),
+        total_loss_dict=task_results,
         iteration=iteration,
         chart_name="validation",
     )
+    return task_results
 
 
 def save_snapshot(neox_args):

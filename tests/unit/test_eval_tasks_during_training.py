@@ -131,6 +131,66 @@ def test_eval_tasks_only_results_are_logged_like_validation_results():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("named", [False, True], ids=["blended", "named"])
+def test_final_task_results_are_reused_with_test_data(monkeypatch, named):
+    from megatron import training
+
+    args = training_args(
+        iteration=3,
+        do_train=False,
+        do_test=True,
+        coord_check=False,
+        serve_model_weights=False,
+        eval_iters=1,
+        eval_interval=0,
+        extra_eval_iters=[],
+        eval_loss_logging="blended_and_separate" if named else "blended",
+        log_interval=1,
+        char_level_ppl=False,
+        is_pipe_parallel=False,
+        gradient_accumulation_steps=1,
+        deepspeed=False,
+    )
+    test_data = {"a": iter([2.0]), "b": iter([4.0])} if named else iter([3.0])
+    monkeypatch.setattr(training, "Timers", MagicMock())
+    monkeypatch.setattr(training, "init_wandb", lambda **kwargs: None)
+    monkeypatch.setattr(training, "initialize_megatron", lambda **kwargs: None)
+    monkeypatch.setattr(
+        training, "build_train_valid_test_data_loaders", lambda **kw: {}
+    )
+    monkeypatch.setattr(
+        training, "shift_and_wrap_data_loaders", lambda **kw: (None, None, test_data)
+    )
+    monkeypatch.setattr(
+        training,
+        "setup_model_and_optimizer",
+        lambda **kw: (torch.nn.Identity(), None, None, None),
+    )
+    monkeypatch.setattr(
+        training,
+        "forward_step",
+        lambda data_iterator, **kw: (torch.tensor(next(data_iterator)), {}),
+    )
+    monkeypatch.setattr(training, "reduce_losses", torch.stack)
+    task_results = {"lambada_openai": {"acc,none": 0.5}}
+    with patch(
+        "megatron.training.run_eval_tasks", return_value=task_results
+    ) as tasks, patch("megatron.training.tb_wandb_log") as log:
+        training.pretrain(args)
+
+    tasks.assert_called_once()
+    metrics = {call.args[0]: call.args[1:] for call in log.call_args_list}
+    assert metrics["validation/lambada_openai_acc,none"] == (0.5, 3)
+    assert "validation/lm_loss" not in metrics
+    test_losses = {"test/a": 2.0, "test/b": 4.0} if named else {"test": 3.0}
+    for chart, loss in test_losses.items():
+        assert metrics[f"{chart}/lambada_openai_acc,none"] == (0.5, 3)
+        assert metrics[f"{chart}/lm_loss"] == (loss, 3)
+    if named:
+        assert metrics["test/blended/lm_loss"] == (3.0, 3)
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
 @pytest.mark.parametrize(
     "label_paths", [None, ["train_labels"]], ids=["text", "labeled"]
