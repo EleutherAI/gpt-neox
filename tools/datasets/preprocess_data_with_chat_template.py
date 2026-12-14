@@ -324,23 +324,23 @@ def main():
             vocab_size=tokenizer.vocab_size,
         )
         builders[key]._dtype = np.int32
-        if not args.no_mask:
-            assert (
-                key + "_label" not in args.jsonl_keys
-            ), "label should not be included as it will be generated according to the mask."
-            label_key = key + "_label"
-            output_bin_files[label_key] = "{}_{}_{}.bin".format(
-                args.output_prefix, label_key, "document"
-            )
-            output_idx_files[label_key] = "{}_{}_{}.idx".format(
-                args.output_prefix, label_key, "document"
-            )
-            builders[label_key] = indexed_dataset.make_builder(
-                output_bin_files[label_key],
-                impl=args.dataset_impl,
-                vocab_size=tokenizer.vocab_size,
-            )
-            builders[label_key]._dtype = np.int32
+        # --no-mask keeps the same label dataset, with every token unmasked.
+        assert (
+            key + "_label" not in args.jsonl_keys
+        ), "label should not be included as it will be generated according to the mask."
+        label_key = key + "_label"
+        output_bin_files[label_key] = "{}_{}_{}.bin".format(
+            args.output_prefix, label_key, "document"
+        )
+        output_idx_files[label_key] = "{}_{}_{}.idx".format(
+            args.output_prefix, label_key, "document"
+        )
+        builders[label_key] = indexed_dataset.make_builder(
+            output_bin_files[label_key],
+            impl=args.dataset_impl,
+            vocab_size=tokenizer.vocab_size,
+        )
+        builders[label_key]._dtype = np.int32
         if args.reward_key is not None:
             assert (
                 key + "_reward" not in args.jsonl_keys
