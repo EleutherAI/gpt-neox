@@ -182,6 +182,7 @@ def test_hf_export_rejects_flash_sliding(architecture, attention_config):
         convert_neox_to_hf.create_config(config, architecture=architecture)
 
 
+@pytest.mark.unforked
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("sliding_window_width", [2, None], ids=["sliding", "full"])
 def test_flash_window_matches_attention_mask(sliding_window_width):
