@@ -28,6 +28,7 @@ from megatron.neox_arguments import arguments as neox_arguments
 from megatron.utils import (
     get_attn_mask,
     get_layer_sliding_window_width,
+    get_ltor_masks_and_position_ids,
     get_mask_sliding_window_width,
 )
 from tests.common import BASE_CONFIG
@@ -86,6 +87,40 @@ def test_no_window_without_sliding_window_width():
     assert get_layer_sliding_window_width(args, 0) is None
     assert get_layer_sliding_window_width(args, 1) is None
     assert get_mask_sliding_window_width(args) is None
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "attention_config, expected_window",
+    [
+        (["global", "global"], 2),
+        (["flash_sliding", "global"], None),
+    ],
+    ids=["window-only", "flash_sliding"],
+)
+def test_get_batch_sequential_mask_window(attention_config, expected_window):
+    """With pipe_parallel_size 0, get_batch_sequential rebuilds the mask for every
+    forward pass, so it must pick the window the same way as get_batch."""
+    from megatron.training import get_batch_sequential
+
+    tokens = torch.arange(1, 7).unsqueeze(0)
+    position_ids = torch.arange(6).unsqueeze(0)
+    neox_args = SimpleNamespace(
+        tokenizer=SimpleNamespace(eod=0),
+        eod_mask_loss=False,
+        attention_config=attention_config,
+        sliding_window_width=2,
+    )
+
+    _, _, mask = get_batch_sequential((tokens, position_ids, None), neox_args)
+
+    expected, _, _ = get_ltor_masks_and_position_ids(
+        data=tokens,
+        eod_token=0,
+        eod_mask_loss=False,
+        sliding_window_width=expected_window,
+    )
+    assert torch.equal(mask, expected)
 
 
 @pytest.mark.cpu
