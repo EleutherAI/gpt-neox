@@ -149,8 +149,9 @@ def _fixed_generation_model(tp_size, pp_size, tied, *, training=False):
             if isinstance(layer, NormPipe):
                 layer.norm.bias[0] = layer.norm.weight[1] = 1
             if isinstance(layer, EmbeddingPipe):
-                pos = layer.position_embeddings.weight
-                pos[::2, 1], pos[1::2, 1] = -1, 1
+                if layer.use_pos_emb:
+                    pos = layer.position_embeddings.weight
+                    pos[::2, 1], pos[1::2, 1] = -1, 1
                 if not tied:
                     continue
                 weight = layer.word_embeddings.weight
