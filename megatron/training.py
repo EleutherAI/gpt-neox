@@ -37,6 +37,7 @@ from megatron.utils import (
     Timers,
     init_wandb,
     get_ltor_masks_and_position_ids,
+    get_mask_sliding_window_width,
     reduce_losses,
 )
 
@@ -375,7 +376,7 @@ def _get_batch(neox_args, tokenizer, keys, data, datatype, label_mask_zero=False
         data=tokens,
         eod_token=neox_args.tokenizer.eod,
         eod_mask_loss=neox_args.eod_mask_loss,
-        sliding_window_width=neox_args.sliding_window_width,
+        sliding_window_width=get_mask_sliding_window_width(neox_args),
     )
 
     # combine loss masks from get_ltor_masks_and_position_ids with loss masks from data
@@ -530,6 +531,7 @@ def get_batch_sequential(forward_input, neox_args):
         data=forward_input[0],
         eod_token=neox_args.tokenizer.eod,
         eod_mask_loss=neox_args.eod_mask_loss,
+        sliding_window_width=get_mask_sliding_window_width(neox_args),
     )
     return (forward_input[0], forward_input[1], attention_mask)
 

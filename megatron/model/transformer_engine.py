@@ -39,6 +39,7 @@ from megatron.mpu.random import get_cuda_rng_tracker
 from megatron.mpu.utils import divide
 from megatron.mpu.utils import VocabUtility
 from megatron.model.positional_embeddings import RotaryEmbedding
+from megatron.utils import get_layer_sliding_window_width
 from megatron import mpu
 
 # https://github.com/NVIDIA/TransformerEngine/issues/405
@@ -466,6 +467,8 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
         # NeoXArgs rejects "qkv" here and only "all" and "none" reach this point.
         use_bias = neox_args.use_bias_in_attn_linear == "all"
 
+        sliding_window_width = get_layer_sliding_window_width(neox_args, layer_number)
+
         super(TEMultiheadAttention, self).__init__(
             hidden_size=neox_args.hidden_size,
             num_attention_heads=neox_args.num_attention_heads,
@@ -475,9 +478,7 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
             output_layer_init_method=self.output_layer_init_method,
             layer_number=self.layer_number,
             window_size=(
-                (neox_args.sliding_window_width, 0)
-                if neox_args.sliding_window_width is not None
-                else None
+                (sliding_window_width, 0) if sliding_window_width is not None else None
             ),
             num_gqa_groups=self.num_kv_heads,
             input_layernorm=False,

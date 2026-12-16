@@ -382,6 +382,9 @@ Model Arguments
     Number of earlier tokens each token attends to in sliding window attention. HF's
     `sliding_window` also counts the current token, so it is this value plus one.
 
+    If no layer in `attention_config` is `flash_sliding`, the window applies to every layer. Otherwise
+    it applies only to the `flash_sliding` layers, and all other layers use full attention.
+
 - **max_position_embeddings**: int
 
     Default = None
@@ -559,13 +562,17 @@ Model Arguments
     The first item in the list specifies the attention type(s), and should be a list of strings. The second item
     specifies the number of times to repeat those attention types in the full list.
 
-    attention type choices:  [global, "gmlp", "amlp", "flash", "mamba", "rwkv"]
+    attention type choices:  [global, "gmlp", "amlp", "flash", "flash_sliding", "mamba", "rwkv"]
 
     So a 12 layer network with only global attention could be specified like:
         [[[`global`], 12]]
 
     or a 12 layer network with alternating global / flash like:
         [[[`global`, `flash`], 6]]
+
+    `flash_sliding` is flash attention limited to the last `sliding_window_width` tokens. Mixing it with
+    `flash` gives alternating local and global layers, such as Gemma 2's:
+        [[[`flash_sliding`, `flash`], "all"]]
 
     If none is specified, this defaults to
         [[[`global`], n_layers]]

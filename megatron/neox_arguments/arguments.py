@@ -1522,15 +1522,20 @@ class NeoXArgs(*BASE_CLASSES):
                 "none",
             ), f"inter_document_attention_masking does not support pos_emb {self.pos_emb}"
             if self.te_mha:
-                assert set(self.attention_config) <= {"global", "flash"}
+                assert set(self.attention_config) <= {
+                    "global",
+                    "flash",
+                    "flash_sliding",
+                }
                 assert packaging.version.Version(
                     version("transformer-engine")
                 ) >= packaging.version.Version(
                     "1.12.0"
                 ), "inter_document_attention_masking requires Transformer Engine >= 1.12.0"
             else:
-                assert set(self.attention_config) == {
-                    "flash"
+                assert set(self.attention_config) <= {
+                    "flash",
+                    "flash_sliding",
                 }, "inter_document_attention_masking requires flash attention in every layer"
 
         # Multi-query or grouped-query attention settings
@@ -1541,15 +1546,20 @@ class NeoXArgs(*BASE_CLASSES):
             ), "num_kv_heads must evenly divide num_attention_heads and be no greater than it"
 
             if self.num_kv_heads < self.num_attention_heads:
-                assert all(
-                    (attn_type == "flash") or (attn_type == "global")
-                    for attn_type in self.attention_config
-                ), "GQA / MQA currently only compatible with Flash or standard global/sliding window Attention"
+                assert set(self.attention_config) <= {
+                    "global",
+                    "flash",
+                    "flash_sliding",
+                }, "GQA / MQA currently only compatible with Flash or standard global/sliding window Attention"
                 assert (
                     self.num_kv_heads % self.model_parallel_size == 0
                 ), "Number of KV heads must be at least model_parallel_size for now!"
+        if "flash_sliding" in self.attention_config:
+            assert (
+                self.sliding_window_width is not None
+            ), "flash_sliding attention requires sliding_window_width"
         # Flash attention version >=2.3.0 required to combine Flash + Sliding Window Attention
-        if "flash" in self.attention_config:
+        if {"flash", "flash_sliding"} & set(self.attention_config):
             _flash_version = packaging.version.Version(version("flash-attn"))
             if self.sliding_window_width is not None:
                 assert _flash_version >= packaging.version.Version(
@@ -1557,6 +1567,12 @@ class NeoXArgs(*BASE_CLASSES):
                 ), f"Flash-Attention version ({str(_flash_version)}) must be >= 2.3.0 to support sliding window attention."
             if self.pos_emb == "alibi":
                 if not _flash_version >= packaging.version.Version("2.4.0.post1"):
+                    # The triton fallback has no window_size argument, so it
+                    # would silently attend to every earlier token.
+                    assert self.sliding_window_width is None, (
+                        f"Flash-Attention version ({str(_flash_version)}) must be >= 2.4.0.post1 "
+                        "to combine AliBi with sliding window attention."
+                    )
                     print(
                         f"Warning: Flash-Attention version ({str(_flash_version)}) must be >= 2.4.0.post1 to support AliBi. Falling back to flash-attn triton backend, but version 2.4.0.post1 or later will be required in future."
                     )
@@ -1648,11 +1664,11 @@ class NeoXArgs(*BASE_CLASSES):
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
         unsupported_attention = sorted(
-            set(self.attention_config) - {"global", "flash"}
+            set(self.attention_config) - {"global", "flash", "flash_sliding"}
         )
         if unsupported_attention:
             raise ValueError(
-                f"parameterization: {name} supports global and flash attention only. "
+                f"parameterization: {name} supports global, flash and flash_sliding attention only. "
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
@@ -1686,9 +1702,14 @@ class NeoXArgs(*BASE_CLASSES):
                     "`attn_softmax_clipping` is not supported with "
                     "`te_mha` or `te_fp8_mha`."
                 )
-            if "flash" in self.attention_config:
+            flash_types = sorted(
+                {"flash", "flash_sliding"} & set(self.attention_config)
+            )
+            if flash_types:
                 raise ValueError(
-                    "`attn_softmax_clipping` is not supported by attention types: flash."
+                    "`attn_softmax_clipping` is not supported by attention types: "
+                    + ", ".join(flash_types)
+                    + "."
                 )
 
         # learning rate
