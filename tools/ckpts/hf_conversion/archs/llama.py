@@ -103,7 +103,7 @@ class LlamaSpec(ArchSpec):
             "mlp_multiple_of": 1,
             "num_kv_heads": hf_config.num_key_value_heads,
             "norm": "rmsnorm",
-            "rms_norm_epsilon": hf_config.rms_norm_eps,
+            "rms_norm_epsilon": getattr(hf_config, "rms_norm_eps", None),
             "use_bias_in_norms": False,
             "pos_emb": "rotary",
             "rotary_pct": 1.0,
@@ -118,25 +118,14 @@ class LlamaSpec(ArchSpec):
             "use_bias_in_mlp": bool(getattr(hf_config, "mlp_bias", False)),
         }
 
+    # param_map is assembled from the pieces below; subclasses override only
+    # the pieces where their HF class differs from Llama.
+
     def param_map(self, cfg: NeoXConfig, head: Head) -> ParamMap:
-        hidden = cfg.hidden_size
-        kv = cfg.num_kv_heads * cfg.head_dim
         ffn = cfg.mlp_sizes(gated=True)[1]
-        attn_bias = cfg.attention_bias
-
-        def qkv(suffix):
-            hf = tuple(f"self_attn.{p}_proj.{suffix}" for p in "qkv")
-            neox = f"attention.query_key_value.{suffix}"
-            if cfg.uses_gqa:  # each rank holds [Q_r; K_r; V_r]
-                return column(neox, hf, parts=(hidden, kv, kv))
-            return column(neox, hf, codec=InterleavedQKV(cfg.head_dim))
-
         layer = [
-            replicated("input_layernorm.scale", "input_layernorm.weight"),
-            replicated(
-                "post_attention_layernorm.scale", "post_attention_layernorm.weight"
-            ),
-            qkv("weight"),
+            *self.layer_norm_params(cfg),
+            self.qkv_param(cfg, "weight"),
             row("attention.dense.weight", "self_attn.o_proj.weight"),
             # NeoX's linear1 holds [up; gate] on each rank.
             column(
@@ -145,36 +134,72 @@ class LlamaSpec(ArchSpec):
                 parts=(ffn, ffn),
             ),
             row("mlp.linear2.weight", "mlp.down_proj.weight"),
+            *self.attention_bias_params(cfg),
+            *self.mlp_bias_params(cfg),
+            *self.extra_layer_params(cfg),
         ]
-        if attn_bias != "none":
-            layer.append(qkv("bias"))
-            if attn_bias == "all":
-                layer.append(row_bias("attention.dense.bias", "self_attn.o_proj.bias"))
-            else:  # "qkv": HF's attention_bias also adds an o_proj bias, kept at zero
-                layer.append(
-                    zeros(
-                        "self_attn.o_proj.bias",
-                        [hidden],
-                        "use_bias_in_attn_linear is 'qkv'",
-                    )
-                )
-        if cfg.get("use_bias_in_mlp"):
-            layer += [
-                column(
-                    "mlp.linear1.bias",
-                    ("mlp.up_proj.bias", "mlp.gate_proj.bias"),
-                    parts=(ffn, ffn),
-                ),
-                row_bias("mlp.linear2.bias", "mlp.down_proj.bias"),
-            ]
-
         return ParamMap(
             hf_layer_prefix="model.layers.{i}.",
             embedding=[column("word_embeddings.weight", "model.embed_tokens.weight")],
             layer=layer,
-            final_norm=[replicated("norm.scale", "model.norm.weight")],
+            final_norm=self.final_norm_params(cfg),
             head=self._head(cfg, head),
         )
+
+    @staticmethod
+    def qkv_param(cfg: NeoXConfig, suffix: str):
+        hf = tuple(f"self_attn.{p}_proj.{suffix}" for p in "qkv")
+        neox = f"attention.query_key_value.{suffix}"
+        if cfg.uses_gqa:  # each rank holds [Q_r; K_r; V_r]
+            kv = cfg.num_kv_heads * cfg.head_dim
+            return column(neox, hf, parts=(cfg.hidden_size, kv, kv))
+        return column(neox, hf, codec=InterleavedQKV(cfg.head_dim))
+
+    def layer_norm_params(self, cfg: NeoXConfig):
+        return [
+            replicated("input_layernorm.scale", "input_layernorm.weight"),
+            replicated(
+                "post_attention_layernorm.scale", "post_attention_layernorm.weight"
+            ),
+        ]
+
+    def final_norm_params(self, cfg: NeoXConfig):
+        return [replicated("norm.scale", "model.norm.weight")]
+
+    def attention_bias_params(self, cfg: NeoXConfig):
+        """HF's attention_bias adds biases to q, k, v and o_proj together."""
+        attn_bias = cfg.attention_bias
+        if attn_bias == "none":
+            return []
+        params = [self.qkv_param(cfg, "bias")]
+        if attn_bias == "all":
+            params.append(row_bias("attention.dense.bias", "self_attn.o_proj.bias"))
+        else:  # "qkv": the o_proj bias HF adds is kept at zero
+            params.append(
+                zeros(
+                    "self_attn.o_proj.bias",
+                    [cfg.hidden_size],
+                    "use_bias_in_attn_linear is 'qkv'",
+                )
+            )
+        return params
+
+    def mlp_bias_params(self, cfg: NeoXConfig):
+        if not cfg.get("use_bias_in_mlp"):
+            return []
+        ffn = cfg.mlp_sizes(gated=True)[1]
+        return [
+            column(
+                "mlp.linear1.bias",
+                ("mlp.up_proj.bias", "mlp.gate_proj.bias"),
+                parts=(ffn, ffn),
+            ),
+            row_bias("mlp.linear2.bias", "mlp.down_proj.bias"),
+        ]
+
+    def extra_layer_params(self, cfg: NeoXConfig):
+        """Per-layer parameters Llama doesn't have (e.g. Qwen3's QK-norm)."""
+        return []
 
     @staticmethod
     def _head(cfg: NeoXConfig, head: Head):

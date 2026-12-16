@@ -30,6 +30,7 @@ from tools.ckpts.hf_conversion import (
 )
 from tools.ckpts.hf_conversion import checkpoint as ckpt
 from tools.ckpts.hf_conversion import config as config_module
+from tools.ckpts.hf_conversion import spec as spec_module
 from tools.ckpts.hf_conversion.spec import (
     InterleavedQKV,
     Split,
@@ -91,6 +92,31 @@ MODELS = {
     "mistral": (
         transformers.MistralConfig,
         dict(num_key_value_heads=2, sliding_window=8, tie_word_embeddings=False),
+    ),
+    "qwen2-gqa-tied": (  # Qwen2.5-0.5B's layout
+        transformers.Qwen2Config,
+        dict(
+            num_key_value_heads=2,
+            tie_word_embeddings=True,
+            rope_theta=1e6,
+            rms_norm_eps=1e-6,
+        ),
+    ),
+    "qwen2-mha": (transformers.Qwen2Config, dict(tie_word_embeddings=False)),
+    "qwen3-gqa": (
+        transformers.Qwen3Config,
+        dict(
+            num_key_value_heads=2, head_dim=8, tie_word_embeddings=False, rope_theta=1e6
+        ),
+    ),
+    "qwen3-mha-bias-tied": (
+        transformers.Qwen3Config,
+        dict(head_dim=8, attention_bias=True, tie_word_embeddings=True),
+    ),
+    "olmo-tied": (transformers.OlmoConfig, dict(tie_word_embeddings=True)),
+    "olmo-gqa-bias": (
+        transformers.OlmoConfig,
+        dict(num_key_value_heads=2, attention_bias=True, tie_word_embeddings=False),
     ),
 }
 
@@ -171,9 +197,10 @@ def test_checkpoint_files_match_layout(tmp_path):
     assert (tmp_path / "pipe" / "latest").read_text() == "global_step0"
 
 
-def test_sequence_classification_roundtrip(tmp_path):
+@pytest.mark.parametrize("name", ["llama-gqa-tied", "qwen2-gqa-tied", "qwen3-gqa"])
+def test_sequence_classification_roundtrip(tmp_path, name):
     model = make_hf_model(
-        "llama-gqa-tied",
+        name,
         transformers.AutoModelForSequenceClassification,
         num_labels=1,
         pad_token_id=0,
@@ -498,3 +525,155 @@ def test_import_rejects_tp_that_splits_heads():
         UnsupportedConfigError, match=r"Valid tensor-parallel sizes: \[1, 3\]"
     ):
         hf_to_neox_modules(model.config, model.state_dict(), get_spec("llama"), tp=2)
+
+
+# Every model family in configs/ is either covered by a spec or explicitly not
+
+
+CONFIG_FAMILIES = {
+    "neox": ["pythia"],
+    "llama": [
+        "amber",
+        "comma_v0_1",
+        "deepseek_coder",
+        "deepseek_llm",
+        "k2",
+        "k2_v2",
+        "llama",
+        "llama2",
+        "llama3",
+        "llama3_1",
+        "llama3_2",
+        "llemma",
+        "sarvam1",
+        "sarvam1_v0_5",
+        "smollm",
+        "smollm2",
+    ],
+    "mistral": [
+        "codestral",
+        "mistral",
+        "mistral_large_2",
+        "mistral_small",
+        "mistral_v0_2",
+        "mistral_v0_3",
+    ],
+    "olmo": ["olmo"],
+    "qwen2": ["qwen1", "qwen1_5", "qwen2", "qwen2_5"],
+}
+NO_SPEC = {
+    "crystalcoder": "HF checkpoints use remote code (CrystalCoderLMHeadModel)",
+    "pharia_1": "HF checkpoints use remote code (PhariaForCausalLM)",
+    "ministral_3": "Ministral3ForCausalLM needs transformers v5",
+    "devstral_2": "Ministral3ForCausalLM needs transformers v5",
+    "mamba": "not a transformer",
+    "rwkv": "not a transformer",
+}
+CONFIG_ROOT = os.path.join(os.path.dirname(__file__), os.pardir, os.pardir, "configs")
+
+
+def model_config_dirs():
+    skip = {"docker", "autotuning_configs", "finetuning_configs"}
+    return sorted(
+        d
+        for d in os.listdir(CONFIG_ROOT)
+        if os.path.isdir(os.path.join(CONFIG_ROOT, d)) and d not in skip
+    )
+
+
+def test_every_config_family_has_a_converter_decision():
+    covered = {d for dirs in CONFIG_FAMILIES.values() for d in dirs} | set(NO_SPEC)
+    missing = sorted(set(model_config_dirs()) - covered)
+    assert not missing, (
+        f"configs/{missing} need an entry in CONFIG_FAMILIES (with a spec in "
+        "tools/ckpts/hf_conversion/archs/) or in NO_SPEC (with the reason)"
+    )
+
+
+@pytest.mark.parametrize(
+    "spec_name,family",
+    [(spec, fam) for spec, fams in CONFIG_FAMILIES.items() for fam in fams],
+)
+def test_config_family_is_exportable(spec_name, family):
+    import glob
+
+    files = sorted(glob.glob(os.path.join(CONFIG_ROOT, family, "*.yml")))
+    # skip shared training settings (e.g. configs/llama/train_config.yml)
+    files = [f for f in files if NeoXConfig.from_yaml(f).is_set("num_layers")]
+    assert files
+    for path in files:
+        cfg = NeoXConfig.from_yaml(path)
+        spec = get_spec(spec_name)
+        spec.check(cfg)
+        hf_config = spec.to_hf_config(
+            cfg, vocab_size=1024, head=spec_module.Head.CAUSAL_LM
+        )
+        assert hf_config.num_hidden_layers == cfg.num_layers, path
+
+
+def test_qwen2_exports_missing_qkv_biases_as_zeros(tmp_path):
+    from tools.ckpts.hf_conversion import hf_to_neox_modules, neox_to_hf_state_dict
+
+    model = make_hf_model("qwen2-gqa-tied")
+    neox_args, modules = hf_to_neox_modules(
+        model.config, model.state_dict(), get_spec("qwen2")
+    )
+    for idx, ranks in modules.items():  # drop the q/k/v biases NeoX won't have
+        ranks[0].pop("attention.query_key_value.bias", None)
+    ckpt.write_checkpoint(str(tmp_path), modules, tp_size=1)
+    neox_args["use_bias_in_attn_linear"] = "none"
+    _, hf_state = neox_to_hf_state_dict(
+        str(tmp_path / "global_step0"), NeoXConfig(neox_args), get_spec("qwen2")
+    )
+    assert not hf_state["model.layers.0.self_attn.k_proj.bias"].any()
+
+
+def test_qwen3_shared_qk_norm_exports_to_both_norms(tmp_path):
+    from tools.ckpts.hf_conversion import hf_to_neox_modules, neox_to_hf_state_dict
+
+    model = make_hf_model("qwen3-gqa")
+    neox_args, modules = hf_to_neox_modules(
+        model.config, model.state_dict(), get_spec("qwen3")
+    )
+    for idx, ranks in modules.items():  # NeoX stores a shared norm under both names
+        if "attention.q_layernorm.scale" in ranks[0]:
+            ranks[0]["attention.k_layernorm.scale"] = ranks[0][
+                "attention.q_layernorm.scale"
+            ]
+    ckpt.write_checkpoint(str(tmp_path), modules, tp_size=1)
+    neox_args["qk_norm_separate"] = False
+    _, hf_state = neox_to_hf_state_dict(
+        str(tmp_path / "global_step0"), NeoXConfig(neox_args), get_spec("qwen3")
+    )
+    assert torch.equal(
+        hf_state["model.layers.1.self_attn.q_norm.weight"],
+        hf_state["model.layers.1.self_attn.k_norm.weight"],
+    )
+
+
+def test_qwen3_import_rejects_decoupled_head_dim():
+    from tools.ckpts.hf_conversion import hf_to_neox_modules
+
+    # Qwen3-0.6B's shape: 16 heads of 128 in a 1024-wide model
+    model = make_hf_model("qwen3-gqa", hidden_size=32, head_dim=16)
+    with pytest.raises(UnsupportedConfigError, match="head_dim"):
+        hf_to_neox_modules(model.config, model.state_dict(), get_spec("qwen3"))
+
+
+def test_olmo_pipeline_checkpoint_has_files_for_weightless_norms(tmp_path):
+    model = make_hf_model("olmo-tied")
+    model.save_pretrained(tmp_path / "src")
+    import_from_hf(
+        str(tmp_path / "src"),
+        str(tmp_path / "pipe"),
+        layout="pipeline",
+        save_tokenizer=False,
+    )
+    files = os.listdir(tmp_path / "pipe" / "global_step0")
+    assert "layer_05-model_00-model_states.pt" in files  # final norm, no weights
+    assert (
+        torch.load(
+            tmp_path / "pipe" / "global_step0" / "layer_05-model_00-model_states.pt"
+        )
+        == {}
+    )

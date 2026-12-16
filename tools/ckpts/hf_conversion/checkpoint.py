@@ -135,14 +135,15 @@ def write_checkpoint(
             }
         else:
             module = None  # DeepSpeed's pipeline engine reads the layer files
+            # One file per module, even a weightless one (e.g. a non-parametric
+            # norm): DeepSpeed saves and loads a file for every layer with a state_dict.
             for idx in sorted(modules):
-                if modules[idx][r]:
-                    torch.save(
-                        modules[idx][r],
-                        os.path.join(
-                            ckpt_dir, f"layer_{idx:02}-model_{r:02}-model_states.pt"
-                        ),
-                    )
+                torch.save(
+                    modules[idx][r],
+                    os.path.join(
+                        ckpt_dir, f"layer_{idx:02}-model_{r:02}-model_states.pt"
+                    ),
+                )
         torch.save(
             {**meta, "module": module},
             os.path.join(ckpt_dir, f"mp_rank_{r:02}_model_states.pt"),

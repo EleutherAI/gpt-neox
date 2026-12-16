@@ -179,6 +179,10 @@ DEPENDENT_ARGS = {
     "dim_att": "attention_config",
     "head_size": "attention_config",
     "ffn_dim": "attention_config",
+    "gegelu_limit": "activation",
+    "v_norm": "use_v_norm",
+    "v_norm_type": "use_v_norm",
+    "v_norm_across_tp": "use_v_norm",
 }
 
 # Args the shared converter reads for every architecture.
@@ -371,6 +375,9 @@ def require(cfg: NeoXConfig, key: str, allowed: Iterable[Any], target: str) -> A
     """Return cfg[key], or raise if it isn't one of the values `target` supports."""
     value = cfg.get(key)
     allowed = list(allowed)
+    if key == "use_bias_in_attn_linear":  # booleans and strings both appear in configs
+        value = normalize_attention_bias(value)
+        allowed = [normalize_attention_bias(a) for a in allowed]
     if not any(_same(value, a) for a in allowed):
         raise UnsupportedConfigError(
             f"{key}={value!r} can't be exported to {target}, which supports "

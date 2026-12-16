@@ -32,7 +32,8 @@ class MistralSpec(LlamaSpec):
 
     def validate(self, cfg: NeoXConfig) -> None:
         super().validate(cfg)
-        # MistralConfig has no attention_bias or mlp_bias
+        # MistralConfig has no attention_bias or mlp_bias. (use_bias_in_attn_linear
+        # accepts booleans too; require() normalizes them.)
         require(cfg, "use_bias_in_attn_linear", ["none"], self.causal_lm_class)
         require(cfg, "use_bias_in_mlp", [False], self.causal_lm_class)
 
