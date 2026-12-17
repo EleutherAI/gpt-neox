@@ -19,8 +19,8 @@ weight vector for Q and one for K shared by all heads. That is NeoX's
 use_qk_norm with qk_norm_type "per_head" and an RMSNorm.
 
 Qwen3 sizes whose head_dim * num_attention_heads != hidden_size (0.6B, 4B,
-32B) need an explicit head_dim, which NeoX doesn't have yet, so they're
-rejected on import.
+32B) import with an explicit head_dim in the NeoX config, which needs
+EleutherAI/gpt-neox#1436 to train or run. Other sizes don't set head_dim.
 """
 
 from transformers import Qwen3Config

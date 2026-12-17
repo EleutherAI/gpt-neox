@@ -310,12 +310,6 @@ class ArchSpec:
     @staticmethod
     def common_neox_args(hf_config) -> Dict[str, Any]:
         heads = hf_config.num_attention_heads
-        head_dim = getattr(hf_config, "head_dim", None)
-        if head_dim is not None and head_dim * heads != hf_config.hidden_size:
-            raise UnsupportedConfigError(
-                f"head_dim={head_dim} with {heads} heads doesn't match hidden_size="
-                f"{hf_config.hidden_size}; NeoX derives head_dim from hidden_size."
-            )
         return {
             "num_layers": hf_config.num_hidden_layers,
             "hidden_size": hf_config.hidden_size,

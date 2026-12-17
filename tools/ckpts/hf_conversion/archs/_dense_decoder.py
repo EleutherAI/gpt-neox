@@ -136,6 +136,12 @@ class DenseDecoderSpec(ArchSpec):
         require(cfg, "rotary_pct", [1.0], target)
         require(cfg, "activation", list(GATED_ACTIVATIONS), target)
         require(cfg, "use_bias_in_attn_linear", self.allowed_attention_bias(), target)
+        if cfg.decoupled_head_dim and not self.has_head_dim:
+            raise UnsupportedConfigError(
+                f"head_dim={cfg.head_dim} with {cfg.num_heads} heads doesn't match "
+                f"hidden_size={cfg.hidden_size}, and {self.hf_config_class.__name__} "
+                "has no head_dim field: it always uses hidden_size / heads."
+            )
         if self.mlp_bias == "none":
             require(cfg, "use_bias_in_mlp", [False], target)
         if self.qk_norm:
@@ -198,6 +204,14 @@ class DenseDecoderSpec(ArchSpec):
             "rotary_emb_base": hf_config.rope_theta,
             "activation": invert(GATED_ACTIVATIONS, hf_config.hidden_act, "hidden_act"),
         }
+        if self.has_head_dim and hf_config.head_dim is not None:
+            # Only written when it decouples the query width from hidden_size,
+            # so other configs don't depend on the head_dim arg (#1436).
+            if (
+                hf_config.head_dim * hf_config.num_attention_heads
+                != hf_config.hidden_size
+            ):
+                args["head_dim"] = hf_config.head_dim
         if self.norm == RMSNORM:
             args["rms_norm_epsilon"] = hf_config.rms_norm_eps
         else:
@@ -290,7 +304,7 @@ class DenseDecoderSpec(ArchSpec):
         neox = f"attention.query_key_value.{suffix}"
         if cfg.uses_gqa:  # each rank holds [Q_r; K_r; V_r]
             kv = cfg.num_kv_heads * cfg.head_dim
-            return column(neox, hf, parts=(cfg.hidden_size, kv, kv))
+            return column(neox, hf, parts=(cfg.query_size, kv, kv))
         return column(neox, hf, codec=InterleavedQKV(cfg.head_dim))
 
     def attention_bias_params(self, cfg: NeoXConfig) -> List[Param]:
@@ -302,7 +316,7 @@ class DenseDecoderSpec(ArchSpec):
             kv = cfg.num_kv_heads * cfg.head_dim
             reason = "use_bias_in_attn_linear is 'none'"
             return [
-                zeros("self_attn.q_proj.bias", [cfg.hidden_size], reason),
+                zeros("self_attn.q_proj.bias", [cfg.query_size], reason),
                 zeros("self_attn.k_proj.bias", [kv], reason),
                 zeros("self_attn.v_proj.bias", [kv], reason),
             ]

@@ -105,7 +105,7 @@ family fails CI until that's decided.
 | Qwen3ForCausalLM | `qwen3` | none yet |
 | OlmoForCausalLM | `olmo` | olmo |
 
-No spec yet:
+### No spec yet
 
 - **crystalcoder, pharia_1**: their HF checkpoints use remote code
   (`CrystalCoderLMHeadModel`, `PhariaForCausalLM`), not a transformers class.
@@ -113,11 +113,20 @@ No spec yet:
   NeoX pins 4.51.3.
 - **Qwen1's original checkpoints** use remote code too. Qwen1-shaped NeoX
   models export to `Qwen2ForCausalLM`, which has the same architecture.
-- **Qwen3 0.6B, 4B and 32B**: `head_dim × heads ≠ hidden_size`, which needs an
-  explicit `head_dim` in NeoX first.
 - **Qwen2MoeForCausalLM, Qwen3MoeForCausalLM**: NeoX's MoE can't represent
   them. Its top-k router doesn't renormalize the chosen experts' weights
   (Qwen3-MoE does), and it has no gated shared expert (Qwen2-MoE has one).
+
+### `head_dim` (pending EleutherAI/gpt-neox#1436)
+
+Some checkpoints decouple the attention head width from `hidden_size /
+heads`: Qwen3 0.6B, 4B and 32B, and Mistral Small 3, for example. Import
+writes `head_dim` into the NeoX config only for these, so other configs
+don't depend on the arg. Training or running such a model needs #1436.
+Export handles `head_dim` for classes with a `head_dim` field (Llama,
+Mistral, Qwen3), and the other classes refuse a decoupled one. `head_dim`
+is listed in `config.py`'s `PENDING_ARGS`; once #1436 merges, a test fails
+until it's removed from that list.
 
 ## The guards: unsupported features fail loudly
 
@@ -158,8 +167,8 @@ the HF model has a weight the spec doesn't map.
 - Covered: GPT-NeoX (including parallel residual and every bias option),
   Llama (MHA/GQA, attention and MLP biases, `qkv`-only bias, gated
   SiLU/GELU/ReLU, linear and llama3 RoPE scaling), Mistral (sliding window),
-  Qwen2 (Q/K/V biases), Qwen3 (per-head QK RMSNorm), OLMo (weightless
-  LayerNorm), reward-model heads, tied and untied embeddings, TP of any size
+  Qwen2 (Q/K/V biases), Qwen3 (per-head QK RMSNorm, every size with #1436),
+  OLMo (weightless LayerNorm), decoupled `head_dim` (#1436), reward-model heads, tied and untied embeddings, TP of any size
   that divides the head counts, sequential and pipeline layouts, and legacy
   and Transformer Engine parameter names.
 - Exports match `convert_neox_to_hf.py` tensor for tensor

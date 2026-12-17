@@ -82,6 +82,11 @@ class GPTNeoXSpec(ArchSpec):
         require(cfg, "norm", ["layernorm", "te_layernorm"], target)
         require(cfg, "pos_emb", ["rotary"], target)
         require(cfg, "activation", list(ACTIVATIONS), target)
+        if cfg.decoupled_head_dim:
+            raise UnsupportedConfigError(
+                f"head_dim={cfg.head_dim} with {cfg.num_heads} heads doesn't match "
+                f"hidden_size={cfg.hidden_size}; {target} always uses hidden_size / heads."
+            )
         if cfg.uses_gqa:
             raise UnsupportedConfigError(
                 f"num_kv_heads={cfg.num_kv_heads} (grouped-query attention) can't be "

@@ -102,7 +102,10 @@ MODELS = {
             rms_norm_eps=1e-6,
         ),
     ),
-    "qwen2-mha": (transformers.Qwen2Config, dict(tie_word_embeddings=False)),
+    "qwen2-mha": (
+        transformers.Qwen2Config,
+        dict(num_key_value_heads=4, tie_word_embeddings=False),  # default is 32
+    ),
     "qwen3-gqa": (
         transformers.Qwen3Config,
         dict(
@@ -111,7 +114,34 @@ MODELS = {
     ),
     "qwen3-mha-bias-tied": (
         transformers.Qwen3Config,
-        dict(head_dim=8, attention_bias=True, tie_word_embeddings=True),
+        dict(
+            num_key_value_heads=4,
+            head_dim=8,
+            attention_bias=True,
+            tie_word_embeddings=True,
+        ),
+    ),
+    # head_dim decoupled from hidden_size (needs #1436 in NeoX)
+    "qwen3-decoupled-head-dim": (  # Qwen3-0.6B's shape: 16 heads of 128 in 1024
+        transformers.Qwen3Config,
+        dict(num_key_value_heads=2, head_dim=16, tie_word_embeddings=True),
+    ),
+    "qwen3-decoupled-head-dim-mha": (
+        transformers.Qwen3Config,
+        dict(
+            num_key_value_heads=4,
+            head_dim=4,
+            attention_bias=True,
+            tie_word_embeddings=False,
+        ),
+    ),
+    "llama-decoupled-head-dim": (
+        transformers.LlamaConfig,
+        dict(num_key_value_heads=2, head_dim=16, tie_word_embeddings=False),
+    ),
+    "mistral-decoupled-head-dim": (  # Mistral Small 3's shape: 32 heads of 128 in 5120
+        transformers.MistralConfig,
+        dict(num_key_value_heads=2, head_dim=12, tie_word_embeddings=False),
     ),
     "olmo-tied": (transformers.OlmoConfig, dict(tie_word_embeddings=True)),
     "olmo-gqa-bias": (
@@ -313,11 +343,13 @@ def test_every_listed_arg_is_a_real_neox_arg():
         | config_module.CORE_ARGS
         | config_module.EXTRA_GUARDED_ARGS
     )
-    for spec_name in ("neox", "llama", "mistral"):
+    for spec_name in ("neox", "llama", "mistral", "qwen2", "qwen3", "olmo"):
         listed |= get_spec(spec_name).handled_args
-    assert listed <= set(config_module.NEOX_DEFAULTS), listed - set(
-        config_module.NEOX_DEFAULTS
-    )
+    pending = set(config_module.PENDING_ARGS)
+    known = set(config_module.NEOX_DEFAULTS)
+    assert listed - pending <= known, listed - pending - known
+    merged = pending & known
+    assert not merged, f"{merged} exist in NeoX now: drop them from PENDING_ARGS"
 
 
 def test_export_rejects_weights_it_does_not_map(tmp_path):
@@ -651,13 +683,47 @@ def test_qwen3_shared_qk_norm_exports_to_both_norms(tmp_path):
     )
 
 
-def test_qwen3_import_rejects_decoupled_head_dim():
+def test_decoupled_head_dim_is_written_only_when_needed():
     from tools.ckpts.hf_conversion import hf_to_neox_modules
 
-    # Qwen3-0.6B's shape: 16 heads of 128 in a 1024-wide model
-    model = make_hf_model("qwen3-gqa", hidden_size=32, head_dim=16)
-    with pytest.raises(UnsupportedConfigError, match="head_dim"):
-        hf_to_neox_modules(model.config, model.state_dict(), get_spec("qwen3"))
+    model = make_hf_model("qwen3-decoupled-head-dim")
+    neox_args, modules = hf_to_neox_modules(
+        model.config, model.state_dict(), get_spec("qwen3")
+    )
+    assert neox_args["head_dim"] == 16
+    # [Q; K; V] widths: 4 heads and 2 KV heads of 16, in a 32-wide model
+    assert modules[2][0]["attention.query_key_value.weight"].shape == (64 + 32 + 32, 32)
+    assert modules[2][0]["attention.dense.weight"].shape == (32, 64)
+
+    coupled = make_hf_model("qwen3-gqa")  # head_dim 8 = 32 / 4
+    neox_args, _ = hf_to_neox_modules(
+        coupled.config, coupled.state_dict(), get_spec("qwen3")
+    )
+    assert "head_dim" not in neox_args  # keeps such configs valid without #1436
+
+
+@pytest.mark.parametrize("spec_name", ["neox", "qwen2", "olmo"])
+def test_classes_without_head_dim_reject_a_decoupled_one(spec_name):
+    cfg = dict(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        head_dim=16,
+        pos_emb="rotary",
+        no_weight_tying=True,
+    )
+    if spec_name == "neox":
+        cfg.update(norm="layernorm", activation="gelu")
+    else:
+        cfg.update(
+            norm="non_parametric_layernorm" if spec_name == "olmo" else "rmsnorm",
+            activation="swiglu",
+            intermediate_size=3 * 44,
+            use_bias_in_attn_linear="qkv" if spec_name == "qwen2" else "none",
+            use_bias_in_mlp=False,
+        )
+    with pytest.raises(UnsupportedConfigError, match="head_dim=16"):
+        get_spec(spec_name).check(NeoXConfig(cfg))
 
 
 def test_olmo_pipeline_checkpoint_has_files_for_weightless_norms(tmp_path):
@@ -919,3 +985,12 @@ def test_import_from_disk_checks_the_raw_config_json(tmp_path):
         save_tokenizer=False,
         ignore_hf_fields=["is_llama_config", "rope_interleaved"],
     )
+
+
+def test_import_rejects_kv_heads_that_do_not_divide_the_heads():
+    from tools.ckpts.hf_conversion import hf_to_neox_modules
+
+    # Qwen3Config defaults to 8 KV heads, which 4 query heads can't use
+    model = make_hf_model("qwen3-gqa", num_key_value_heads=8)
+    with pytest.raises(UnsupportedConfigError, match="8 KV heads for 4"):
+        hf_to_neox_modules(model.config, model.state_dict(), get_spec("qwen3"))

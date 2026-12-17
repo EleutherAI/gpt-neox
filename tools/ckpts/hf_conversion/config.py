@@ -202,8 +202,14 @@ CORE_ARGS = frozenset(
         "no_weight_tying",
         "attention_config",  # checked by check_attention_types()
         "init_method_std",
+        "head_dim",  # NeoXConfig.head_dim; specs reject it where the HF class can't hold it
     }
 )
+
+# NeoX args from open PRs that the converters already handle. They're listed
+# above like any other arg, but won't exist in neox_args.py until their PR
+# merges; until then, configs that set them only work with that PR applied.
+PENDING_ARGS = {"head_dim": "EleutherAI/gpt-neox#1436 (explicit attention head_dim)"}
 
 # Args outside NeoXArgsModel that change the forward pass. Their own options
 # (mup_*, moe_*) only matter once these leave their defaults.
@@ -282,7 +288,20 @@ class NeoXConfig:
 
     @property
     def head_dim(self) -> int:
+        """Attention head width: head_dim if set (#1436), else hidden_size / heads."""
+        explicit = self.values.get("head_dim", NEOX_DEFAULTS.get("head_dim"))
+        if explicit is not None:
+            return int(explicit)
         return self.hidden_size // self.num_heads
+
+    @property
+    def query_size(self) -> int:
+        """Total query width, heads * head_dim (hidden_size unless head_dim decouples it)."""
+        return self.num_heads * self.head_dim
+
+    @property
+    def decoupled_head_dim(self) -> bool:
+        return self.query_size != self.hidden_size
 
     @property
     def uses_gqa(self) -> bool:

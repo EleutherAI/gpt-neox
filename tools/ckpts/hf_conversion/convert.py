@@ -204,6 +204,11 @@ def padded_vocab_args(vocab_size: int, tp: int) -> Tuple[int, Dict[str, Any]]:
 def check_tp_size(cfg: NeoXConfig, tp: int) -> None:
     """NeoX gives each tensor-parallel rank whole attention heads (and KV heads)."""
     heads, kv_heads = cfg.num_heads, cfg.num_kv_heads
+    if kv_heads > heads or heads % kv_heads:
+        raise UnsupportedConfigError(
+            f"{kv_heads} KV heads for {heads} attention heads: each KV head must "
+            "serve a whole number of query heads."
+        )
     if heads % tp or kv_heads % tp:
         valid = [
             n
