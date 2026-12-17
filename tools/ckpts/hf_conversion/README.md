@@ -45,6 +45,48 @@ writes holds weights only, so the generated config sets `finetune: true`.
 `make_vocab_size_divisible_by` is chosen so NeoX's padded vocab is exactly
 the HF embedding size.
 
+## Checking a conversion on a real model
+
+`tools/ckpts/verify_hf_conversion.py` checks a conversion end to end on a
+real model and real text. It's a standalone script: it isn't part of the
+test suite and doesn't run in CI, so run it by hand on the hardware the
+model needs.
+
+```bash
+# Import: an HF model -> NeoX, at TP 1 and 2, in both checkpoint layouts
+python tools/ckpts/verify_hf_conversion.py --hf-model Qwen/Qwen2.5-0.5B \
+    --data hf:wikitext:wikitext-2-raw-v1:test --tp 1 2
+
+# Export: your NeoX checkpoint -> HF
+python tools/ckpts/verify_hf_conversion.py --architecture llama \
+    --neox-checkpoint checkpoints/global_step1000 --neox-config configs/my_model.yml \
+    --tokenizer meta-llama/Llama-3.2-1B --data my_eval_text.jsonl
+```
+
+It runs two checks on `--num-sequences` sequences of `--seq-length` tokens
+of `--data`: a text file, a `.jsonl` file, `hf:NAME[:CONFIG[:SPLIT]]` (needs
+`datasets`), or `sample` (this repo's README, for an offline smoke test).
+
+- **roundtrip:** HF → NeoX → HF (or NeoX → HF → NeoX → HF for export).
+  Every weight must come back bit-identical, and so must the logits.
+- **neox:** loads the NeoX checkpoint into NeoX's own model code and runs it
+  next to the HF model on the same tokens. It reports the largest and mean
+  logit difference, top-1 agreement, each model's loss and the KL divergence.
+  This catches what a round trip can't: a mapping that's wrong in both
+  directions, such as swapped MLP halves, still round-trips exactly. It needs
+  NeoX's training environment (DeepSpeed etc.) and starts one process per
+  tensor-parallel rank, one GPU each on GPUs.
+
+It prints a table, writes a JSON report (`--report`) and exits 1 if a check
+fails; the converted checkpoints and worker logs are then kept for
+inspection. `--dtype` sets every model's precision. The default, fp32, is
+the strictest check. In bf16 and fp16 the `neox` check's thresholds
+(`--min-top1`, `--max-loss-diff`) loosen, and top-1 agreement only counts
+tokens whose top two logits differ by more than `--top1-margin`, since
+near-ties can flip on rounding alone. NeoX applies sliding windows
+only with flash attention, so for models like Mistral pass
+`--neox-attention flash` or keep `--seq-length` within the window.
+
 ## How a spec works
 
 A spec describes one HF class in five parts, all written out in its own

@@ -30,6 +30,8 @@ python tools/ckpts/hf_convert.py export --architecture llama --config my_model.y
 python tools/ckpts/hf_convert.py import --model meta-llama/Llama-3.2-1B --output_dir ckpts/llama32_1b --tp 2
 ```
 
+To check a conversion on a real model and real text (both directions; compares weights, logits, loss and top-1 agreement, including against NeoX's own model code), run `tools/ckpts/verify_hf_conversion.py --help`. It isn't part of CI.
+
 ### `convert_hf_to_sequential.py`
 A script for converting publicly available Huggingface (HF) checkpoints to NeoX format.
 
