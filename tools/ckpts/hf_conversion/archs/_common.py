@@ -26,6 +26,11 @@ from ..config import NeoXConfig, UnsupportedConfigError
 # and multiplies by up_proj, which is NeoX's swiglu/geglu/reglu.
 GATED_ACTIVATIONS = {"swiglu": "silu", "geglu": "gelu", "reglu": "relu"}
 
+# HF's names for the tanh approximation of GELU. NeoX's "gelu" is the exact
+# GELU, unless bias_gelu_fusion is on: its fused kernel is the tanh
+# approximation (identical to gelu_fast, within rounding of the other two).
+TANH_GELUS = ("gelu_fast", "gelu_pytorch_tanh", "gelu_new")
+
 # RoPE scaling types NeoX implements (megatron/model/positional_embeddings.py)
 NEOX_ROPE_TYPES = ("linear", "llama3")
 
@@ -38,6 +43,32 @@ def invert(mapping: Dict[str, str], value: str, what: str) -> str:
     raise UnsupportedConfigError(
         f"{what} {value!r} has no NeoX equivalent (supported: {', '.join(mapping.values())})."
     )
+
+
+def plain_mlp_activation_to_hf(
+    cfg: NeoXConfig, activations: Dict[str, str], tanh_gelu: str
+) -> str:
+    """HF's name for the activation of NeoX's plain (ungated) MLP."""
+    activation = cfg.get("activation")
+    if activation == "gelu" and cfg.get("bias_gelu_fusion"):
+        if not cfg.get("use_bias_in_mlp"):
+            raise UnsupportedConfigError(
+                "bias_gelu_fusion needs use_bias_in_mlp: NeoX can't run this config."
+            )
+        return tanh_gelu
+    return activations[activation]
+
+
+def plain_mlp_activation_from_hf(
+    hf_act: str, activations: Dict[str, str], what: str
+) -> Dict[str, Any]:
+    """NeoX args for an HF plain-MLP activation, inverse of the function above."""
+    if hf_act in TANH_GELUS:
+        return {"activation": "gelu", "bias_gelu_fusion": True}
+    activation = invert(activations, hf_act, what)
+    if activation == "gelu":
+        return {"activation": "gelu", "bias_gelu_fusion": False}
+    return {"activation": activation}
 
 
 def rope_scaling_from_hf(

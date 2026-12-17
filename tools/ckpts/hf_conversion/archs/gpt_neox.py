@@ -35,10 +35,17 @@ from ..spec import (
     zeros,
 )
 from . import _layout as layout
-from ._common import invert, reject_decoupled_head_dim, rope_scaling_from_hf
+from ._common import (
+    plain_mlp_activation_from_hf,
+    plain_mlp_activation_to_hf,
+    reject_decoupled_head_dim,
+    rope_scaling_from_hf,
+)
 
-# NeoX activation -> HF hidden_act, for the plain (ungated) MLP
+# NeoX activation -> HF hidden_act, for the plain (ungated) MLP. With
+# bias_gelu_fusion, NeoX's gelu is the tanh approximation: HF's gelu_fast.
 ACTIVATIONS = {"gelu": "gelu", "relu": "relu", "silu": "silu"}
+TANH_GELU = "gelu_fast"
 
 
 @register
@@ -78,6 +85,7 @@ class GPTNeoXSpec(ArchSpec):
             "rotary_emb_base",
             "rope_scaling",
             "activation",
+            "bias_gelu_fusion",  # picks the GELU variant
             "gpt_j_residual",
             "use_bias_in_attn_linear",
             "use_bias_in_mlp",
@@ -105,7 +113,7 @@ class GPTNeoXSpec(ArchSpec):
         hf_config = GPTNeoXConfig(
             **self.common_hf_config_args(cfg, vocab_size),
             intermediate_size=cfg.mlp_sizes(gated=False)[0],
-            hidden_act=ACTIVATIONS[cfg.get("activation")],
+            hidden_act=plain_mlp_activation_to_hf(cfg, ACTIVATIONS, TANH_GELU),
             rotary_pct=cfg.get("rotary_pct"),
             rotary_emb_base=cfg.get("rotary_emb_base"),
             rope_scaling=cfg.get("rope_scaling"),
@@ -130,7 +138,9 @@ class GPTNeoXSpec(ArchSpec):
             "rotary_pct": hf_config.rotary_pct,
             "rotary_emb_base": hf_config.rotary_emb_base,
             "rope_scaling": rope_scaling_from_hf(hf_config.rope_scaling),
-            "activation": invert(ACTIVATIONS, hf_config.hidden_act, "hidden_act"),
+            **plain_mlp_activation_from_hf(
+                hf_config.hidden_act, ACTIVATIONS, "hidden_act"
+            ),
             "gpt_j_residual": hf_config.use_parallel_residual,
             "use_bias_in_attn_linear": "all" if hf_config.attention_bias else "none",
             "use_bias_in_mlp": True,

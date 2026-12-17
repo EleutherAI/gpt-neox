@@ -12,14 +12,16 @@ hf_conversion/
   convert.py      export (NeoX -> HF) and import (HF -> NeoX) for any spec
   cli.py          command line (also: tools/ckpts/hf_convert.py)
   archs/          one standalone file per HF class (plus its ForSequenceClassification head)
-    llama.py      LlamaForCausalLM: the reference spec, copy it to start a new one
-    mistral.py    MistralForCausalLM
-    qwen2.py      Qwen2ForCausalLM
-    qwen3.py      Qwen3ForCausalLM
-    olmo.py       OlmoForCausalLM
-    gpt_neox.py   GPTNeoXForCausalLM
-    _layout.py    NeoX's own weight layout (QKV packing, gated MLP, ...) as Params
-    _common.py    small config-mapping helpers
+    llama.py       LlamaForCausalLM: the reference spec, copy it to start a new one
+    mistral.py     MistralForCausalLM
+    qwen2.py       Qwen2ForCausalLM
+    qwen3.py       Qwen3ForCausalLM
+    olmo.py        OlmoForCausalLM
+    granite.py     GraniteForCausalLM (Granite 3.x, dense Granite 4.x)
+    gpt_neox.py    GPTNeoXForCausalLM
+    gpt_bigcode.py GPTBigCodeForCausalLM (Granite Code 20B/34B)
+    _layout.py     NeoX's own weight layout (QKV packing, gated MLP, ...) as Params
+    _common.py     small config-mapping helpers
 ```
 
 Conversion needs only `torch`, `transformers` and `pyyaml`. It doesn't import
@@ -126,7 +128,8 @@ shards, and runs the same table in reverse for an import.
 
 ## Adding an architecture
 
-1. **Copy `archs/llama.py`** to `archs/<family>.py`, and add the module to
+1. **Copy `archs/llama.py`** (or, for a LayerNorm model with learned
+   positions and a plain MLP, `archs/gpt_bigcode.py`) to `archs/<family>.py`, and add the module to
    the import in `archs/__init__.py`. Rename the class and set the five
    class-identity fields for the new HF class.
 2. **Run `pytest tests/unit/test_hf_conversion.py`.** The tests pick up every
@@ -154,16 +157,29 @@ shards, and runs the same table in reverse for an import.
 
 `test_every_config_family_has_a_converter_decision` makes every folder in
 `configs/` either map to a spec or say why it has none, so a new config
-family fails CI until that's decided.
+family fails CI until that's decided. An entry is a folder, or a single
+file when a folder's configs map to different classes (`granite_code`).
 
 | HF class | `--architecture` | configs/ |
 |---|---|---|
 | GPTNeoXForCausalLM | `neox` | pythia |
-| LlamaForCausalLM | `llama` | amber, comma_v0_1, deepseek_coder, deepseek_llm, k2, k2_v2, llama, llama2, llama3, llama3_1, llama3_2, llemma, sarvam1, sarvam1_v0_5, smollm, smollm2 |
+| LlamaForCausalLM | `llama` | amber, comma_v0_1, deepseek_coder, deepseek_llm, granite (7B)\*, granite_code/3B, 8B\*, k2, k2_v2, llama, llama2, llama3, llama3_1, llama3_2, llemma, sarvam1, sarvam1_v0_5, smollm, smollm2 |
 | MistralForCausalLM | `mistral` | codestral, mistral, mistral_large_2, mistral_small, mistral_v0_2, mistral_v0_3 |
 | Qwen2ForCausalLM | `qwen2` | qwen1, qwen1_5, qwen2, qwen2_5 |
 | Qwen3ForCausalLM | `qwen3` | none yet |
 | OlmoForCausalLM | `olmo` | olmo |
+| GraniteForCausalLM | `granite` | granite3, granite3_1, granite3_3, granite4\*\*, granite4_1\*\* (all \*) |
+| GPTBigCodeForCausalLM | `gpt_bigcode` | granite_code/20B, 34B\* |
+
+\* From the open Granite configs PR (aflah02/gpt-neox:granite_configs). Their
+tests skip until those configs are in the checkout. Granite 3.x and 4.x
+need the args from open PRs listed below.
+
+\*\* The dense Granite 4.x checkpoints on the Hub use
+`GraniteMoeHybridForCausalLM`, which transformers 4.51 doesn't have. Built
+with attention layers only and no experts, that class computes exactly what
+`GraniteForCausalLM` does, so these export to `GraniteForCausalLM` and load
+with the pinned transformers.
 
 ### No spec yet
 
@@ -176,17 +192,51 @@ family fails CI until that's decided.
 - **Qwen2MoeForCausalLM, Qwen3MoeForCausalLM**: NeoX's MoE can't represent
   them. Its top-k router doesn't renormalize the chosen experts' weights
   (Qwen3-MoE does), and it has no gated shared expert (Qwen2-MoE has one).
+- **GraniteMoeForCausalLM, GraniteMoeSharedForCausalLM** (Granite 3.0/3.1
+  MoE): same router difference; these softmax over the chosen experts only.
+- **GraniteMoeHybridForCausalLM with Mamba layers** (Granite 4.0-H): needs
+  newer transformers, and mixes Mamba2 and attention layers.
 
-### `head_dim` (pending EleutherAI/gpt-neox#1436)
+### Args from open PRs
 
-Some checkpoints decouple the attention head width from `hidden_size /
-heads`: Qwen3 0.6B, 4B and 32B, and Mistral Small 3, for example. Import
-writes `head_dim` into the NeoX config only for these, so other configs
-don't depend on the arg. Training or running such a model needs #1436.
-Export handles `head_dim` for classes with a `head_dim` field (Llama,
-Mistral, Qwen3), and the other classes refuse a decoupled one. `head_dim`
-is listed in `config.py`'s `PENDING_ARGS`; once #1436 merges, a test fails
-until it's removed from that list.
+Some architectures need NeoX args that are in open PRs. `config.py` lists
+them in `PENDING_ARGS`, so the guards know them before they exist. Once a PR
+merges, `test_every_listed_arg_is_a_real_neox_arg` fails until the arg is
+removed from that list.
+
+| NeoX arg | PR | Used by |
+|---|---|---|
+| `head_dim` | EleutherAI/gpt-neox#1436 | Llama, Mistral, Qwen3 with a decoupled head width (Qwen3 0.6B/4B/32B, Mistral Small 3) |
+| `embedding_multiplier` | aflah02/gpt-neox:embedding_multiplier | Granite (`embedding_multiplier`) |
+| `attention_softmax_scale` | EleutherAI/gpt-neox#1535 | Granite (`attention_multiplier`), GPT-BigCode with `scale_attn_weights: false` |
+| `output_logit_scale` | EleutherAI/gpt-neox#1542 | Granite (`1 / logits_scaling`) |
+
+Import writes a pending arg into the NeoX config only when it differs from
+NeoX's default, so configs that don't need it don't depend on the PR.
+Export refuses a pending arg set away from its default unless the class
+can represent it. A decoupled `head_dim`, for example, only exports to
+classes with a `head_dim` field (Llama, Mistral, Qwen3).
+
+Granite's `residual_multiplier` maps to `residual_branch_multiplier`, which
+is already in NeoX. `logits_scaling` round-trips exactly for powers of two
+(4, 8 and 16 in Granite 3.x). For other values (10 in Granite 4.x 3B),
+`1 / (1 / x)` and HF's division vs NeoX's multiplication can differ in the
+last bit.
+
+### GELU: exact, or the tanh approximation
+
+NeoX's `activation: gelu` is the exact GELU, unless `bias_gelu_fusion` is
+on: the fused kernel computes the tanh approximation. So the guard treats
+`bias_gelu_fusion` as changing the model whenever `activation` is `gelu`
+(other activations ignore it). The plain-MLP classes export it as HF's tanh
+GELU, `gelu_fast` for GPT-NeoX (identical to NeoX's kernel) and
+`gelu_pytorch_tanh` for GPT-BigCode (as Granite Code 34B uses). Import maps
+`gelu_fast`, `gelu_new` and `gelu_pytorch_tanh` to `gelu` with
+`bias_gelu_fusion: true`.
+
+The Pythia configs turn the fusion on, so a NeoX-trained Pythia checkpoint
+exports with `hidden_act: gelu_fast`. EleutherAI's Pythia uploads on the Hub
+say `gelu`, which differs by up to about 5e-4 per activation.
 
 ## The guards: unsupported features fail loudly
 
@@ -228,7 +278,10 @@ the HF model has a weight the spec doesn't map.
   Llama (MHA/GQA, attention and MLP biases, `qkv`-only bias, gated
   SiLU/GELU/ReLU, linear and llama3 RoPE scaling), Mistral (sliding window),
   Qwen2 (Q/K/V biases), Qwen3 (per-head QK RMSNorm, every size with #1436),
-  OLMo (weightless LayerNorm), decoupled `head_dim` (#1436), reward-model heads, tied and untied embeddings, TP of any size
+  OLMo (weightless LayerNorm), Granite (embedding, attention, residual and
+  logit multipliers), GPT-BigCode (multi-query attention, learned positions,
+  LayerNorm, exact and tanh GELU, unscaled attention), decoupled `head_dim`
+  (#1436), reward-model heads, tied and untied embeddings, TP of any size
   that divides the head counts, sequential and pipeline layouts, and legacy
   and Transformer Engine parameter names.
 - Exports match `convert_neox_to_hf.py` tensor for tensor

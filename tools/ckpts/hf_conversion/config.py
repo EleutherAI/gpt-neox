@@ -29,6 +29,7 @@ spec to handle it or classifies it here.
 
 import dataclasses
 import importlib.util
+import math
 import os
 import sys
 from typing import Any, Dict, FrozenSet, Iterable, List, Literal, Optional, Union
@@ -104,7 +105,9 @@ def _collect_defaults() -> Dict[str, Any]:
     return defaults
 
 
-NEOX_DEFAULTS: Dict[str, Any] = _collect_defaults()
+# Defaults of the args neox_args.py defines (PENDING_ARGS below adds more)
+REAL_NEOX_DEFAULTS: Dict[str, Any] = _collect_defaults()
+NEOX_DEFAULTS: Dict[str, Any] = dict(REAL_NEOX_DEFAULTS)
 NEOX_TYPES: Dict[str, Any] = _field_types()
 MODEL_ARGS: FrozenSet[str] = frozenset(
     f.name for f in dataclasses.fields(_NEOX_ARGS.NeoXArgsModel)
@@ -122,7 +125,6 @@ NO_MATH_ARGS = frozenset(
         "use_flashattn_swiglu",
         "scaled_upper_triang_masked_softmax_fusion",
         "scaled_masked_softmax_fusion",
-        "bias_gelu_fusion",
         "bias_dropout_fusion",
         "rope_fusion",
         "fused_kernels_build_path",
@@ -206,18 +208,73 @@ CORE_ARGS = frozenset(
     }
 )
 
-# NeoX args from open PRs that the converters already handle. They're listed
-# above like any other arg, but won't exist in neox_args.py until their PR
-# merges; until then, configs that set them only work with that PR applied.
-PENDING_ARGS = {"head_dim": "EleutherAI/gpt-neox#1436 (explicit attention head_dim)"}
+# NeoX model args from open PRs that the converters already handle. Until its
+# PR merges, an arg here isn't in neox_args.py, so this gives it its default
+# and its place in the guard: "core" (handled for every architecture, like
+# CORE_ARGS), "guarded" (specs must handle it or leave it at its default), or
+# "dependent" (only matters once `parent` leaves its default). Configs that
+# set these only run with the PR applied. Once a PR merges, its args' real
+# definitions take over, and a test asks for the entries to be removed.
+PENDING_ARGS = {
+    "head_dim": {
+        "default": None,
+        "kind": "core",
+        "pr": "EleutherAI/gpt-neox#1436 (explicit attention head_dim)",
+    },
+    "embedding_multiplier": {
+        "default": 1.0,
+        "kind": "guarded",
+        "pr": "aflah02/gpt-neox:embedding_multiplier (token embedding multiplier)",
+    },
+    "embedding_multiplier_dtype_rounding": {
+        "default": False,
+        "kind": "dependent",
+        "parent": "embedding_multiplier",
+        "pr": "aflah02/gpt-neox:embedding_multiplier",
+    },
+    "attention_softmax_scale": {
+        "default": None,
+        "kind": "guarded",
+        "pr": "EleutherAI/gpt-neox#1535 (attention softmax scale)",
+    },
+    "output_logit_scale": {
+        "default": 1.0,
+        "kind": "guarded",
+        "pr": "EleutherAI/gpt-neox#1542 (output logit scale)",
+    },
+}
+for _name, _info in PENDING_ARGS.items():
+    NEOX_DEFAULTS.setdefault(_name, _info["default"])
+    if _info["kind"] == "dependent":
+        DEPENDENT_ARGS.setdefault(_name, _info["parent"])
 
 # Args outside NeoXArgsModel that change the forward pass. Their own options
 # (mup_*, moe_*) only matter once these leave their defaults.
 EXTRA_GUARDED_ARGS = frozenset({"parameterization", "moe_num_experts"})
 
-GUARDED_ARGS: FrozenSet[str] = frozenset(
-    (MODEL_ARGS | EXTRA_GUARDED_ARGS) - NO_MATH_ARGS - set(DEPENDENT_ARGS) - CORE_ARGS
+PENDING_GUARDED_ARGS = frozenset(
+    name for name, info in PENDING_ARGS.items() if info["kind"] == "guarded"
 )
+
+GUARDED_ARGS: FrozenSet[str] = frozenset(
+    (MODEL_ARGS | EXTRA_GUARDED_ARGS | PENDING_GUARDED_ARGS)
+    - NO_MATH_ARGS
+    - set(DEPENDENT_ARGS)
+    - CORE_ARGS
+)
+
+# Values that equal an arg's default for a given config although they're
+# spelled differently, e.g. an attention_softmax_scale of 1 / sqrt(head_dim).
+# Guarded args that change nothing unless the condition holds. With
+# activation "gelu", bias_gelu_fusion swaps the exact GELU for NeoX's fused
+# kernel, which is the tanh approximation; other activations ignore it.
+ONLY_MATTERS_WHEN = {
+    "bias_gelu_fusion": lambda cfg: cfg.get("activation") == "gelu",
+}
+
+EQUIVALENT_DEFAULTS = {
+    "attention_softmax_scale": lambda cfg: cfg.head_dim**-0.5,
+}
 
 # Attention types that compute ordinary softmax attention.
 STANDARD_ATTENTION_TYPES = frozenset({"global", "flash"})
@@ -370,6 +427,8 @@ def unhandled_args(cfg: NeoXConfig, handled: Iterable[str]) -> Dict[str, Any]:
     for key in sorted(GUARDED_ARGS - handled):
         if not cfg.is_set(key):
             continue
+        if key in ONLY_MATTERS_WHEN and not ONLY_MATTERS_WHEN[key](cfg):
+            continue
         value = cfg.get(key)
         default = NEOX_DEFAULTS.get(key)
         if key == "use_bias_in_attn_linear":
@@ -377,6 +436,13 @@ def unhandled_args(cfg: NeoXConfig, handled: Iterable[str]) -> Dict[str, Any]:
                 default
             )
         if not _same(value, default):
+            equivalent = EQUIVALENT_DEFAULTS.get(key)
+            if (
+                equivalent
+                and value is not None
+                and math.isclose(float(value), equivalent(cfg), rel_tol=1e-12)
+            ):
+                continue
             found[key] = value
     return found
 

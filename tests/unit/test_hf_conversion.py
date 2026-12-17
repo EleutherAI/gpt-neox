@@ -61,6 +61,10 @@ MODELS = {
         ),
     ),
     "neox-tied": (transformers.GPTNeoXConfig, dict(tie_word_embeddings=True)),
+    "neox-tanh-gelu": (  # NeoX's fused bias GELU (bias_gelu_fusion)
+        transformers.GPTNeoXConfig,
+        dict(hidden_act="gelu_fast", tie_word_embeddings=False),
+    ),
     "llama-mha": (transformers.LlamaConfig, dict(tie_word_embeddings=False)),
     "llama-gqa-tied": (
         transformers.LlamaConfig,
@@ -143,6 +147,42 @@ MODELS = {
         transformers.MistralConfig,
         dict(num_key_value_heads=2, head_dim=12, tie_word_embeddings=False),
     ),
+    "granite": (  # Granite 3.x's multipliers, at a tiny size
+        transformers.GraniteConfig,
+        dict(
+            num_key_value_heads=2,
+            embedding_multiplier=12.0,
+            attention_multiplier=0.125,  # 1 / head_dim
+            residual_multiplier=0.22,
+            logits_scaling=8.0,
+            tie_word_embeddings=True,
+        ),
+    ),
+    "granite-biases-untied": (
+        transformers.GraniteConfig,
+        dict(
+            num_key_value_heads=4,
+            attention_bias=True,
+            mlp_bias=True,
+            embedding_multiplier=12.0,
+            attention_multiplier=0.125,
+            residual_multiplier=0.263,
+            logits_scaling=4.0,
+            tie_word_embeddings=False,
+        ),
+    ),
+    "gpt_bigcode-mqa": (  # Granite Code 34B's layout: one KV head, tanh GELU
+        transformers.GPTBigCodeConfig,
+        dict(
+            multi_query=True,
+            activation_function="gelu_pytorch_tanh",
+            tie_word_embeddings=True,
+        ),
+    ),
+    "gpt_bigcode-mha-untied": (
+        transformers.GPTBigCodeConfig,
+        dict(multi_query=False, activation_function="gelu", tie_word_embeddings=False),
+    ),
     "olmo-tied": (transformers.OlmoConfig, dict(tie_word_embeddings=True)),
     "olmo-gqa-bias": (
         transformers.OlmoConfig,
@@ -151,9 +191,27 @@ MODELS = {
 }
 
 
+# Config classes whose fields have other names than BASE uses
+FIELD_NAMES = {
+    transformers.GPTBigCodeConfig: {
+        "hidden_size": "n_embd",
+        "num_hidden_layers": "n_layer",
+        "num_attention_heads": "n_head",
+        "max_position_embeddings": "n_positions",
+        "intermediate_size": "n_inner",
+        "attention_dropout": "attn_pdrop",
+    },
+}
+
+
+def config_kwargs(config_class, kwargs):
+    names = FIELD_NAMES.get(config_class, {})
+    return {names.get(k, k): v for k, v in kwargs.items()}
+
+
 def make_hf_model(name, model_class=transformers.AutoModelForCausalLM, **overrides):
     config_class, extra = MODELS[name]
-    config = config_class(**{**BASE, **extra, **overrides})
+    config = config_class(**config_kwargs(config_class, {**BASE, **extra, **overrides}))
     torch.manual_seed(0)
     model = model_class.from_config(config)
     with torch.no_grad():
@@ -202,6 +260,12 @@ def assert_same_model(original, out_dir):
 @pytest.mark.parametrize("name", list(MODELS))
 def test_roundtrip_hf_neox_hf(tmp_path, name, tp, layout):
     model = make_hf_model(name)
+    cfg = model.config
+    kv_heads = getattr(cfg, "num_key_value_heads", None)
+    if kv_heads is None:  # multi-head, or GPT-BigCode's multi-query
+        kv_heads = 1 if getattr(cfg, "multi_query", False) else cfg.num_attention_heads
+    if kv_heads % tp:
+        pytest.skip(f"{kv_heads} KV heads can't split across {tp} ranks")
     model.config.architectures = [type(model).__name__]
     _, out = roundtrip(tmp_path, model, tp, layout)
     assert_same_model(model, out)
@@ -227,7 +291,9 @@ def test_checkpoint_files_match_layout(tmp_path):
     assert (tmp_path / "pipe" / "latest").read_text() == "global_step0"
 
 
-@pytest.mark.parametrize("name", ["llama-gqa-tied", "qwen2-gqa-tied", "qwen3-gqa"])
+@pytest.mark.parametrize(
+    "name", ["llama-gqa-tied", "qwen2-gqa-tied", "qwen3-gqa", "gpt_bigcode-mha-untied"]
+)
 def test_sequence_classification_roundtrip(tmp_path, name):
     model = make_hf_model(
         name,
@@ -324,6 +390,41 @@ def test_spec_rejects_values_it_cannot_export(override):
         get_spec("llama").check(neox_llama_config(**override))
 
 
+def test_bias_gelu_fusion_matters_only_for_gelu():
+    # Ignored by gated activations...
+    get_spec("llama").check(neox_llama_config(bias_gelu_fusion=True))
+    # ...but with plain gelu it is the tanh approximation, not the exact GELU
+    neox = get_spec("neox")
+    args = dict(
+        norm="layernorm",
+        use_bias_in_norms=True,
+        activation="gelu",
+        intermediate_size=256,
+        mlp_multiple_of=1,
+        use_bias_in_mlp=True,
+    )
+    exact = neox_llama_config(**args)
+    fused = neox_llama_config(**args, bias_gelu_fusion=True)
+    head = spec_module.Head.CAUSAL_LM
+    assert neox.to_hf_config(exact, 1024, head).hidden_act == "gelu"
+    assert neox.to_hf_config(fused, 1024, head).hidden_act == "gelu_fast"
+    with pytest.raises(UnsupportedConfigError, match="bias_gelu_fusion"):
+        get_spec("olmo").check(
+            neox_llama_config(activation="gelu", bias_gelu_fusion=True)
+        )
+
+
+@pytest.mark.parametrize("hf_act", ["gelu_fast", "gelu_pytorch_tanh", "gelu_new"])
+def test_tanh_gelus_import_as_fused_gelu(hf_act):
+    for spec_name, field in [
+        ("neox", "hidden_act"),
+        ("gpt_bigcode", "activation_function"),
+    ]:
+        spec = get_spec(spec_name)
+        args = spec.from_hf_config(spec.hf_config_class(**{field: hf_act}))
+        assert args["activation"] == "gelu" and args["bias_gelu_fusion"] is True
+
+
 def test_new_model_args_are_guarded_until_classified(monkeypatch):
     # Stand-in for a field newly added to NeoXArgsModel, e.g. an output logit scale
     monkeypatch.setattr(
@@ -346,7 +447,7 @@ def test_every_listed_arg_is_a_real_neox_arg():
     for spec_name in available_specs():
         listed |= get_spec(spec_name).handled_args
     pending = set(config_module.PENDING_ARGS)
-    known = set(config_module.NEOX_DEFAULTS)
+    known = set(config_module.REAL_NEOX_DEFAULTS)
     assert listed - pending <= known, listed - pending - known
     merged = pending & known
     assert not merged, f"{merged} exist in NeoX now: drop them from PENDING_ARGS"
@@ -562,6 +663,8 @@ def test_import_rejects_tp_that_splits_heads():
 # Every model family in configs/ is either covered by a spec or explicitly not
 
 
+# Folders, or single files when a folder mixes classes. Entries for configs
+# from open PRs (the Granite ones) are skipped until those configs land.
 CONFIG_FAMILIES = {
     "neox": ["pythia"],
     "llama": [
@@ -569,6 +672,9 @@ CONFIG_FAMILIES = {
         "comma_v0_1",
         "deepseek_coder",
         "deepseek_llm",
+        "granite",  # Granite 7B's checkpoints use LlamaForCausalLM
+        "granite_code/3B.yml",
+        "granite_code/8B.yml",
         "k2",
         "k2_v2",
         "llama",
@@ -592,6 +698,10 @@ CONFIG_FAMILIES = {
     ],
     "olmo": ["olmo"],
     "qwen2": ["qwen1", "qwen1_5", "qwen2", "qwen2_5"],
+    # Granite 4.x's Hub checkpoints use GraniteMoeHybridForCausalLM (newer
+    # transformers); dense and attention-only, it computes what Granite does.
+    "granite": ["granite3", "granite3_1", "granite3_3", "granite4", "granite4_1"],
+    "gpt_bigcode": ["granite_code/20B.yml", "granite_code/34B.yml"],
 }
 NO_SPEC = {
     "crystalcoder": "HF checkpoints use remote code (CrystalCoderLMHeadModel)",
@@ -613,9 +723,27 @@ def model_config_dirs():
     )
 
 
+def config_files(entry):
+    """The model configs of a CONFIG_FAMILIES entry (a folder or one file)."""
+    import glob
+
+    path = os.path.join(CONFIG_ROOT, entry)
+    if entry.endswith(".yml"):
+        files = [path] if os.path.exists(path) else []
+    else:
+        files = sorted(glob.glob(os.path.join(path, "*.yml")))
+    # skip shared training settings (e.g. configs/llama/train_config.yml)
+    return [f for f in files if NeoXConfig.from_yaml(f).is_set("num_layers")]
+
+
 def test_every_config_family_has_a_converter_decision():
-    covered = {d for dirs in CONFIG_FAMILIES.values() for d in dirs} | set(NO_SPEC)
-    missing = sorted(set(model_config_dirs()) - covered)
+    entries = {e for es in CONFIG_FAMILIES.values() for e in es} | set(NO_SPEC)
+    missing = []
+    for folder in model_config_dirs():
+        if folder in entries:
+            continue
+        files = [os.path.relpath(f, CONFIG_ROOT) for f in config_files(folder)]
+        missing += [f for f in files if f not in entries] or ([] if files else [folder])
     assert not missing, (
         f"configs/{missing} need an entry in CONFIG_FAMILIES (with a spec in "
         "tools/ckpts/hf_conversion/archs/) or in NO_SPEC (with the reason)"
@@ -623,15 +751,13 @@ def test_every_config_family_has_a_converter_decision():
 
 
 @pytest.mark.parametrize(
-    "spec_name,family",
-    [(spec, fam) for spec, fams in CONFIG_FAMILIES.items() for fam in fams],
+    "spec_name,entry",
+    [(spec, entry) for spec, entries in CONFIG_FAMILIES.items() for entry in entries],
 )
-def test_config_family_is_exportable(spec_name, family):
-    import glob
-
-    files = sorted(glob.glob(os.path.join(CONFIG_ROOT, family, "*.yml")))
-    # skip shared training settings (e.g. configs/llama/train_config.yml)
-    files = [f for f in files if NeoXConfig.from_yaml(f).is_set("num_layers")]
+def test_config_family_is_exportable(spec_name, entry):
+    if not os.path.exists(os.path.join(CONFIG_ROOT, entry)):
+        pytest.skip(f"configs/{entry} isn't in this checkout (yet)")
+    files = config_files(entry)
     assert files
     for path in files:
         cfg = NeoXConfig.from_yaml(path)
@@ -852,6 +978,32 @@ RAW_SAMPLES = {
             attention_bias=True,
         ),
     ),
+    "granite": (
+        transformers.GraniteConfig,
+        dict(
+            **LLAMA_STYLE,
+            rms_norm_eps=1e-5,
+            rope_scaling={"rope_type": "linear", "factor": 2.0},
+            attention_bias=True,
+            mlp_bias=True,
+            embedding_multiplier=12.0,
+            attention_multiplier=0.125,
+            residual_multiplier=0.22,
+            logits_scaling=8.0,
+        ),
+    ),
+    "gpt_bigcode": (
+        transformers.GPTBigCodeConfig,
+        dict(
+            attention_dropout=0.0,  # attn_pdrop; the class default is 0.1
+            resid_pdrop=0.2,
+            embd_pdrop=0.3,
+            activation_function="gelu",
+            layer_norm_epsilon=1e-6,
+            multi_query=False,
+            scale_attn_weights=False,
+        ),
+    ),
     "olmo": (
         transformers.OlmoConfig,
         dict(
@@ -868,9 +1020,8 @@ ONLY_DEFAULT = {"use_sliding_window", "clip_qkv"}
 def sample_hf_config(name):
     config_class, extra = RAW_SAMPLES[name]
     tie_default = hf_fields.class_defaults(config_class)["tie_word_embeddings"]
-    return config_class(
-        **{**NON_DEFAULT, "tie_word_embeddings": not tie_default, **extra}
-    )
+    kwargs = {**NON_DEFAULT, "tie_word_embeddings": not tie_default, **extra}
+    return config_class(**config_kwargs(config_class, kwargs))
 
 
 @pytest.mark.parametrize("name", SPEC_NAMES)
@@ -959,12 +1110,14 @@ def test_import_rejects_another_model_type():
 
 # An HF value each spec must refuse on import (optional for a new spec)
 BAD_HF_VALUES = {
-    "neox": dict(hidden_act="gelu_new"),
+    "neox": dict(hidden_act="quick_gelu"),
     "llama": dict(rope_scaling={"rope_type": "dynamic", "factor": 2.0}),
     "mistral": dict(hidden_act="tanh"),
     "qwen2": dict(use_sliding_window=True),
     "qwen3": dict(use_sliding_window=True),
     "olmo": dict(clip_qkv=8.0),
+    "granite": dict(hidden_act="tanh"),
+    "gpt_bigcode": dict(activation_function="tanh"),
 }
 
 

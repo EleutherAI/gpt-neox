@@ -14,4 +14,13 @@
 
 """One module per HF model family. Importing a module registers its spec."""
 
-from . import gpt_neox, llama, mistral, olmo, qwen2, qwen3  # noqa: F401
+from . import (  # noqa: F401
+    gpt_bigcode,
+    gpt_neox,
+    granite,
+    llama,
+    mistral,
+    olmo,
+    qwen2,
+    qwen3,
+)
