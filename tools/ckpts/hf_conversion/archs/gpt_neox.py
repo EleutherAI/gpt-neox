@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPTNeoXForCausalLM (Pythia, GPT-NeoX-20B) <-> NeoX."""
+"""GPTNeoXForCausalLM (Pythia, GPT-NeoX-20B) <-> NeoX.
+
+Unlike the Llama-style classes, HF's GPT-NeoX keeps NeoX's own fused,
+per-head-interleaved query_key_value and an ungated MLP, uses LayerNorm
+(always with a bias, exported as zeros when NeoX has none), and can apply
+RoPE to part of each head (rotary_pct).
+"""
 
 from transformers import GPTNeoXConfig
 
@@ -28,7 +34,8 @@ from ..spec import (
     row_bias,
     zeros,
 )
-from ._common import invert, rope_scaling_from_hf
+from . import _layout as layout
+from ._common import invert, reject_decoupled_head_dim, rope_scaling_from_hf
 
 # NeoX activation -> HF hidden_act, for the plain (ungated) MLP
 ACTIVATIONS = {"gelu": "gelu", "relu": "relu", "silu": "silu"}
@@ -82,11 +89,7 @@ class GPTNeoXSpec(ArchSpec):
         require(cfg, "norm", ["layernorm", "te_layernorm"], target)
         require(cfg, "pos_emb", ["rotary"], target)
         require(cfg, "activation", list(ACTIVATIONS), target)
-        if cfg.decoupled_head_dim:
-            raise UnsupportedConfigError(
-                f"head_dim={cfg.head_dim} with {cfg.num_heads} heads doesn't match "
-                f"hidden_size={cfg.hidden_size}; {target} always uses hidden_size / heads."
-            )
+        reject_decoupled_head_dim(cfg, target)
         if cfg.uses_gqa:
             raise UnsupportedConfigError(
                 f"num_kv_heads={cfg.num_kv_heads} (grouped-query attention) can't be "
@@ -192,16 +195,8 @@ class GPTNeoXSpec(ArchSpec):
 
         return ParamMap(
             hf_layer_prefix="gpt_neox.layers.{i}.",
-            embedding=[column("word_embeddings.weight", "gpt_neox.embed_in.weight")],
+            embedding=[layout.embedding("gpt_neox.embed_in.weight")],
             layer=layer,
             final_norm=norm("norm", "gpt_neox.final_layer_norm"),
-            head=self._head(cfg, head),
+            head=layout.lm_head(cfg, head, "embed_out.weight"),
         )
-
-    @staticmethod
-    def _head(cfg: NeoXConfig, head: Head):
-        if head == Head.SEQ_CLS:
-            return [row("rm_linear.weight", "score.weight")]
-        if cfg.get("no_weight_tying"):
-            return [column("final_linear.weight", "embed_out.weight")]
-        return []

@@ -343,7 +343,7 @@ def test_every_listed_arg_is_a_real_neox_arg():
         | config_module.CORE_ARGS
         | config_module.EXTRA_GUARDED_ARGS
     )
-    for spec_name in ("neox", "llama", "mistral", "qwen2", "qwen3", "olmo"):
+    for spec_name in available_specs():
         listed |= get_spec(spec_name).handled_args
     pending = set(config_module.PENDING_ARGS)
     known = set(config_module.NEOX_DEFAULTS)
@@ -749,20 +749,31 @@ def test_olmo_pipeline_checkpoint_has_files_for_weightless_norms(tmp_path):
 
 from tools.ckpts.hf_conversion import hf_fields  # noqa: E402
 
-SPEC_NAMES = ["neox", "llama", "mistral", "qwen2", "qwen3", "olmo"]
+from tools.ckpts.hf_conversion import available_specs  # noqa: E402
+
+SPEC_NAMES = available_specs()  # every registered spec, including new ones
 
 
 @pytest.mark.parametrize("name", SPEC_NAMES)
 def test_every_hf_config_field_is_classified(name):
     spec = get_spec(name)
+    cls = spec.hf_config_class.__name__
     own = hf_fields.own_fields(spec.hf_config_class)
     declared = spec.hf_mapped_fields | set(spec.hf_inert_fields) | set(spec.hf_aliases)
-    assert own - declared == set(), "unclassified fields"
-    # and nothing declared that the class doesn't have
-    assert declared - own - hf_fields.GENERIC_MAPPED == set(), "fields the class lacks"
-    assert not (
-        spec.hf_mapped_fields & set(spec.hf_inert_fields)
-    ), "both mapped and inert"
+    unclassified = sorted(own - declared)
+    assert not unclassified, (
+        f"{cls} has fields {unclassified} that archs/{name}.py doesn't classify. Add "
+        "each to hf_mapped_fields (from_hf_config reads it, to_hf_config writes it) or "
+        "to hf_inert_fields (it can't change the weights or outputs; say why)."
+    )
+    phantom = sorted(declared - own - hf_fields.GENERIC_MAPPED)
+    assert not phantom, (
+        f"archs/{name}.py lists {phantom}, which {cls} doesn't have in transformers "
+        f"{transformers.__version__}. Remove them, and their handling in to_hf_config "
+        "and from_hf_config."
+    )
+    both = sorted(spec.hf_mapped_fields & set(spec.hf_inert_fields))
+    assert not both, f"archs/{name}.py lists {both} as both mapped and inert"
 
 
 class Tracking:
@@ -870,7 +881,15 @@ def test_import_reads_exactly_the_mapped_fields(name):
     own = hf_fields.own_fields(spec.hf_config_class) | hf_fields.GENERIC_MAPPED
     # vocab_size is checked against the embedding instead (hf_to_neox_modules)
     expected = (spec.hf_mapped_fields | hf_fields.GENERIC_MAPPED) - {"vocab_size"}
-    assert tracked.read & own == expected
+    read = tracked.read & own
+    assert not expected - read, (
+        f"archs/{name}.py lists {sorted(expected - read)} in hf_mapped_fields, but "
+        "from_hf_config never reads them: map them, or move them to hf_inert_fields."
+    )
+    assert not read - expected, (
+        f"archs/{name}.py's from_hf_config reads {sorted(read - expected)}, which "
+        "aren't in hf_mapped_fields: add them there."
+    )
 
 
 @pytest.mark.parametrize("name", SPEC_NAMES)
@@ -880,15 +899,19 @@ def test_every_mapped_field_survives_a_config_round_trip(name):
     defaults = hf_fields.class_defaults(spec.hf_config_class)
     mapped = spec.hf_mapped_fields | hf_fields.GENERIC_MAPPED
     for field in mapped - ONLY_DEFAULT:
-        assert (
-            getattr(hf, field) != defaults[field]
-        ), f"sample leaves {field} at its default"
+        assert getattr(hf, field) != defaults[field], (
+            f"RAW_SAMPLES['{name}'] leaves {field} at its default, so this test can't "
+            "tell whether it's mapped: set it to another value NeoX can represent."
+        )
     neox_args = config_module.to_neox_types(spec.from_hf_config(hf))
     back = spec.to_hf_config(
         NeoXConfig(neox_args), hf.vocab_size, spec_module.Head.CAUSAL_LM
     )
     for field in mapped:
-        assert getattr(back, field) == getattr(hf, field), field
+        assert getattr(back, field) == getattr(hf, field), (
+            f"{field} changes from {getattr(hf, field)!r} to {getattr(back, field)!r} "
+            f"through NeoX: check archs/{name}.py's from_hf_config and to_hf_config."
+        )
 
 
 def raw_of(name, **changes):
@@ -934,18 +957,22 @@ def test_import_rejects_another_model_type():
         get_spec("llama").check_hf_config(raw_of("mistral"))
 
 
-@pytest.mark.parametrize("name", SPEC_NAMES)
+# An HF value each spec must refuse on import (optional for a new spec)
+BAD_HF_VALUES = {
+    "neox": dict(hidden_act="gelu_new"),
+    "llama": dict(rope_scaling={"rope_type": "dynamic", "factor": 2.0}),
+    "mistral": dict(hidden_act="tanh"),
+    "qwen2": dict(use_sliding_window=True),
+    "qwen3": dict(use_sliding_window=True),
+    "olmo": dict(clip_qkv=8.0),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_HF_VALUES))
 def test_import_rejects_hf_values_neox_cannot_represent(name):
     from tools.ckpts.hf_conversion import hf_to_neox_modules
 
-    bad = {
-        "neox": dict(hidden_act="gelu_new"),
-        "llama": dict(rope_scaling={"rope_type": "dynamic", "factor": 2.0}),
-        "mistral": dict(hidden_act="tanh"),
-        "qwen2": dict(use_sliding_window=True),
-        "qwen3": dict(use_sliding_window=True),
-        "olmo": dict(clip_qkv=8.0),
-    }[name]
+    bad = BAD_HF_VALUES[name]
     model = make_hf_model(
         next(m for m, (c, _) in MODELS.items() if c is get_spec(name).hf_config_class)
     )
@@ -994,3 +1021,19 @@ def test_import_rejects_kv_heads_that_do_not_divide_the_heads():
     model = make_hf_model("qwen3-gqa", num_key_value_heads=8)
     with pytest.raises(UnsupportedConfigError, match="8 KV heads for 4"):
         hf_to_neox_modules(model.config, model.state_dict(), get_spec("qwen3"))
+
+
+@pytest.mark.parametrize("name", SPEC_NAMES)
+def test_every_spec_has_test_models_and_a_config_sample(name):
+    # Registering a spec is enough to run it through every test that takes
+    # SPEC_NAMES; these entries give those tests something to convert.
+    spec = get_spec(name)
+    models = [m for m, (cls, _) in MODELS.items() if cls is spec.hf_config_class]
+    assert models, (
+        f"Add a tiny {spec.hf_config_class.__name__} to MODELS in this file, so the "
+        "round-trip tests (HF -> NeoX -> HF, TP 1 and 2, both layouts) cover the spec."
+    )
+    assert name in RAW_SAMPLES, (
+        f"Add '{name}' to RAW_SAMPLES in this file: a {spec.hf_config_class.__name__} "
+        "with every field in hf_mapped_fields set away from its default."
+    )

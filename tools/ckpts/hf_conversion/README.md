@@ -1,24 +1,25 @@
 # NeoX ⇄ Hugging Face conversion
 
-One module per HF model family. Each module covers both import and export,
+One standalone file per HF model class. Each covers both import and export,
 using a shared core that handles checkpoints and tensor parallelism.
 
 ```
 hf_conversion/
   config.py       NeoX config reader, and the NeoX-side guard
   hf_fields.py    the HF-side guard: every config.json field accounted for
-  spec.py         Param / Shard / codecs, the ArchSpec base class, the registry
+  spec.py         Param / Shard / codecs, the ArchSpec interface, the registry
   checkpoint.py   NeoX checkpoint read/write (sequential and pipeline layouts), TP merge/split
   convert.py      export (NeoX -> HF) and import (HF -> NeoX) for any spec
   cli.py          command line (also: tools/ckpts/hf_convert.py)
-  archs/          one file per HF class (plus its ForSequenceClassification head)
-    _dense_decoder.py  DenseDecoderSpec: base for Llama-layout classes
+  archs/          one standalone file per HF class (plus its ForSequenceClassification head)
+    llama.py      LlamaForCausalLM: the reference spec, copy it to start a new one
+    mistral.py    MistralForCausalLM
+    qwen2.py      Qwen2ForCausalLM
+    qwen3.py      Qwen3ForCausalLM
+    olmo.py       OlmoForCausalLM
     gpt_neox.py   GPTNeoXForCausalLM
-    llama.py      LlamaForCausalLM    (DenseDecoderSpec)
-    mistral.py    MistralForCausalLM  (DenseDecoderSpec)
-    qwen2.py      Qwen2ForCausalLM    (DenseDecoderSpec)
-    qwen3.py      Qwen3ForCausalLM    (DenseDecoderSpec)
-    olmo.py       OlmoForCausalLM     (DenseDecoderSpec)
+    _layout.py    NeoX's own weight layout (QKV packing, gated MLP, ...) as Params
+    _common.py    small config-mapping helpers
 ```
 
 Conversion needs only `torch`, `transformers` and `pyyaml`. It doesn't import
@@ -46,49 +47,66 @@ the HF embedding size.
 
 ## How a spec works
 
-A spec says how one HF family's parameters correspond to NeoX's, on **whole
-tensors**. Tensor-parallel shards never appear in a spec. Each `Param` names
-the NeoX key, the HF key(s), how NeoX shards it (`Shard`) and a codec between
-the merged NeoX tensor and the HF tensor(s):
+A spec describes one HF class in five parts, all written out in its own
+file. Specs are standalone on purpose: a reader sees everything about a
+class in one place, and changing one class can't change another. The price
+is some repetition between files, and the tests make that repetition safe.
+
+1. **Which HF class:** `name` (the `--architecture` name), `hf_model_type`,
+   `hf_config_class`, `causal_lm_class`, `seq_cls_class`.
+2. **NeoX side:** `handled_args` lists the guarded NeoX args the spec reads,
+   and `validate()` rejects values the HF class can't hold.
+3. **HF side:** every field of the HF config class goes in
+   `hf_mapped_fields` (read on import, written on export) or
+   `hf_inert_fields` (can't change the weights or outputs, with the reason).
+4. **Config mapping:** `to_hf_config()` (export) and `from_hf_config()`
+   (import) set and read exactly the mapped fields.
+5. **Weights:** `param_map()` lists every weight, NeoX name next to HF name.
+
+Weights are mapped on **whole tensors**; tensor-parallel shards never appear
+in a spec. Each `Param` names the NeoX key, the HF key(s), how NeoX shards it
+(`Shard`) and a codec between the merged NeoX tensor and the HF tensor(s).
+The helpers in `archs/_layout.py` build the `Param`s for NeoX's own layout,
+so a spec only supplies HF names:
 
 ```python
-column("attention.query_key_value.weight",
-       ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"),
-       parts=(hidden, kv, kv))            # GQA: each rank holds [Q_r; K_r; V_r]
-row("attention.dense.weight", "self_attn.o_proj.weight")
-replicated("input_layernorm.scale", "input_layernorm.weight")
-zeros("self_attn.o_proj.bias", [hidden])  # HF has it, NeoX doesn't: export zeros
+layout.qkv(cfg, "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight")
+layout.attention_out("self_attn.o_proj.weight")
+layout.gated_mlp(cfg, up="mlp.up_proj.weight", gate="mlp.gate_proj.weight", down="mlp.down_proj.weight")
+layout.rmsnorm("input_layernorm", "input_layernorm.weight")
+zeros("self_attn.o_proj.bias", [hidden], reason)  # HF has it, NeoX doesn't: export zeros
 ```
 
-The core merges and splits shards from the `Shard` kind. With `parts` set, it
-handles NeoX's per-rank packing, which is what makes GQA and gated-MLP
-conversion awkward to write by hand. Because codecs work on merged tensors,
-an import (HF → NeoX) is the same table run in reverse.
+`layout.qkv` knows that NeoX packs Q, K and V per tensor-parallel rank, as
+[Q_r; K_r; V_r] with GQA and interleaved per head without it. `layout.gated_mlp`
+knows that NeoX's `linear1` holds [up; gate]. The core merges and splits the
+shards, and runs the same table in reverse for an import.
 
 ## Adding an architecture
 
-1. Create `archs/<family>.py` for **one** HF class, with an `@register`ed
-   spec, and import it in `archs/__init__.py`.
-   - If the class has Llama's layout (separate q/k/v/o projections, a gated
-     MLP), subclass `DenseDecoderSpec` and set its switches: `norm`,
-     `attention_bias` (`"flag"`, `"qkv"` or `"none"`), `mlp_bias`, `qk_norm`,
-     `sliding_window`, `has_head_dim`, `has_rope_scaling`. For example,
-     `mistral.py` is four switches, and `olmo.py` uses the hooks for its
-     `clip_qkv` field. Specs never subclass another model's spec, so changing
-     one class can't silently change another.
-   - Otherwise subclass `ArchSpec` (see `gpt_neox.py`).
-2. List in `handled_args` every guarded NeoX arg your spec reads. Reject
-   values the HF class can't hold in `validate()`. (`DenseDecoderSpec`
-   derives both from the switches.)
-3. Classify every field of the HF config class: `hf_mapped_fields` (read on
-   import, written on export), `hf_inert_fields` (can't change the weights or
-   the forward pass, with the reason) or `hf_aliases`. Tests fail until every
-   field is classified, and again whenever a transformers upgrade adds one.
-4. Add the class to `MODELS` and `RAW_SAMPLES` in
-   `tests/unit/test_hf_conversion.py`. The tests then round-trip models
-   (HF → NeoX → HF at TP 1 and 2, both layouts, exact weights and logits)
-   and configs (every mapped field set away from its default). If configs for
-   it live in `configs/`, add their folder to `CONFIG_FAMILIES` there.
+1. **Copy `archs/llama.py`** to `archs/<family>.py`, and add the module to
+   the import in `archs/__init__.py`. Rename the class and set the five
+   class-identity fields for the new HF class.
+2. **Run `pytest tests/unit/test_hf_conversion.py`.** The tests pick up every
+   registered spec and say what's missing, for example:
+   - `HeliumConfig has fields [...] that archs/helium.py doesn't classify`
+   - `archs/helium.py lists ['rope_scaling'], which HeliumConfig doesn't have`
+   - `Add a tiny HeliumConfig to MODELS in this file`
+   - `Add 'helium' to RAW_SAMPLES in this file`
+3. **Change what differs from Llama.** Compare the two HF modeling files and
+   go through each part above: norms, biases, extra weights (e.g. QK-norm),
+   config fields, and values NeoX can't represent. The module docstrings of
+   `mistral.py`, `qwen2.py`, `qwen3.py` and `olmo.py` list how each differs
+   from Llama, and they make good examples. A class whose layout isn't like
+   Llama's (fused QKV, ungated MLP, LayerNorm) can start from `gpt_neox.py`.
+4. **Add test data** in `tests/unit/test_hf_conversion.py`: a tiny model in
+   `MODELS` (it's then round-tripped HF → NeoX → HF at TP 1 and 2, in both
+   layouts, with exact weights and logits), a config in `RAW_SAMPLES` with
+   every mapped field away from its default, and optionally an HF value
+   NeoX can't represent in `BAD_HF_VALUES`. If configs for the model live
+   in `configs/`, add their folder to `CONFIG_FAMILIES`.
+5. **Optionally check against NeoX's own model code:** load an imported
+   checkpoint into NeoX and compare its logits with HF's on the same input.
 
 ## Which configs export to which class
 

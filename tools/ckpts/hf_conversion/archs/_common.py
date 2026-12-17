@@ -12,14 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Small helpers shared by several architecture specs."""
+"""Small config-mapping helpers that several specs use.
+
+Each spec still writes out its own config mapping; these only hold the bits
+that are easy to get wrong.
+"""
 
 from typing import Any, Dict, Optional
 
-from ..config import UnsupportedConfigError
+from ..config import NeoXConfig, UnsupportedConfigError
+
+# NeoX gated activation -> HF hidden_act. HF applies hidden_act to gate_proj
+# and multiplies by up_proj, which is NeoX's swiglu/geglu/reglu.
+GATED_ACTIVATIONS = {"swiglu": "silu", "geglu": "gelu", "reglu": "relu"}
 
 # RoPE scaling types NeoX implements (megatron/model/positional_embeddings.py)
 NEOX_ROPE_TYPES = ("linear", "llama3")
+
+
+def invert(mapping: Dict[str, str], value: str, what: str) -> str:
+    """The key of `mapping` whose value is `value`, e.g. HF "silu" -> NeoX "swiglu"."""
+    for k, v in mapping.items():
+        if v == value:
+            return k
+    raise UnsupportedConfigError(
+        f"{what} {value!r} has no NeoX equivalent (supported: {', '.join(mapping.values())})."
+    )
 
 
 def rope_scaling_from_hf(
@@ -39,35 +57,44 @@ def rope_scaling_from_hf(
     return dict(rope_scaling)
 
 
-def invert(mapping: Dict[str, str], value: str, what: str) -> str:
-    for k, v in mapping.items():
-        if v == value:
-            return k
-    raise UnsupportedConfigError(
-        f"{what} {value!r} has no NeoX equivalent (supported: {', '.join(mapping.values())})."
-    )
+def require_gated_mlp(cfg: NeoXConfig, target: str) -> None:
+    """Reject configs whose gated MLP NeoX can't even build consistently."""
+    linear1_out, linear2_in = cfg.mlp_sizes(gated=True)
+    if linear1_out != 2 * linear2_in:
+        raise UnsupportedConfigError(
+            f"This config builds a gated MLP of mismatched widths "
+            f"({linear1_out} vs 2 x {linear2_in}), which {target} can't hold."
+        )
 
 
-class QwenSlidingWindowOff:
-    """Qwen2/Qwen3 config fields for a sliding window NeoX can't express.
+def gated_mlp_neox_args(hf_intermediate_size: int) -> Dict[str, Any]:
+    """NeoX args that build a gated MLP whose branches are hf_intermediate_size wide.
 
-    Qwen windows only the layers from max_window_layers on, and only when
-    use_sliding_window is true. Import requires it to be false; export writes false.
+    NeoX takes 2/3 of intermediate_size for the pair of gated branches, so 3x
+    the HF width gives it back exactly; mlp_multiple_of 1 stops any rounding.
     """
+    return {"intermediate_size": 3 * hf_intermediate_size, "mlp_multiple_of": 1}
 
-    extra_hf_mapped = frozenset({"use_sliding_window"})
-    hf_inert_fields = {
-        "use_cache": "a generation switch",
-        "sliding_window": "only read when use_sliding_window is true",
-        "max_window_layers": "only read when use_sliding_window is true",
-    }
 
-    def extra_hf_config_args(self, cfg):
-        return {"use_sliding_window": False}
+def head_dim_neox_args(hf_config) -> Dict[str, Any]:
+    """{"head_dim": ...} if the HF head width isn't hidden_size / heads, else {}.
 
-    def check_hf_values(self, hf_config):
-        if hf_config.use_sliding_window:
-            raise UnsupportedConfigError(
-                "use_sliding_window=True: Qwen windows only the layers from "
-                "max_window_layers on, which NeoX's sliding_window_width can't express."
-            )
+    Writing head_dim only when needed keeps other configs valid on NeoX
+    versions without the head_dim arg (EleutherAI/gpt-neox#1436).
+    """
+    head_dim = hf_config.head_dim
+    if (
+        head_dim is None
+        or head_dim * hf_config.num_attention_heads == hf_config.hidden_size
+    ):
+        return {}
+    return {"head_dim": head_dim}
+
+
+def reject_decoupled_head_dim(cfg: NeoXConfig, target: str) -> None:
+    """For HF classes without a head_dim field: they always use hidden_size / heads."""
+    if cfg.decoupled_head_dim:
+        raise UnsupportedConfigError(
+            f"head_dim={cfg.head_dim} with {cfg.num_heads} heads doesn't match "
+            f"hidden_size={cfg.hidden_size}; {target} always uses hidden_size / heads."
+        )
