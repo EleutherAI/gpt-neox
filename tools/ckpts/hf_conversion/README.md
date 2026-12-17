@@ -5,18 +5,20 @@ using a shared core that handles checkpoints and tensor parallelism.
 
 ```
 hf_conversion/
-  config.py       NeoX config reader, and the guard against unsupported features
+  config.py       NeoX config reader, and the NeoX-side guard
+  hf_fields.py    the HF-side guard: every config.json field accounted for
   spec.py         Param / Shard / codecs, the ArchSpec base class, the registry
   checkpoint.py   NeoX checkpoint read/write (sequential and pipeline layouts), TP merge/split
   convert.py      export (NeoX -> HF) and import (HF -> NeoX) for any spec
   cli.py          command line (also: tools/ckpts/hf_convert.py)
   archs/          one file per HF class (plus its ForSequenceClassification head)
+    _dense_decoder.py  DenseDecoderSpec: base for Llama-layout classes
     gpt_neox.py   GPTNeoXForCausalLM
-    llama.py      LlamaForCausalLM
-    mistral.py    MistralForCausalLM  (subclasses the Llama spec)
-    qwen2.py      Qwen2ForCausalLM    (subclasses the Llama spec)
-    qwen3.py      Qwen3ForCausalLM    (subclasses the Llama spec)
-    olmo.py       OlmoForCausalLM     (subclasses the Llama spec)
+    llama.py      LlamaForCausalLM    (DenseDecoderSpec)
+    mistral.py    MistralForCausalLM  (DenseDecoderSpec)
+    qwen2.py      Qwen2ForCausalLM    (DenseDecoderSpec)
+    qwen3.py      Qwen3ForCausalLM    (DenseDecoderSpec)
+    olmo.py       OlmoForCausalLM     (DenseDecoderSpec)
 ```
 
 Conversion needs only `torch`, `transformers` and `pyyaml`. It doesn't import
@@ -66,19 +68,27 @@ an import (HF → NeoX) is the same table run in reverse.
 ## Adding an architecture
 
 1. Create `archs/<family>.py` for **one** HF class, with an `@register`ed
-   `ArchSpec` subclass, and import it in `archs/__init__.py`. If the class is
-   a variant of an existing one, subclass that spec. `LlamaSpec.param_map` is
-   assembled from small pieces (`layer_norm_params`, `attention_bias_params`,
-   `mlp_bias_params`, `extra_layer_params`, ...), so a variant overrides only
-   what differs: `qwen3.py` adds QK-norm weights, `olmo.py` removes the norm
-   weights, `qwen2.py` changes the attention biases.
+   spec, and import it in `archs/__init__.py`.
+   - If the class has Llama's layout (separate q/k/v/o projections, a gated
+     MLP), subclass `DenseDecoderSpec` and set its switches: `norm`,
+     `attention_bias` (`"flag"`, `"qkv"` or `"none"`), `mlp_bias`, `qk_norm`,
+     `sliding_window`, `has_head_dim`, `has_rope_scaling`. For example,
+     `mistral.py` is four switches, and `olmo.py` uses the hooks for its
+     `clip_qkv` field. Specs never subclass another model's spec, so changing
+     one class can't silently change another.
+   - Otherwise subclass `ArchSpec` (see `gpt_neox.py`).
 2. List in `handled_args` every guarded NeoX arg your spec reads. Reject
-   values the HF class can't hold in `validate()`.
-3. Implement `to_hf_config`, `from_hf_config` and `param_map`.
-4. Add the family to `MODELS` in `tests/unit/test_hf_conversion.py`. The
-   round-trip tests (HF → NeoX → HF at TP 1 and 2, both layouts, exact
-   weights and logits) then cover it. If configs for it live in `configs/`,
-   add their folder to `CONFIG_FAMILIES` there.
+   values the HF class can't hold in `validate()`. (`DenseDecoderSpec`
+   derives both from the switches.)
+3. Classify every field of the HF config class: `hf_mapped_fields` (read on
+   import, written on export), `hf_inert_fields` (can't change the weights or
+   the forward pass, with the reason) or `hf_aliases`. Tests fail until every
+   field is classified, and again whenever a transformers upgrade adds one.
+4. Add the class to `MODELS` and `RAW_SAMPLES` in
+   `tests/unit/test_hf_conversion.py`. The tests then round-trip models
+   (HF → NeoX → HF at TP 1 and 2, both layouts, exact weights and logits)
+   and configs (every mapped field set away from its default). If configs for
+   it live in `configs/`, add their folder to `CONFIG_FAMILIES` there.
 
 ## Which configs export to which class
 
@@ -109,22 +119,39 @@ No spec yet:
   them. Its top-k router doesn't renormalize the chosen experts' weights
   (Qwen3-MoE does), and it has no gated shared expert (Qwen2-MoE has one).
 
-## The guard: unsupported features fail loudly
+## The guards: unsupported features fail loudly
 
-Exporting to a class that can't represent a feature used to produce a model
-that loaded fine but gave wrong outputs. For example, the old Llama export
-dropped MLP biases when `use_bias_in_mlp` was left at NeoX's default.
-`config.py` therefore assumes every field of `NeoXArgsModel` changes the
-forward pass. The exceptions are fields it lists as not affecting the math,
-as depending on another arg, or as handled by the core for every
-architecture. Any remaining arg must be in the spec's `handled_args` or be at
-its default.
+A converter that drops a setting it doesn't understand produces a model that
+loads fine but computes something else. The old Llama export dropped MLP
+biases, for example. These converters check both sides instead.
 
-As a result, **a new NeoX model arg blocks every export as soon as it's
-added**, until a spec handles it or `config.py` classifies it. A second check
-covers the weights themselves. Export fails if the checkpoint holds a weight
-the spec doesn't map, or if the HF class expects one the spec didn't fill.
-Import fails if the HF model has a weight the spec doesn't map.
+**NeoX side (`config.py`).** Every field of `NeoXArgsModel` is assumed to
+change the forward pass, unless `config.py` lists it as not affecting the
+math, as depending on another arg, or as handled by the core for every
+architecture. Any remaining arg must be in the spec's `handled_args` or be
+at its default. So **a new NeoX model arg blocks every export as soon as
+it's added**, until a spec handles it or `config.py` classifies it.
+
+**HF side (`hf_fields.py`).** Import checks the raw `config.json`. It doesn't
+check the config object, because HF constructors can overwrite fields:
+`GPTNeoXConfig` sets `rope_theta` from `rotary_emb_base`. Import fails if
+`config.json`:
+- sets a field the installed HF config class doesn't define, for instance
+  one written by a newer transformers (per-layer `layer_types` sliding
+  windows) or a conversion tool (SmolLM2's `rope_interleaved`). After
+  checking such a field doesn't change the model, accept it with
+  `--ignore-hf-fields NAME ...`;
+- sets a structural generic field (`pruned_heads`, cross-attention,
+  encoder-decoder);
+- has an alias that disagrees with the field the class computes with;
+- has a value NeoX can't represent (an unsupported activation, RoPE scaling
+  type or sliding-window scheme, OLMo's `clip_qkv`, a decoupled `head_dim`);
+- has a `vocab_size` that doesn't match its embedding, or more than one
+  label on a reward head.
+
+**Weights.** Export fails if the checkpoint holds a weight the spec doesn't
+map, or if the HF class expects one the spec didn't fill. Import fails if
+the HF model has a weight the spec doesn't map.
 
 ## Status and plan
 

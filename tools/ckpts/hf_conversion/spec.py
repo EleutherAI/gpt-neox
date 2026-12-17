@@ -205,11 +205,13 @@ class ParamMap:
 
 
 class ArchSpec:
-    """Base class for one HF model family. Subclass it in archs/<family>.py.
+    """Base class for one HF model class. Subclass it in archs/<family>.py.
 
-    A spec implements four things:
+    A spec implements:
       - handled_args: the guarded NeoX args it reads (see config.py);
       - validate(): rejects values of those args the HF class can't represent;
+      - hf_mapped_fields / hf_inert_fields / hf_aliases: how it treats every
+        field of its HF config class (see hf_fields.py);
       - to_hf_config() / from_hf_config(): config mapping both ways;
       - param_map(): the parameters, for the shared converter.
     """
@@ -221,6 +223,29 @@ class ArchSpec:
     seq_cls_class: Optional[str] = None  # e.g. "LlamaForSequenceClassification"
     handled_args: FrozenSet[str] = frozenset()
     attention_types: FrozenSet[str] = frozenset({"global", "flash"})
+
+    # Every field of hf_config_class beyond PretrainedConfig's must be in one of
+    # these (tests check it, and import refuses a spec that misses one).
+    # Fields from_hf_config reads and to_hf_config writes:
+    hf_mapped_fields: FrozenSet[str] = frozenset()
+    # Fields that can't change the weights or the forward pass, with the reason:
+    hf_inert_fields: Dict[str, str] = {"use_cache": "a generation switch"}
+    # Fields the config class overwrites from another field (alias -> field);
+    # import requires config.json to agree.
+    hf_aliases: Dict[str, str] = {}
+
+    # Mapped by common_hf_config_args / common_neox_args, for every class
+    COMMON_HF_MAPPED = frozenset(
+        {
+            "vocab_size",  # checked against the embedding on import
+            "hidden_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "max_position_embeddings",
+            "initializer_range",
+            "attention_dropout",
+        }
+    )
 
     @property
     def hf_architectures(self) -> List[str]:
@@ -251,6 +276,12 @@ class ArchSpec:
     def validate(self, cfg: NeoXConfig) -> None:
         pass
 
+    def check_hf_config(self, raw: Dict[str, Any], ignore: Sequence[str] = ()) -> None:
+        """Raise UnsupportedConfigError unless every field of config.json is accounted for."""
+        from .hf_fields import check_hf_config
+
+        check_hf_config(self, raw, ignore)
+
     def to_hf_config(self, cfg: NeoXConfig, vocab_size: int, head: Head):
         raise NotImplementedError
 
@@ -272,6 +303,7 @@ class ArchSpec:
             or cfg.get("seq_length"),
             "initializer_range": cfg.get("init_method_std"),
             "tie_word_embeddings": not cfg.get("no_weight_tying"),
+            "attention_dropout": cfg.get("attention_dropout"),
             "use_cache": True,
         }
 
@@ -292,6 +324,7 @@ class ArchSpec:
             "max_position_embeddings": hf_config.max_position_embeddings,
             "no_weight_tying": not hf_config.tie_word_embeddings,
             "init_method_std": hf_config.initializer_range,
+            "attention_dropout": hf_config.attention_dropout,
         }
 
 

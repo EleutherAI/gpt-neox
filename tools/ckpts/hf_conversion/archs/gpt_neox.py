@@ -41,6 +41,27 @@ class GPTNeoXSpec(ArchSpec):
     hf_config_class = GPTNeoXConfig
     causal_lm_class = "GPTNeoXForCausalLM"
     seq_cls_class = "GPTNeoXForSequenceClassification"
+    hf_mapped_fields = ArchSpec.COMMON_HF_MAPPED | {
+        "intermediate_size",
+        "hidden_act",
+        "hidden_dropout",
+        "rotary_pct",
+        "rotary_emb_base",
+        "rope_scaling",
+        "use_parallel_residual",
+        "layer_norm_eps",
+        "attention_bias",
+    }
+    hf_inert_fields = {
+        "use_cache": "a generation switch",
+        "classifier_dropout": "dropout in the token-classification head only",
+    }
+    # GPTNeoXConfig sets these from rotary_pct / rotary_emb_base and the model
+    # computes with them; a config.json must not disagree.
+    hf_aliases = {
+        "partial_rotary_factor": "rotary_pct",
+        "rope_theta": "rotary_emb_base",
+    }
     handled_args = frozenset(
         {
             "norm",
@@ -83,6 +104,7 @@ class GPTNeoXSpec(ArchSpec):
             use_parallel_residual=bool(cfg.get("gpt_j_residual")),
             layer_norm_eps=cfg.get("layernorm_epsilon"),
             attention_bias=cfg.attention_bias != "none",
+            hidden_dropout=cfg.get("hidden_dropout"),
         )
         if head == Head.SEQ_CLS:
             hf_config.num_labels = 1
@@ -104,6 +126,7 @@ class GPTNeoXSpec(ArchSpec):
             "gpt_j_residual": hf_config.use_parallel_residual,
             "use_bias_in_attn_linear": "all" if hf_config.attention_bias else "none",
             "use_bias_in_mlp": True,
+            "hidden_dropout": hf_config.hidden_dropout,
         }
 
     def param_map(self, cfg: NeoXConfig, head: Head) -> ParamMap:

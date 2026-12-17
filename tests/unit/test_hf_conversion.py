@@ -677,3 +677,245 @@ def test_olmo_pipeline_checkpoint_has_files_for_weightless_norms(tmp_path):
         )
         == {}
     )
+
+
+# The HF-side guard: every config.json field is accounted for
+
+from tools.ckpts.hf_conversion import hf_fields  # noqa: E402
+
+SPEC_NAMES = ["neox", "llama", "mistral", "qwen2", "qwen3", "olmo"]
+
+
+@pytest.mark.parametrize("name", SPEC_NAMES)
+def test_every_hf_config_field_is_classified(name):
+    spec = get_spec(name)
+    own = hf_fields.own_fields(spec.hf_config_class)
+    declared = spec.hf_mapped_fields | set(spec.hf_inert_fields) | set(spec.hf_aliases)
+    assert own - declared == set(), "unclassified fields"
+    # and nothing declared that the class doesn't have
+    assert declared - own - hf_fields.GENERIC_MAPPED == set(), "fields the class lacks"
+    assert not (
+        spec.hf_mapped_fields & set(spec.hf_inert_fields)
+    ), "both mapped and inert"
+
+
+class Tracking:
+    """Wraps an HF config and records which attributes are read."""
+
+    def __init__(self, cfg):
+        object.__setattr__(self, "_cfg", cfg)
+        object.__setattr__(self, "read", set())
+
+    def __getattr__(self, key):
+        self.read.add(key)
+        return getattr(self._cfg, key)
+
+
+# One HF config per spec, with every mapped field away from its class default
+# where NeoX can represent that.
+NON_DEFAULT = dict(
+    vocab_size=96,
+    hidden_size=32,
+    num_hidden_layers=3,
+    num_attention_heads=4,
+    max_position_embeddings=64,
+    initializer_range=0.01,
+    attention_dropout=0.1,
+    intermediate_size=40,
+)
+LLAMA_STYLE = dict(
+    num_key_value_heads=2,
+    rope_theta=500000.0,
+    hidden_act="gelu",
+)
+RAW_SAMPLES = {
+    "neox": (
+        transformers.GPTNeoXConfig,
+        dict(
+            hidden_act="relu",
+            hidden_dropout=0.2,
+            rotary_pct=0.5,
+            rotary_emb_base=20000,
+            rope_scaling={"rope_type": "linear", "factor": 2.0},
+            use_parallel_residual=False,
+            layer_norm_eps=1e-6,
+            attention_bias=False,
+        ),
+    ),
+    "llama": (
+        transformers.LlamaConfig,
+        dict(
+            **LLAMA_STYLE,
+            head_dim=8,
+            rms_norm_eps=1e-5,
+            rope_scaling={"rope_type": "linear", "factor": 2.0},
+            attention_bias=True,
+            mlp_bias=True,
+        ),
+    ),
+    "mistral": (
+        transformers.MistralConfig,
+        dict(**LLAMA_STYLE, head_dim=8, rms_norm_eps=1e-5, sliding_window=16),
+    ),
+    "qwen2": (
+        transformers.Qwen2Config,
+        dict(
+            **LLAMA_STYLE,
+            rms_norm_eps=1e-5,
+            rope_scaling={"rope_type": "linear", "factor": 2.0},
+        ),
+    ),
+    "qwen3": (
+        transformers.Qwen3Config,
+        dict(
+            **LLAMA_STYLE,
+            head_dim=8,
+            rms_norm_eps=1e-5,
+            rope_scaling={"rope_type": "linear", "factor": 2.0},
+            attention_bias=True,
+        ),
+    ),
+    "olmo": (
+        transformers.OlmoConfig,
+        dict(
+            **LLAMA_STYLE,
+            rope_scaling={"type": "linear", "factor": 2.0},
+            attention_bias=True,
+        ),
+    ),
+}
+# Mapped fields that only have one value NeoX can represent
+ONLY_DEFAULT = {"use_sliding_window", "clip_qkv"}
+
+
+def sample_hf_config(name):
+    config_class, extra = RAW_SAMPLES[name]
+    tie_default = hf_fields.class_defaults(config_class)["tie_word_embeddings"]
+    return config_class(
+        **{**NON_DEFAULT, "tie_word_embeddings": not tie_default, **extra}
+    )
+
+
+@pytest.mark.parametrize("name", SPEC_NAMES)
+def test_import_reads_exactly_the_mapped_fields(name):
+    spec = get_spec(name)
+    tracked = Tracking(sample_hf_config(name))
+    spec.from_hf_config(tracked)
+    own = hf_fields.own_fields(spec.hf_config_class) | hf_fields.GENERIC_MAPPED
+    # vocab_size is checked against the embedding instead (hf_to_neox_modules)
+    expected = (spec.hf_mapped_fields | hf_fields.GENERIC_MAPPED) - {"vocab_size"}
+    assert tracked.read & own == expected
+
+
+@pytest.mark.parametrize("name", SPEC_NAMES)
+def test_every_mapped_field_survives_a_config_round_trip(name):
+    spec = get_spec(name)
+    hf = sample_hf_config(name)
+    defaults = hf_fields.class_defaults(spec.hf_config_class)
+    mapped = spec.hf_mapped_fields | hf_fields.GENERIC_MAPPED
+    for field in mapped - ONLY_DEFAULT:
+        assert (
+            getattr(hf, field) != defaults[field]
+        ), f"sample leaves {field} at its default"
+    neox_args = config_module.to_neox_types(spec.from_hf_config(hf))
+    back = spec.to_hf_config(
+        NeoXConfig(neox_args), hf.vocab_size, spec_module.Head.CAUSAL_LM
+    )
+    for field in mapped:
+        assert getattr(back, field) == getattr(hf, field), field
+
+
+def raw_of(name, **changes):
+    raw = sample_hf_config(name).to_dict()
+    raw.update(changes)
+    return raw
+
+
+def test_import_rejects_fields_the_hf_class_does_not_define():
+    spec = get_spec("qwen2")
+    # e.g. per-layer sliding windows, written by a newer transformers
+    raw = raw_of("qwen2", layer_types=["sliding_attention", "full_attention"])
+    with pytest.raises(UnsupportedConfigError, match="--ignore-hf-fields layer_types"):
+        spec.check_hf_config(raw)
+    spec.check_hf_config(raw, ignore=["layer_types"])
+
+
+def test_import_rejects_an_alias_that_disagrees():
+    spec = get_spec("neox")
+    # a newer GPTNeoXConfig saves rope_theta; 4.51.3 would overwrite it with 10000
+    raw = raw_of("neox", rope_theta=500000)
+    del raw["rotary_emb_base"]
+    with pytest.raises(UnsupportedConfigError, match="rope_theta"):
+        spec.check_hf_config(raw)
+    spec.check_hf_config(raw_of("neox", rope_theta=20000))  # agrees: fine
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pruned_heads": {"0": [1]}},
+        {"is_encoder_decoder": True},
+        {"add_cross_attention": True},
+    ],
+)
+def test_import_rejects_structural_generic_fields(change):
+    with pytest.raises(UnsupportedConfigError, match=next(iter(change))):
+        get_spec("llama").check_hf_config(raw_of("llama", **change))
+
+
+def test_import_rejects_another_model_type():
+    with pytest.raises(UnsupportedConfigError, match="model_type 'mistral'"):
+        get_spec("llama").check_hf_config(raw_of("mistral"))
+
+
+@pytest.mark.parametrize("name", SPEC_NAMES)
+def test_import_rejects_hf_values_neox_cannot_represent(name):
+    from tools.ckpts.hf_conversion import hf_to_neox_modules
+
+    bad = {
+        "neox": dict(hidden_act="gelu_new"),
+        "llama": dict(rope_scaling={"rope_type": "dynamic", "factor": 2.0}),
+        "mistral": dict(hidden_act="tanh"),
+        "qwen2": dict(use_sliding_window=True),
+        "qwen3": dict(use_sliding_window=True),
+        "olmo": dict(clip_qkv=8.0),
+    }[name]
+    model = make_hf_model(
+        next(m for m, (c, _) in MODELS.items() if c is get_spec(name).hf_config_class)
+    )
+    for key, value in bad.items():
+        setattr(model.config, key, value)
+    with pytest.raises(UnsupportedConfigError):
+        hf_to_neox_modules(model.config, model.state_dict(), get_spec(name))
+
+
+def test_import_rejects_vocab_size_that_disagrees_with_the_embedding():
+    from tools.ckpts.hf_conversion import hf_to_neox_modules
+
+    model = make_hf_model("llama-mha")
+    model.config.vocab_size = 70
+    with pytest.raises(UnsupportedConfigError, match="vocab_size=70"):
+        hf_to_neox_modules(model.config, model.state_dict(), get_spec("llama"))
+
+
+def test_import_from_disk_checks_the_raw_config_json(tmp_path):
+    import json
+
+    model = make_hf_model("llama-mha")
+    model.save_pretrained(tmp_path / "src")
+    path = tmp_path / "src" / "config.json"
+    raw = json.loads(path.read_text())
+    raw.update(
+        is_llama_config=True, rope_interleaved=False
+    )  # as in SmolLM2's config.json
+    path.write_text(json.dumps(raw))
+    with pytest.raises(UnsupportedConfigError, match="is_llama_config"):
+        import_from_hf(
+            str(tmp_path / "src"), str(tmp_path / "neox"), save_tokenizer=False
+        )
+    import_from_hf(
+        str(tmp_path / "src"),
+        str(tmp_path / "neox"),
+        save_tokenizer=False,
+        ignore_hf_fields=["is_llama_config", "rope_interleaved"],
+    )

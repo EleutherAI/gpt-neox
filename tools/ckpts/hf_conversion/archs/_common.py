@@ -46,3 +46,28 @@ def invert(mapping: Dict[str, str], value: str, what: str) -> str:
     raise UnsupportedConfigError(
         f"{what} {value!r} has no NeoX equivalent (supported: {', '.join(mapping.values())})."
     )
+
+
+class QwenSlidingWindowOff:
+    """Qwen2/Qwen3 config fields for a sliding window NeoX can't express.
+
+    Qwen windows only the layers from max_window_layers on, and only when
+    use_sliding_window is true. Import requires it to be false; export writes false.
+    """
+
+    extra_hf_mapped = frozenset({"use_sliding_window"})
+    hf_inert_fields = {
+        "use_cache": "a generation switch",
+        "sliding_window": "only read when use_sliding_window is true",
+        "max_window_layers": "only read when use_sliding_window is true",
+    }
+
+    def extra_hf_config_args(self, cfg):
+        return {"use_sliding_window": False}
+
+    def check_hf_values(self, hf_config):
+        if hf_config.use_sliding_window:
+            raise UnsupportedConfigError(
+                "use_sliding_window=True: Qwen windows only the layers from "
+                "max_window_layers on, which NeoX's sliding_window_width can't express."
+            )

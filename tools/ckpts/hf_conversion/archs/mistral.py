@@ -12,41 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MistralForCausalLM <-> NeoX: Llama's layout with a sliding window and no biases."""
+"""MistralForCausalLM <-> NeoX: a dense decoder with an every-layer sliding window and no biases."""
 
 from transformers import MistralConfig
 
-from ..config import NeoXConfig, require
 from ..spec import register
-from .llama import LlamaSpec
+from ._dense_decoder import DenseDecoderSpec
 
 
 @register
-class MistralSpec(LlamaSpec):
+class MistralSpec(DenseDecoderSpec):
     name = "mistral"
     hf_model_type = "mistral"
     hf_config_class = MistralConfig
     causal_lm_class = "MistralForCausalLM"
     seq_cls_class = "MistralForSequenceClassification"
-    handled_args = LlamaSpec.handled_args | {"sliding_window_width"}
-
-    def validate(self, cfg: NeoXConfig) -> None:
-        super().validate(cfg)
-        # MistralConfig has no attention_bias or mlp_bias. (use_bias_in_attn_linear
-        # accepts booleans too; require() normalizes them.)
-        require(cfg, "use_bias_in_attn_linear", ["none"], self.causal_lm_class)
-        require(cfg, "use_bias_in_mlp", [False], self.causal_lm_class)
-
-    def hf_config_args(self, cfg, vocab_size):
-        args = super().hf_config_args(cfg, vocab_size)
-        del args["attention_bias"], args["mlp_bias"]
-        # HF's window counts the current token; NeoX's width doesn't.
-        width = cfg.get("sliding_window_width")
-        args["sliding_window"] = width + 1 if width is not None else None
-        return args
-
-    def from_hf_config(self, hf_config):
-        args = super().from_hf_config(hf_config)
-        window = hf_config.sliding_window
-        args["sliding_window_width"] = window - 1 if window is not None else None
-        return args
+    attention_bias = "none"
+    mlp_bias = "none"
+    sliding_window = True
+    has_rope_scaling = (
+        False  # MistralConfig has no rope_scaling field in transformers 4.51
+    )

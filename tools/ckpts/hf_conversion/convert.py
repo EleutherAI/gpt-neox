@@ -22,7 +22,7 @@ the spec doesn't map.
 
 import math
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 import transformers
@@ -222,8 +222,21 @@ def hf_to_neox_modules(
     spec: ArchSpec,
     tp: int = 1,
     head: Head = Head.CAUSAL_LM,
+    raw_config: Optional[Dict[str, Any]] = None,
+    ignore_hf_fields: Sequence[str] = (),
 ) -> Tuple[Dict[str, Any], Dict[int, ckpt.Module]]:
-    """Convert an HF config and state dict into NeoX args and per-rank modules."""
+    """Convert an HF config and state dict into NeoX args and per-rank modules.
+
+    raw_config is config.json as a dict; pass it when you have it, since the
+    config object may already have overwritten fields (see hf_fields.py).
+    """
+    spec.check_hf_config(
+        raw_config if raw_config is not None else hf_config.to_dict(), ignore_hf_fields
+    )
+    if head == Head.SEQ_CLS and hf_config.num_labels != 1:
+        raise UnsupportedConfigError(
+            f"num_labels={hf_config.num_labels}: NeoX's reward head has one output."
+        )
     neox_args = spec.from_hf_config(hf_config)
     if head == Head.SEQ_CLS:
         # NeoX's reward head replaces the output layer, so it can't be tied
@@ -234,7 +247,13 @@ def hf_to_neox_modules(
 
     pmap = spec.param_map(cfg, head)
     embed_key = pmap.embedding[0].hf[0]
-    padded, vocab_args = padded_vocab_args(hf_state[embed_key].shape[0], tp)
+    embed_rows = hf_state[embed_key].shape[0]
+    if hf_config.vocab_size != embed_rows:
+        raise UnsupportedConfigError(
+            f"config.json says vocab_size={hf_config.vocab_size}, but the embedding "
+            f"has {embed_rows} rows."
+        )
+    padded, vocab_args = padded_vocab_args(embed_rows, tp)
     neox_args.update(vocab_args)
     neox_args["model_parallel_size"] = tp
     hf_state = _pad_vocab(dict(hf_state), pmap, padded)
@@ -300,14 +319,19 @@ def import_from_hf(
     architecture: Optional[str] = None,
     dtype: Optional[torch.dtype] = None,
     save_tokenizer: bool = True,
+    ignore_hf_fields: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Convert an HF model into a NeoX checkpoint plus a model config.
 
     Writes <out_dir>/global_step0/, <out_dir>/latest and
     <out_dir>/neox_config.yml. Returns the NeoX args written to the YAML.
+    ignore_hf_fields lists config.json fields to accept even though the HF
+    config class doesn't define them (check what they do first).
     """
+    raw_config = transformers.PretrainedConfig.get_config_dict(model_name_or_path)[0]
     hf_config = transformers.AutoConfig.from_pretrained(model_name_or_path)
     spec = get_spec(architecture) if architecture else spec_for_hf_config(hf_config)
+    spec.check_hf_config(raw_config, ignore_hf_fields)  # before loading any weights
     head = (
         Head.SEQ_CLS
         if spec.seq_cls_class and spec.seq_cls_class in (hf_config.architectures or [])
@@ -316,7 +340,9 @@ def import_from_hf(
     model_class = getattr(transformers, spec.hf_class_name(head))
     model = model_class.from_pretrained(model_name_or_path, torch_dtype=dtype or "auto")
     hf_state = model.state_dict()
-    neox_args, modules = hf_to_neox_modules(model.config, hf_state, spec, tp, head)
+    neox_args, modules = hf_to_neox_modules(
+        model.config, hf_state, spec, tp, head, raw_config, ignore_hf_fields
+    )
     del model, hf_state
 
     write_checkpoint_dtype = next(iter(modules[ckpt.EMBEDDING][0].values())).dtype

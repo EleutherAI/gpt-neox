@@ -119,6 +119,7 @@ def cmd_import(args) -> None:
         architecture=args.architecture,
         dtype=dtype,
         save_tokenizer=not args.no_save_tokenizer,
+        ignore_hf_fields=args.ignore_hf_fields,
     )
     print(
         f"Wrote a {neox_args['num_layers']}-layer NeoX checkpoint (tp={args.tp}, {args.layout}) "
@@ -177,6 +178,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     imp.add_argument("--precision", default="auto", choices=["auto", *DTYPES])
     imp.add_argument("--no_save_tokenizer", action="store_true")
+    imp.add_argument(
+        "--ignore-hf-fields",
+        dest="ignore_hf_fields",
+        nargs="+",
+        default=[],
+        help="config.json fields to accept although the HF config class doesn't "
+        "define them; check first that they don't change the model",
+    )
     imp.set_defaults(func=cmd_import)
 
     lst = sub.add_parser("list", help="List supported architectures")
