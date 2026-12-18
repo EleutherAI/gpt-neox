@@ -31,6 +31,7 @@ def calculate_loss(
     sum_exp_logits: torch.Tensor,
     logits_max: torch.Tensor,
     compute_z_loss: bool,
+    gpt_j_z_loss: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Per-token CE, raw Z-loss, and its derivative with respect to log Z."""
     log_sum_exp = sum_exp_logits.log()
@@ -38,8 +39,10 @@ def calculate_loss(
     if not compute_z_loss:
         return loss, None, None
 
-    # The target logit is max-shifted for CE. Z-loss needs the original log Z.
-    log_z = log_sum_exp + logits_max
+    # Standard Z-loss restores the original log Z. GPT-J instead penalizes
+    # log Z - global_max, treating global_max as stop-gradient (as in its
+    # sharded projection). Both therefore reuse the same softmax in backward.
+    log_z = log_sum_exp if gpt_j_z_loss else log_sum_exp + logits_max
     return loss, log_z.square(), 2.0 * log_z
 
 
@@ -75,7 +78,7 @@ def calculate_gradients(
 
 class _VocabParallelCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, vocab_parallel_logits, target, compute_z_loss):
+    def forward(ctx, vocab_parallel_logits, target, compute_z_loss, gpt_j_z_loss):
         ctx.logits_dtype = vocab_parallel_logits.dtype
         if compute_z_loss and ctx.logits_dtype in (torch.float16, torch.bfloat16):
             # The joint loss shares the FP32 normalization required by Z-loss.
@@ -135,7 +138,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         )
 
         loss, penalty, z_loss_grad = calculate_loss(
-            predicted_logits, sum_exp_logits, logits_max, compute_z_loss
+            predicted_logits, sum_exp_logits, logits_max, compute_z_loss, gpt_j_z_loss
         )
 
         exp_logits.div_(sum_exp_logits.unsqueeze(dim=-1))
@@ -155,12 +158,18 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
             z_loss_grad,
             grad_penalty,
         )
-        return grad_input, None, None
+        return grad_input, None, None, None
 
 
-def vocab_parallel_cross_entropy(vocab_parallel_logits, target, compute_z_loss=False):
-    """Per-token cross entropy, and with compute_z_loss also the raw Z-loss (log Z)^2."""
+def vocab_parallel_cross_entropy(
+    vocab_parallel_logits, target, compute_z_loss=False, gpt_j_z_loss=False
+):
+    """Per-token CE and, if requested, raw Z-loss.
+
+    With gpt_j_z_loss, use (log Z - stop_gradient(max logit))^2 instead of
+    (log Z)^2.
+    """
     loss, penalty = _VocabParallelCrossEntropy.apply(
-        vocab_parallel_logits, target, compute_z_loss
+        vocab_parallel_logits, target, compute_z_loss, gpt_j_z_loss
     )
     return (loss, penalty) if compute_z_loss else loss
