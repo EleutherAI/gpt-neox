@@ -1499,6 +1499,11 @@ class NeoXArgs(*BASE_CLASSES):
                 "none",
             ), f"te_mha does not support pos_emb {self.pos_emb}"
 
+        if self.z_loss_type != "log_z":
+            assert (
+                self.train_impl == "normal"
+            ), f"z_loss_type {self.z_loss_type} requires train_impl normal"
+
         if self.inter_document_attention_masking:
             assert (
                 self.dataset_impl == "gpt2" and self.train_impl == "normal"

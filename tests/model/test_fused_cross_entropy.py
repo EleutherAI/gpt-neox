@@ -20,6 +20,7 @@ import torch
 
 from megatron import mpu
 from megatron.model.gpt2_model import cross_entropy
+from tests.model.test_z_loss import _reference_penalty
 
 
 pytestmark = pytest.mark.cpu
@@ -33,9 +34,9 @@ def test_cross_entropy_routes_to_fused_implementation(monkeypatch):
     calls = []
 
     def fused_vocab_parallel_cross_entropy(
-        logits, targets, group, compute_z_loss, gpt_j_z_loss
+        logits, targets, group, compute_z_loss, z_loss_type
     ):
-        calls.append((logits, targets, group, compute_z_loss, gpt_j_z_loss))
+        calls.append((logits, targets, group, compute_z_loss, z_loss_type))
         return torch.full_like(targets, 2.0, dtype=output.dtype)
 
     monkeypatch.setitem(
@@ -50,12 +51,12 @@ def test_cross_entropy_routes_to_fused_implementation(monkeypatch):
     loss = cross_entropy(output, (labels, loss_mask), _fused=True)
 
     assert loss.item() == 2.0
-    assert calls == [(output, labels, tp_group, False, False)]
+    assert calls == [(output, labels, tp_group, False, "log_z")]
 
 
-@pytest.mark.parametrize("gpt_j_z_loss", [False, True])
-def test_fused_cross_entropy_matches_reference_and_uses_two_collectives(
-    monkeypatch, gpt_j_z_loss
+@pytest.mark.parametrize("z_loss_type", [None, "log_z", "gpt_j", "max_z"])
+def test_fused_cross_entropy_matches_reference_and_collectives(
+    monkeypatch, z_loss_type
 ):
     from megatron.fused_kernels.fused_cross_entropy import (
         fused_vocab_parallel_cross_entropy,
@@ -78,8 +79,8 @@ def test_fused_cross_entropy_matches_reference_and_uses_two_collectives(
         fused_logits,
         targets,
         tp_group,
-        compute_z_loss=gpt_j_z_loss,
-        gpt_j_z_loss=gpt_j_z_loss,
+        compute_z_loss=z_loss_type is not None,
+        z_loss_type=z_loss_type or "log_z",
     )
     reference_loss = torch.nn.functional.cross_entropy(
         reference_logits.view(-1, reference_logits.size(-1)),
@@ -87,12 +88,9 @@ def test_fused_cross_entropy_matches_reference_and_uses_two_collectives(
         reduction="none",
     ).view_as(targets)
 
-    if gpt_j_z_loss:
+    if z_loss_type is not None:
         fused_loss, fused_penalty = fused_loss
-        shifted = reference_logits - reference_logits.detach().amax(
-            dim=-1, keepdim=True
-        )
-        reference_penalty = shifted.logsumexp(dim=-1).square()
+        reference_penalty = _reference_penalty(reference_logits, z_loss_type)
         torch.testing.assert_close(fused_penalty, reference_penalty)
         fused_loss = fused_loss + 1e-4 * fused_penalty
         reference_loss = reference_loss + 1e-4 * reference_penalty
@@ -102,8 +100,11 @@ def test_fused_cross_entropy_matches_reference_and_uses_two_collectives(
     reference_loss.sum().backward()
     torch.testing.assert_close(fused_logits.grad, reference_logits.grad)
 
+    # max_z also finds the shard holding each token's first maximal logit.
+    max_z_ops = [(targets.numel(), torch.distributed.ReduceOp.MIN, tp_group)]
     assert collective_ops == [
         (targets.numel(), torch.distributed.ReduceOp.MAX, tp_group),
+        *(max_z_ops if z_loss_type == "max_z" else []),
         (2 * targets.numel(), torch.distributed.ReduceOp.SUM, tp_group),
     ]
 

@@ -22,8 +22,19 @@ from tests.unit.test_qk_layernorm import _spawn_two_ranks, _tp_rank
 pytestmark = pytest.mark.cpu
 
 
+def _reference_penalty(reference, z_loss_type):
+    if z_loss_type == "gpt_j":
+        # GPT-J's sharded projection stops gradients through the global maximum.
+        shifted = reference - reference.detach().amax(dim=-1, keepdim=True)
+        return shifted.logsumexp(dim=-1).square()
+    if z_loss_type == "max_z":
+        # torch.max sends the gradient to the first maximal logit.
+        return reference.max(dim=-1).values.square()
+    return reference.logsumexp(dim=-1).square()
+
+
 def _check_sharded_lm_loss(
-    rank, world_size, device, dtype, fused, coefficient, fp16, gpt_j_z_loss
+    rank, world_size, device, dtype, fused, coefficient, fp16, z_loss_type
 ):
     # Targets and token maxima lie on different shards. Large offsets exercise
     # logsumexp stability, and the largest offset belongs to a masked token.
@@ -46,12 +57,7 @@ def _check_sharded_lm_loss(
     # Keep the reference logsumexp gradient accurate at large offsets.
     reference = logits.detach().double().requires_grad_()
     token_losses = F.cross_entropy(reference.transpose(1, 2), labels, reduction="none")
-    if gpt_j_z_loss:
-        # GPT-J's sharded projection stops gradients through the global maximum.
-        shifted = reference - reference.detach().amax(dim=-1, keepdim=True)
-        penalty = shifted.logsumexp(dim=-1).square()
-    else:
-        penalty = reference.logsumexp(dim=-1).square()
+    penalty = _reference_penalty(reference, z_loss_type)
     expected = ((token_losses + coefficient * penalty) * mask).sum() / mask.sum()
     expected.backward()
 
@@ -64,7 +70,7 @@ def _check_sharded_lm_loss(
         _fused=fused,
         z_loss=coefficient,
         metrics=metrics,
-        gpt_j_z_loss=gpt_j_z_loss,
+        z_loss_type=z_loss_type,
     )
     loss.backward()
 
@@ -88,14 +94,50 @@ def _check_sharded_lm_loss(
         )
 
 
+def _check_max_z_ties(rank, world_size, device, fused):
+    # Maxima tie across shards, within a shard, and both: the gradient goes to
+    # the first maximal logit.
+    logits = torch.tensor(
+        [[[1, 5, 2, 0, 5, 3], [0, 1, 2, 7, 7, 3], [4, 4, 1, 0, 2, 4]]],
+        device=device,
+        dtype=torch.float32,
+    )
+    labels = torch.tensor([[4, 0, 5]], device=device)
+    mask = torch.ones(1, 3, device=device)
+    coefficient = 0.025
+
+    reference = logits.double().requires_grad_()
+    token_losses = F.cross_entropy(reference.transpose(1, 2), labels, reduction="none")
+    penalty = _reference_penalty(reference, "max_z")
+    expected = ((token_losses + coefficient * penalty) * mask).sum() / mask.sum()
+    expected.backward()
+
+    shard = logits.chunk(world_size, dim=-1)[rank].contiguous().requires_grad_()
+    loss = cross_entropy(
+        shard,
+        (labels, mask),
+        _fused=fused,
+        z_loss=coefficient,
+        z_loss_type="max_z",
+    )
+    loss.backward()
+
+    torch.testing.assert_close(loss, expected.float())
+    torch.testing.assert_close(
+        shard.grad, reference.grad.chunk(world_size, dim=-1)[rank].float()
+    )
+
+
 def _run_tensor_parallel_lm_loss(rank, world_size, store_path):
     with _tp_rank(rank, world_size, store_path) as device:
-        for coefficient, gpt_j_z_loss in (
-            (0.0, False),
-            (0.0, True),
-            (0.025, False),
-            (1e-4, True),
-            (0.025, True),
+        for coefficient, z_loss_type in (
+            (0.0, "log_z"),
+            (0.0, "max_z"),
+            (0.025, "log_z"),
+            (1e-4, "gpt_j"),
+            (0.025, "gpt_j"),
+            (2e-4, "max_z"),
+            (0.025, "max_z"),
         ):
             for dtype in (torch.float32, torch.float16, torch.bfloat16):
                 for fused in (False, True):
@@ -107,7 +149,7 @@ def _run_tensor_parallel_lm_loss(rank, world_size, store_path):
                         fused,
                         coefficient,
                         False,
-                        gpt_j_z_loss,
+                        z_loss_type,
                     )
             # fp16_lm_cross_entropy
             _check_sharded_lm_loss(
@@ -118,8 +160,10 @@ def _run_tensor_parallel_lm_loss(rank, world_size, store_path):
                 False,
                 coefficient,
                 True,
-                gpt_j_z_loss,
+                z_loss_type,
             )
+        for fused in (False, True):
+            _check_max_z_ties(rank, world_size, device, fused)
 
 
 def test_tensor_parallel_lm_loss_matches_dense_loss_and_gradients(tmp_path):

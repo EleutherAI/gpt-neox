@@ -1390,19 +1390,27 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     z_loss: float = 0.0
     """
-    Z-loss coefficient for language-model and reward-model training; 0.0 disables it. Evaluation
-    reports the loss without Z-loss. With a nonzero coefficient, training logs train/lm_loss without
-    Z-loss, train/z_loss (the raw penalty) and train/lm_loss_with_z_loss.
+    Z-loss coefficient for language-model and reward-model training; 0.0 disables it. z_loss_type
+    selects the language-model penalty. Evaluation reports the loss without Z-loss. With a nonzero
+    coefficient, training logs train/lm_loss without Z-loss, train/z_loss (the raw penalty) and
+    train/lm_loss_with_z_loss.
     https://arxiv.org/pdf/2204.02311
     https://arxiv.org/pdf/2309.10305
     """
 
-    gpt_j_z_loss: bool = False
+    z_loss_type: Literal["log_z", "gpt_j", "max_z"] = "log_z"
     """
-    Use GPT-J-style Z-loss for language-model training: (log Z - stop_gradient(max logit))^2,
-    rather than (log Z)^2. The maximum is over the full vocabulary. Set z_loss: 0.0001
-    to use GPT-J's coefficient; z_loss: 0.0 still disables the penalty. Does not change
-    reward-model Z-loss.
+    Penalty that z_loss weights in language-model training (train_impl: normal). Z is the softmax
+    normalizer and m the largest logit, both over the full vocabulary.
+
+    - log_z: (log Z)^2, as in PaLM. Pulls log Z toward 0.
+    - gpt_j: (log Z - stop_gradient(m))^2, as trained in GPT-J, which used z_loss: 0.0001.
+      Unlike log_z, it does not hold log Z near 0: the logged penalty ignores the overall logit
+      level, while its gradient always lowers log Z.
+    - max_z: m^2, Baichuan 2's max-z loss, which used z_loss: 0.0002. Its gradient goes to the
+      first maximal logit, as with torch.max. With tensor parallelism it adds one small all-reduce.
+
+    train/z_loss logs the selected penalty, so it is not comparable across types.
     """
 
     kto_beta: float = 0.1
