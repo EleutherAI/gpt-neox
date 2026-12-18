@@ -190,48 +190,26 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "sandwich_norm",
     ] = "pre_norm"
     """
-    Normalization placement in each transformer layer. For each attention or MLP
-    sublayer f, with residual input x and normalization N:
-        - "pre_norm": x + dropout(f(N(x))) (the default).
-        - "post_norm_outside_residual": N(x + dropout(f(x))).
-        - "post_norm_inside_residual": x + dropout(N(f(x))) (OLMo2 style).
-        - "sandwich_norm": x + dropout(N_out(f(N_in(x)))) (Gemma 2 / Peri-LN).
-    Projection biases are included before output normalization. Residual branch
-    multipliers scale the normalized update when the output norm is inside the
-    residual, and scale the raw update otherwise. The residual stream multiplier
-    scales the skip once per residual addition (once per parallel block).
-    Non-default placements require global/flash transformer blocks and
-    te_layernorm_mlp=False. Post-norm outside the residual requires sequential
-    residuals (gpt_j_residual=False); a parallel block has only one shared skip.
-    Sandwich norm and post-norm inside the residual support dense and MoE
-    sequential and GPT-J residuals. For GPT-J, each projection is reduced before
-    its output norm, not after summing the branches. gpt_j_tied shares input norms
-    only; it has no effect for post-norm inside the residual.
-    Sandwich norm requires native LayerNorm or RMSNorm. Sandwich norm, parallel
-    post-norm, and non-default placements with sequence parallelism across
-    multiple model-parallel ranks require native projections. MoE with sequence
-    parallelism across multiple model-parallel ranks is unsupported.
+    Normalization placement for each attention/MLP sublayer f (dropout omitted):
+        - "pre_norm": x + f(N(x)).
+        - "post_norm_outside_residual": N(x + f(x)).
+        - "post_norm_inside_residual": x + N(f(x)) (OLMo2).
+        - "sandwich_norm": x + N_out(f(N_in(x))) (Gemma 2 / Peri-LN).
+    Non-default placements require global/flash blocks and te_layernorm_mlp=False.
+    Outside-residual post-norm requires gpt_j_residual=False.
+    Sandwich norm requires native LayerNorm or RMSNorm.
     """
 
     sandwich_norm_depth_init: Optional[dict] = None
     """
-    Optional RMSNorm output-gain initialization for norm_placement='sandwich_norm'.
-    Requires exactly 'attention' and 'mlp' keys with finite, non-negative numeric
-    constants. Each output norm's gain is initialized to its constant divided by
-    sqrt(num_layers), using the total model depth. Input norms are unchanged.
-    This is applied only at construction; checkpoint loads restore learned gains.
-    Omit this mapping for plain sandwich norm with LayerNorm or RMSNorm.
-    Trinity-style example: {attention: 1.0, mlp: 1.0}.
-    Pangu Ultra example: {attention: 0.283, mlp: 0.432}.
+    Optional sandwich RMSNorm output gains: {attention: a, mlp: m}.
+    Each finite, non-negative constant is divided by sqrt(num_layers).
+    None keeps the default gain initialization.
     """
 
     final_norm: bool = True
     """
-    Apply the model's final normalization before the output head. Disable it for
-    architectures that already normalize the final residual stream (e.g. classic
-    post-norm). Defaults to True to preserve existing checkpoints and behavior.
-    The existing NeoX/Llama/Mistral Hugging Face converters require pre_norm
-    with final_norm=True.
+    Apply normalization before the output head. Disable for classic post-norm.
     """
 
     layernorm_fusion: bool = False
