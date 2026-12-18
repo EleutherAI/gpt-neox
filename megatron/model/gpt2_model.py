@@ -72,7 +72,15 @@ def add_z_loss(loss, penalty, coefficient, metrics):
     return loss + coefficient * penalty
 
 
-def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics=None):
+def cross_entropy(
+    output,
+    labels,
+    _fp16=False,
+    _fused=False,
+    z_loss=0.0,
+    metrics=None,
+    z_loss_type="log_z",
+):
     """From pretrain_gpt2:forward_step()"""
     """
     if self.fp16_lm_cross_entropy:
@@ -92,16 +100,23 @@ def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics
         )
 
         losses = fused_vocab_parallel_cross_entropy(
-            output.contiguous(), labels, mpu.get_model_parallel_group(), compute_z_loss
+            output.contiguous(),
+            labels,
+            mpu.get_model_parallel_group(),
+            compute_z_loss,
+            z_loss_type,
         )
     elif _fp16:
         losses = mpu.vocab_parallel_cross_entropy(
-            output.contiguous(), labels, compute_z_loss
+            output.contiguous(), labels, compute_z_loss, z_loss_type
         )
     else:
         # vocab_parallel_cross_entropy overwrites its input, so fp32 logits need a copy
         losses = mpu.vocab_parallel_cross_entropy(
-            output.to(torch.float32, copy=True).contiguous(), labels, compute_z_loss
+            output.to(torch.float32, copy=True).contiguous(),
+            labels,
+            compute_z_loss,
+            z_loss_type,
         )
     if compute_z_loss:
         losses, penalties = losses
@@ -195,6 +210,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             _fused=self.neox_args.cross_entropy_fusion,
             z_loss=self.neox_args.z_loss if self.training else 0.0,
             metrics=self.get_additional_losses(),
+            z_loss_type=self.neox_args.z_loss_type,
         )
 
     def get_additional_losses(self):

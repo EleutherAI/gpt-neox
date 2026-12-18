@@ -626,6 +626,7 @@ def forward_step(
             _fused=neox_args.cross_entropy_fusion,
             z_loss=neox_args.z_loss if is_train else 0.0,
             metrics=metrics,
+            z_loss_type=neox_args.z_loss_type,
         )
     elif neox_args.train_impl == "rm":
         maybe_tuple = model((tokens, position_ids, attention_mask), neox_args=neox_args)
