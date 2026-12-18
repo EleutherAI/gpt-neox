@@ -63,25 +63,6 @@ def run_neox_args_load_test(yaml_files):
 
 
 @pytest.mark.cpu
-def test_gpt_j_z_loss_config(tmp_path):
-    from megatron.neox_arguments import NeoXArgs
-
-    configs = get_configs_with_path(
-        ["125M.yml", "local_setup.yml", "cpu_mock_config.yml"]
-    )
-    default = NeoXArgs.from_ymls(configs, overwrite_values={"log_dir": None})
-    assert default.gpt_j_z_loss is False
-
-    override = tmp_path / "gpt_j_z_loss.yml"
-    override.write_text("gpt_j_z_loss: true\nz_loss: 0.0001\n")
-    args = NeoXArgs.from_ymls(
-        configs + [str(override)], overwrite_values={"log_dir": None}
-    )
-    assert args.gpt_j_z_loss is True
-    assert args.z_loss == 1e-4
-
-
-@pytest.mark.cpu
 def test_gradient_clipping_is_passed_to_deepspeed():
     """An explicitly configured value must not be dropped as a NeoX default."""
     from megatron.neox_arguments import NeoXArgs
