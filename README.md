@@ -85,7 +85,7 @@ pip install -r requirements/requirements-comet.txt # optional, if logging via Co
 from the repository root.
 
 > [!Warning]
-> Our codebase relies on [DeeperSpeed](https://github.com/EleutherAI/DeeperSpeed), our fork of the [DeepSpeed](https://github.com/microsoft/DeepSpeed) library with some added changes. We strongly recommend using Anaconda, a virtual machine, or some other form of environment isolation before continuing. Failure to do so may cause other repositories that rely on DeepSpeed to break.
+> Our codebase relies on [DeeperSpeed](https://github.com/EleutherAI/DeeperSpeed), our fork of the [DeepSpeed](https://github.com/deepspeedai/DeepSpeed) library with some added changes. We strongly recommend using Anaconda, a virtual machine, or some other form of environment isolation before continuing. Failure to do so may cause other repositories that rely on DeepSpeed to break.
 
 </aside>
 
@@ -101,7 +101,7 @@ This will automatically adapts building process over different GPU vendors (AMD,
 
 ### Flash Attention
 
-To use [Flash-Attention](https://github.com/HazyResearch/flash-attention), install the additional dependencies in  `./requirements/requirements-flashattention.txt` or use a PyTorch NGC container with it pre-installed (note that functionality is not guaranteed using versions different from our requirements file). Then set the attention type in your configuration accordingly (see [configs](./configs/)). This can provide significant speed-ups over regular attention on certain GPU architectures, including Ampere GPUs (such as A100s); see the repository for more details.
+To use [Flash-Attention](https://github.com/Dao-AILab/flash-attention), install the additional dependencies in  `./requirements/requirements-flashattention.txt` or use a PyTorch NGC container with it pre-installed (note that functionality is not guaranteed using versions different from our requirements file). Then set the attention type in your configuration accordingly (see [configs](./configs/)). This can provide significant speed-ups over regular attention on certain GPU architectures, including Ampere GPUs (such as A100s); see the repository for more details.
 
 ### Transformer Engine
 
@@ -168,7 +168,7 @@ There are many cases where the above default launching options are not sufficien
 - Many clusters have their own unique job scheduler or specific MPI/Slurm arguments necessary for launching jobs such as [Summit JSRun](https://docs.olcf.ornl.gov/systems/summit_user_guide.html#job-launcher-jsrun) or [LLNL Flux](https://computing.llnl.gov/projects/flux-building-framework-resource-management)
 - While the above Slurm/MPI/pdsh default options are enough for most job runs, advanced users may want to add arguments for optimization or debugging purposes
 
-In these cases, you will need to modify the DeepSpeed [multinode runner](https://github.com/microsoft/DeepSpeed/blob/17957728c0362bf8ae70feca308e491e55ef9feb/deepspeed/launcher/multinode_runner.py) utility to support your usecase. Broadly, these enhancements fall under two categories:
+In these cases, you will need to modify the DeepSpeed [multinode runner](https://github.com/deepspeedai/DeepSpeed/blob/17957728c0362bf8ae70feca308e491e55ef9feb/deepspeed/launcher/multinode_runner.py) utility to support your usecase. Broadly, these enhancements fall under two categories:
 
 ##### 1. Adding a Launcher (e.g. [JSRun](https://docs.olcf.ornl.gov/systems/summit_user_guide.html#job-launcher-jsrun), [Flux](https://computing.llnl.gov/projects/flux-building-framework-resource-management), etc)
 
@@ -176,7 +176,7 @@ In this case, you must add a new multinode runner class to `deepspeed/launcher/m
 
 ##### 2. Modifying Run Command or Environment Variables
 
-We have encountered many cases where we wish to modify the MPI/Slurm run command for an optimization or to debug (e.g. to modify the [Slurm srun CPU binding](https://slurm.schedmd.com/srun.html#OPT_cpu-bind) or to tag MPI logs with the rank). In this case, you must modify the multinode runner class' run command under its `get_cmd` method (e.g. [mpirun_cmd](https://github.com/microsoft/DeepSpeed/blob/17957728c0362bf8ae70feca308e491e55ef9feb/deepspeed/launcher/multinode_runner.py#L135-L147) for OpenMPI). Examples on how we did this to provide optimized and rank-tagged run commands using Slurm and OpenMPI for the Stability cluster are in [this DeeperSpeed branch](https://github.com/microsoft/DeepSpeed/compare/master...EleutherAI:DeeperSpeed:v2.0-stability)
+We have encountered many cases where we wish to modify the MPI/Slurm run command for an optimization or to debug (e.g. to modify the [Slurm srun CPU binding](https://slurm.schedmd.com/srun.html#OPT_cpu-bind) or to tag MPI logs with the rank). In this case, you must modify the multinode runner class' run command under its `get_cmd` method (e.g. [mpirun_cmd](https://github.com/deepspeedai/DeepSpeed/blob/17957728c0362bf8ae70feca308e491e55ef9feb/deepspeed/launcher/multinode_runner.py#L135-L147) for OpenMPI). Examples on how we did this to provide optimized and rank-tagged run commands using Slurm and OpenMPI for the Stability cluster are in [this DeeperSpeed branch](https://github.com/deepspeedai/DeepSpeed/compare/master...EleutherAI:DeeperSpeed:v2.0-stability)
 
 
 #### Hostfile Generation
@@ -234,9 +234,13 @@ You can then kick off a training run with `sbatch my_sbatch_script.sh`
 
 ### Containerized Setup
 
-We provide containers for [Apptainer](#apptainer) (formerly Singularity) and [Docker](#docker) under [containers](https://github.com/EleutherAI/gpt-neox/blob/main/containers/).
+We provide containers for [Apptainer](#apptainer) (formerly Singularity) and
+[Docker](#docker) under [containers](containers/).
 
-For the custom Transformer Engine and B200 image build workflow, see the [container image guide](containers/README.md).
+The Docker and Apptainer recipes use uv to install Python packages. The
+[container image guide](containers/README.md) covers the standard, Transformer
+Engine, and B200 images and explains how to
+[skip the fused kernel build](containers/README.md#skipping-the-gpt-neox-fused-kernel-build).
 
 #### Docker
 
@@ -255,10 +259,11 @@ export NEOX_DATA_PATH=/mnt/sda/data/enwiki8 #or wherever your data is stored on 
 export NEOX_CHECKPOINT_PATH=/mnt/sda/checkpoints
 ```
 
-And then, from the `gpt-neox/containers/docker` directory, you can build the image and run a shell in a container with
+From the repository root, build the standard image and open a shell with Compose.
 
-```
-docker compose run gpt-neox bash
+```bash
+docker build -f containers/docker/Dockerfile -t gpt-neox .
+docker compose --project-directory . -f containers/docker/docker-compose.yml run gpt-neox bash
 ```
 
 After the build, you should be able to do this:
@@ -283,13 +288,13 @@ drwxr-xr-x 11 mchorse mchorse 4096 Jan  8 03:52 gpt-neox
 For a long-running job, you should run
 
 ```
-docker compose up -d
+docker compose --project-directory . -f containers/docker/docker-compose.yml up -d --no-build
 ```
 
 to run the container in detached mode, and then, in a separate terminal session, run
 
 ```
-docker compose exec gpt-neox bash
+docker compose --project-directory . -f containers/docker/docker-compose.yml exec gpt-neox bash
 ```
 
 You can then run any job you want from inside the container.
@@ -302,18 +307,21 @@ Concerns when running for a long time or in detached mode include
 If you prefer to run the prebuilt container image from dockerhub, you can run the docker compose commands with ```-f docker-compose-dockerhub.yml``` instead, e.g.,
 
 ```
-docker compose run -f containers/docker/docker-compose-dockerhub.yml gpt-neox bash
+docker compose --project-directory . -f containers/docker/docker-compose-dockerhub.yml run gpt-neox bash
 ```
 
-#### Singularity/Apptainer
+Each push to main that changes the images publishes `eleutherai/gpt-neox:main`, `eleutherai/gpt-neox:main-te` (with Transformer Engine) and `eleutherai/gpt-neox:main-b200`.
+
+#### Apptainer
 
 We also support Apptainer (formerly Singularity) deployments. Some users find Apptainer useeful for systems that don't provide root-access, such as shared HPC systems at national labs and universities.
 
-Requirements to run the container are to have appropriate GPU drivers and an up-to-date installation of Apptainer. You can build an image from our Apptainer file by running:
+Use Apptainer 1.2 or later and appropriate GPU drivers. From the repository
+root, build the image. The definition copies the requirements and fused
+kernel sources from the checkout.
 
-```
-cd containers/apptainer/
-apptainer build gpt-neox.sif gpt-neox.def
+```bash
+apptainer build gpt-neox.sif containers/apptainer/gpt-neox.def
 ```
 
 You can use your new image in a few ways:
@@ -330,15 +338,9 @@ Use the --nv flag to enable NVIDIA GPU support.
 apptainer exec --nv gpt-neox.sif python your_script.py
 ```
 
-For this method, you'll need to make the requirements files and fused_kernels directory available during the build process, either by:
-
-- Using the `--bind` option during build
-- Adding them to the definition file using the `%files` section
-- Copying them into specific locations during build
-
 Apptainer/Singularity containers run with the user's own UID/GID by default, so some of the user creation parts may be redundant.
 By default, your home directory is automatically mounted in Apptainer/Singularity containers, which differs from Docker behavior.
-For more info on Apptainer deployment, we suggest consulting [their userguide](https://apptainer.org/docs/user/1.0/index.html)
+For more on Apptainer deployment, see the [Apptainer user guide](https://apptainer.org/docs/user/latest/).
 
 ## Usage
 
@@ -383,6 +385,12 @@ Most MoE related configuration arguments are prefixed with `moe`. The bare minim
 
 ```yaml
 moe_num_experts: 1 # 1 disables MoE. 8 is a common value.
+```
+
+By default every layer uses MoE. To use MoE only in some layers, either set `moe_expert_interval` (MoE in every layer whose zero-based index is a multiple of the interval), or list the layers explicitly with `moe_layer_indices`, which overrides `moe_expert_interval`:
+
+```yaml
+moe_layer_indices: [1, 3, 5, 7] # zero-based global decoder layer indices; null uses moe_expert_interval
 ```
 
 # Datasets
@@ -600,7 +608,7 @@ The following models or model families can be loaded in GPT-NeoX:
 
 We provide two utilities for converting from two different checkpoint formats into a format compatible with GPT-NeoX.
 
-To convert a Llama 1 or Llama 2 checkpoint distributed by Meta AI from its original file format (downloadable [here](https://github.com/facebookresearch/llama) or [here](https://huggingface.co/meta-llama/Llama-2-7b)) into the GPT-NeoX library, run
+To convert a Llama 1 or Llama 2 checkpoint distributed by Meta AI from its original file format (downloadable [here](https://github.com/meta-llama/llama) or [here](https://huggingface.co/meta-llama/Llama-2-7b)) into the GPT-NeoX library, run
 
 ```
 python tools/ckpts/convert_raw_llama_weights_to_neox.py --input_dir /path/to/model/parent/dir/7B --model_size 7B --output_dir /path/to/save/ckpt --num_output_shards <TENSOR_PARALLEL_SIZE> (--pipeline_parallel if pipeline-parallel-size >= 1)

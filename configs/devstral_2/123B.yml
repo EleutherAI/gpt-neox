@@ -1,0 +1,44 @@
+# Based on https://huggingface.co/mistralai/Devstral-2-123B-Instruct-2512/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (8)
+  "model_parallel_size": 1,
+  # Pads the vocab to 131,072 rows, the HF embedding size (see #1396), for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 16384,
+
+  # model settings
+  "num_layers": 88,
+  "hidden_size": 12288,
+  "intermediate_size": 86016, # 28672*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 96, # head_dim 128
+  "num_kv_heads": 8,
+  # The 4K training length and plain RoPE are inferred from the original
+  # context length in Devstral's published YaRN settings.
+  "seq_length": 4096,
+  "max_position_embeddings": 4096,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 1000000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 88]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "</s>", # Mistral's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/Devstral-2-123B-Instruct-2512/tokenizer.json",
+
+  "init_method_std": 0.02
+}

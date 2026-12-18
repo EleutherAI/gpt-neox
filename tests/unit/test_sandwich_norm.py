@@ -54,7 +54,6 @@ def test_plain_sandwich_norm_gains_are_unscaled(monkeypatch, norm_type):
         ({"norm": "scalenorm"}, "native"),
         ({"norm": "non_parametric_layernorm"}, "native"),
         ({"norm": "te_rmsnorm"}, "native"),
-        ({"moe_num_experts": 2}, "dense MLPs"),
         *[
             ({name: True}, name)
             for name in (
@@ -67,7 +66,7 @@ def test_plain_sandwich_norm_gains_are_unscaled(monkeypatch, norm_type):
         ],
         *[
             ({"attention_config": [[[kind], 1]]}, "global/flash")
-            for kind in ("mamba", "rwkv", "gmlp", "amlp", "local")
+            for kind in ("mamba", "rwkv", "gmlp", "amlp")
         ],
     ],
 )

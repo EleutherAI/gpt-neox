@@ -90,7 +90,11 @@ def convert_hf_to_sequential(hf_model, seq_state_dict):
 
             if key in ["attention.bias", "attention.masked_bias"]:
                 continue
-            seq_state_dict[f"sequential.{layer_seq}.{key}"] = hf_layer_sd[key]
+            # #1212 renamed the NeoX MLP layers to linear1 and linear2
+            neox_key = key.replace("mlp.dense_h_to_4h", "mlp.linear1").replace(
+                "mlp.dense_4h_to_h", "mlp.linear2"
+            )
+            seq_state_dict[f"sequential.{layer_seq}.{neox_key}"] = hf_layer_sd[key]
 
     # Load final layer norm
     layer_seq = num_layers + 3
@@ -108,7 +112,7 @@ def convert_hf_to_sequential(hf_model, seq_state_dict):
     ] = hf_model.embed_out.state_dict()["weight"]
 
 
-def shard_sequential_mp(num_mp_ranks, sequential):
+def shard_sequential_mp(num_mp_ranks, sequential, split_bias=True):
     """Shards the sequential model into model parallel ranks.
 
     :param num_mp_ranks: the number of model parallel ranks
@@ -123,14 +127,14 @@ def shard_sequential_mp(num_mp_ranks, sequential):
             [
                 x in k
                 for x in [
-                    "dense_4h_to_h.bias",
+                    "mlp.linear2.bias",
                     "attention.dense.bias",
                 ]
             ],
         ):
-            # Divide by tp_size since they get added together
+            # With parallel residuals each rank adds its share before the reduce
             for x in range(num_mp_ranks):
-                ranks[x][k] = v / num_mp_ranks
+                ranks[x][k] = v / num_mp_ranks if split_bias else v
         elif reduce(
             np.logical_or,
             [
@@ -178,7 +182,7 @@ def shard_sequential_mp(num_mp_ranks, sequential):
                         x in k
                         for x in [
                             "attention.dense.weight",
-                            "mlp.dense_4h_to_h.weight",
+                            "mlp.linear2.weight",
                         ]
                     ],
                 ):  # column parallel
@@ -188,8 +192,8 @@ def shard_sequential_mp(num_mp_ranks, sequential):
                     [
                         x in k
                         for x in [
-                            "mlp.dense_h_to_4h.weight",
-                            "mlp.dense_h_to_4h.bias",
+                            "mlp.linear1.weight",
+                            "mlp.linear1.bias",
                             "attention.query_key_value.weight",
                             "attention.query_key_value.bias",
                             "word_embeddings.weight",
@@ -300,7 +304,7 @@ def shard_pp(sequential, mp_rank, num_layers):
     return layers_seq
 
 
-def shard_pp_mp(num_mp_ranks, sequential, num_layers):
+def shard_pp_mp(num_mp_ranks, sequential, num_layers, split_bias=True):
     """Shards the model into layers and model parallel ranks.
 
     :param num_mp_ranks: the number of model parallel ranks
@@ -309,7 +313,9 @@ def shard_pp_mp(num_mp_ranks, sequential, num_layers):
 
     returns a dict of state dicts for each layer for each model parallel rank
     """
-    mp_sharded = shard_sequential_mp(num_mp_ranks=num_mp_ranks, sequential=sequential)
+    mp_sharded = shard_sequential_mp(
+        num_mp_ranks=num_mp_ranks, sequential=sequential, split_bias=split_bias
+    )
 
     layers_pp_mp = {}
     for mp_rank, d in mp_sharded.items():
@@ -334,7 +340,8 @@ def convert(hf_model, ckpt_dir, output_dir):
     ckpts, layers = {}, {}
     for x in os.listdir(ckpt_dir):
         if x.startswith("mp_rank"):
-            ckpts[x] = torch.load(os.path.join(ckpt_dir, x))
+            # the mp_rank file this script just saved holds numpy objects
+            ckpts[x] = torch.load(os.path.join(ckpt_dir, x), weights_only=False)
         elif x.startswith("layer"):
             layers[x] = torch.load(os.path.join(ckpt_dir, x))
 
@@ -353,7 +360,9 @@ def convert(hf_model, ckpt_dir, output_dir):
     elif len(ckpts) > 1 and len(layers) == 0:
         # pp=0, mp>1
         sharded_seq = shard_sequential_mp(
-            num_mp_ranks=len(ckpts), sequential=seq_state_dict
+            num_mp_ranks=len(ckpts),
+            sequential=seq_state_dict,
+            split_bias=hf_model.config.use_parallel_residual,
         )
         replace_sharded_seq(mp_checkpoints=ckpts, mp_sharded_seq=sharded_seq)
         to_save = ckpts
@@ -372,6 +381,7 @@ def convert(hf_model, ckpt_dir, output_dir):
             num_mp_ranks=len(ckpts),
             sequential=seq_state_dict,
             num_layers=hf_model.config.num_hidden_layers,
+            split_bias=hf_model.config.use_parallel_residual,
         )
 
     else:
@@ -515,7 +525,7 @@ if __name__ == "__main__":
     neox_args.configure_distributed_args()
     neox_args.build_tokenizer()
     neox_args.initialize_tensorboard_writer()
-    neox_args.comet()
+    neox_args.initialize_comet()
 
     # setup logging and timers
     # init_wandb(neox_args=neox_args)
@@ -538,7 +548,7 @@ if __name__ == "__main__":
         dist_init_required=False,
         model_parameters=None,
         config_params=neox_args.deepspeed_config,
-        mpu=mpu,
+        mpu=mpu if not neox_args.is_pipe_parallel else None,
     )
 
     if os.environ.get("OMPI_COMM_WORLD_RANK", "1") == "0":

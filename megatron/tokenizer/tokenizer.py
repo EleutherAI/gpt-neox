@@ -43,10 +43,19 @@ def build_tokenizer(args):
         tokenizer = _GPT2BPETokenizer(args.vocab_file, args.merge_file)
     elif args.tokenizer_type.lower() == "SPMTokenizer".lower():
         assert args.vocab_file is not None
-        tokenizer = SentencePieceTokenizer(args.vocab_file)
+        tokenizer = SentencePieceTokenizer(
+            args.vocab_file, getattr(args, "tokenizer_eod_token", None)
+        )
     elif args.tokenizer_type.lower() == "HFTokenizer".lower():
         assert args.vocab_file is not None
-        tokenizer = HFTokenizer(args.vocab_file)
+        tokenizer = HFTokenizer(
+            args.vocab_file, getattr(args, "tokenizer_eod_token", None)
+        )
+        if getattr(args, "eod_mask_loss", False) and tokenizer.eod is None:
+            raise ValueError(
+                "eod_mask_loss needs an end-of-document token, and the vocab has no "
+                "<|endoftext|>. Set tokenizer_eod_token."
+            )
     elif args.tokenizer_type.lower() == "HFGPT2Tokenizer".lower():
         if args.vocab_file is None:
             print(
@@ -188,12 +197,14 @@ class _GPT2BPETokenizer(AbstractTokenizer):
 class SentencePieceTokenizer(AbstractTokenizer):
     """Designed to Integrate SP's Tokenizer."""
 
-    def __init__(self, vocab_file):
+    def __init__(self, vocab_file, eod_token=None):
         name = "SPM"
         super().__init__(name)
 
         self.tokenizer = spm.SentencePieceProcessor(model_file=vocab_file)
-        self.eod_id = self.tokenizer.piece_to_id("<|endoftext|>")
+        self.eod_id = self.tokenizer.piece_to_id(eod_token or "<|endoftext|>")
+        if eod_token and self.tokenizer.id_to_piece(self.eod_id) != eod_token:
+            raise ValueError(f"tokenizer_eod_token {eod_token} is not in the vocab")
 
     @property
     def vocab_size(self):
@@ -227,11 +238,13 @@ class SentencePieceTokenizer(AbstractTokenizer):
 class HFTokenizer(AbstractTokenizer):
     """Designed to Integrate HF's Tokenizer library."""
 
-    def __init__(self, vocab_file):
+    def __init__(self, vocab_file, eod_token=None):
         name = "HFTokenizer"
         super().__init__(name)
         self.tokenizer = Tokenizer.from_file(vocab_file)
-        self.eod_id = self.tokenizer.token_to_id("<|endoftext|>")
+        self.eod_id = self.tokenizer.token_to_id(eod_token or "<|endoftext|>")
+        if eod_token and self.eod_id is None:
+            raise ValueError(f"tokenizer_eod_token {eod_token} is not in the vocab")
         self.pad_id = self.tokenizer.token_to_id("<|padding|>")
 
     @property

@@ -1,0 +1,83 @@
+# Based on https://huggingface.co/Aleph-Alpha/Pharia-1-LLM-7B-control-hf/blob/main/config.json
+#
+# Stage 2 of Pharia-1-LLM-7B pretraining: 350,000 steps (about 3T tokens) on a
+# second data mix with more high-quality English data, keeping stage 1's
+# non-English data. It starts from the final checkpoint of 7B-stage1.yml.
+# Settings follow the same sources as 7B-stage1.yml: Aleph Alpha's blog post
+# (https://aleph-alpha.com/introducing-pharia-1-llm-transparent-and-compliant/),
+# the model card and the Scaling codebase
+# (https://github.com/Aleph-Alpha-Research/scaling).
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (4)
+  "model_parallel_size": 1,
+  # The Pharia tokenizer has 128,000 tokens (a multiple of 1,024), so no extra
+  # padding is needed and the embedding matches HF for any valid
+  # model_parallel_size.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings
+  "num_layers": 27,
+  "hidden_size": 4608,
+  "intermediate_size": 18432,
+  "num_attention_heads": 36, # head_dim 128
+  "num_kv_heads": 4,
+  "seq_length": 8192,
+  "max_position_embeddings": 8192,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 1000000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 27]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": true,
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": true,
+  # Unfused GELU is exact, matching HF Pharia
+  "activation": "gelu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/pharia-1-llm/tokenizer.json",
+
+  # Start from stage 1's final weights with a fresh LR schedule. The blog post
+  # doesn't say whether the optimizer state carried over. finetune resets it
+  # along with the iteration count, since NeoX's LR warmup only runs from
+  # iteration 0.
+  # "load": "/path/to/pharia-1-llm-7b-stage1/checkpoints",
+  "finetune": true,
+
+  # A second linear warmup over 2,000 steps to 3e-5 (a tenth of stage 1's
+  # peak), then cosine decay to 3e-6. Betas, eps and gradient clipping aren't
+  # published; these are Scaling's defaults.
+  "optimizer": {
+    "type": "Adam",
+    "params": {
+      "lr": 3.0e-5,
+      "betas": [0.9, 0.95],
+      "eps": 1.0e-8
+    }
+  },
+  "min_lr": 3.0e-6,
+  "weight_decay": 0.1,
+  "gradient_clipping": 1.0,
+
+  "train_iters": 350000,
+  "lr_decay_iters": 350000,
+  "lr_decay_style": "cosine",
+  "warmup": 0.005714285714285714, # 2,000 steps
+
+  # The batch size isn't restated for stage 2, but 350,000 steps of 1,024
+  # sequences of 8,192 tokens give the stated 3T tokens. Raise
+  # gradient_accumulation_steps to shrink the per-GPU micro batch.
+  "train_batch_size": 1024,
+
+  "precision": "bfloat16"
+}

@@ -6,6 +6,7 @@
   # model settings
   "num_layers": 32,
   "hidden_size": 4096,
+  "intermediate_size": 32768,
   "num_attention_heads": 32,
   # NB: These rotary embedding and sequence length parameters
   # May differ from CodeLlama configs. They match what we used for
@@ -28,6 +29,7 @@
   "bias_gelu_fusion": false,
   "use_bias_in_norms": false,
   "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
   "activation": "swiglu",
   "mlp_multiple_of": 256,
 
@@ -79,8 +81,8 @@
   "lr_decay_iters": 48000,
   "distributed_backend": "nccl",
   "lr_decay_style": "cosine",
-  "decay_lr_to": 0.033,
-  "warmup_iters": 500,
+  "min_lr": 3.3e-6,
+  "warmup": 0.0104, # warmup for ~500 iters
   "checkpoint_factor": 500,
   "eval_interval": 250,
   "eval_iters": 50,
@@ -90,6 +92,7 @@
   "wall_clock_breakdown": true,
 
   "tokenizer_type": "SPMTokenizer",
+  "tokenizer_eod_token": "</s>",
   "vocab-file": "codellama/tokenizer.model", # use tokenizer.model from Meta CodeLlama download
 
   "save": "/path/to/save/llema-replication",

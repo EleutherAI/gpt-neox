@@ -22,10 +22,17 @@ import torch
 import torch.nn as nn
 from collections import defaultdict
 
-from functools import partial
-from megatron.model.utils import Lambda, SequentialWrapper, recursive_setattr
+from megatron.model.utils import (
+    Lambda,
+    SequentialWrapper,
+    mark_weight_decay_group,
+    recursive_setattr,
+)
 from megatron.model.norms import get_norm
-from megatron.model.init_functions import get_init_methods
+from megatron.model.parameterization import (
+    get_init_methods_for_parameterization,
+    output_multiplier,
+)
 
 from megatron import mpu
 from megatron.mpu import ParallelRelativePositionBias
@@ -57,7 +64,15 @@ def gpt2_attention_mask_func(attention_scores, ltor_mask):
     return attention_scores
 
 
-def cross_entropy(output, labels, _fp16=False):
+def add_z_loss(loss, penalty, coefficient, metrics):
+    """Log the raw penalty and apply its coefficient to the training objective."""
+    if metrics is not None:
+        metrics["lm_loss"] = loss.detach()
+        metrics["z_loss"] = penalty.detach()
+    return loss + coefficient * penalty
+
+
+def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics=None):
     """From pretrain_gpt2:forward_step()"""
     """
     if self.fp16_lm_cross_entropy:
@@ -68,19 +83,42 @@ def cross_entropy(output, labels, _fp16=False):
         return loss
     """
     labels, loss_mask = labels[0], labels[1]
+    compute_z_loss = z_loss != 0.0
     if _fp16:
         assert output.dtype == torch.half and loss_mask.dtype == torch.half
-        losses = mpu.vocab_parallel_cross_entropy(output.contiguous(), labels)
+    if _fused:
+        from megatron.fused_kernels.fused_cross_entropy import (
+            fused_vocab_parallel_cross_entropy,
+        )
+
+        losses = fused_vocab_parallel_cross_entropy(
+            output.contiguous(), labels, mpu.get_model_parallel_group(), compute_z_loss
+        )
+    elif _fp16:
+        losses = mpu.vocab_parallel_cross_entropy(
+            output.contiguous(), labels, compute_z_loss
+        )
     else:
-        losses = mpu.vocab_parallel_cross_entropy(output.float().contiguous(), labels)
+        # vocab_parallel_cross_entropy overwrites its input, so fp32 logits need a copy
+        losses = mpu.vocab_parallel_cross_entropy(
+            output.to(torch.float32, copy=True).contiguous(), labels, compute_z_loss
+        )
+    if compute_z_loss:
+        losses, penalties = losses
     loss_mask = loss_mask.view(-1)
     loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
+    if compute_z_loss:
+        penalty = torch.sum(penalties.view(-1) * loss_mask) / loss_mask.sum()
+        loss = add_z_loss(loss, penalty, z_loss, metrics)
     return loss
 
 
 def _pre_transformer_block(args):
     # data format change for hidden_states to avoid explicit tranposes : [b s h] --> [s b h]
-    assert len(args) == 2, "Incorrect number of arguments to _pre_transformer_block"
+    assert len(args) in (
+        2,
+        5,
+    ), "Incorrect number of arguments to _pre_transformer_block"
     fn = lambda _args: (_args[0].transpose(0, 1).contiguous(), *_args[1:])
     return fn(args)
 
@@ -88,7 +126,10 @@ def _pre_transformer_block(args):
 def _post_transformer_block(args):
     # from (hidden_states, attention_mask)
     # to (hidden_states.T)
-    assert len(args) == 2, "Incorrect number of arguments to _post_transformer_block"
+    assert len(args) in (
+        2,
+        5,
+    ), "Incorrect number of arguments to _post_transformer_block"
     fn = lambda _args: (_args[0].transpose(0, 1).contiguous())
     return fn(args)
 
@@ -120,17 +161,20 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
         self.parallel_output = parallel_output
         self.hidden_size = self.neox_args.hidden_size
         self.num_tokentypes = num_tokentypes
-        self.init_method, self.output_layer_init_method = get_init_methods(
-            self.neox_args
-        )
+        self.output_multiplier = output_multiplier(self.neox_args)
+        self.init_method = get_init_methods_for_parameterization(
+            self.neox_args, layer_number=0
+        )[0]
         self.__topology__ = topology
 
         self.specs = []
         self.init_specs()  # initializes the layer specs (basically a fancy nn.Sequential)
+        # Earlier pipeline stages need the same metric keys to receive the engine's broadcast.
+        self._loss_metrics = dict.fromkeys(("lm_loss", "z_loss"))
 
         super().__init__(
             layers=self.specs,
-            loss_fn=partial(cross_entropy, _fp16=self.neox_args.fp16_lm_cross_entropy),
+            loss_fn=self._pipeline_loss,
             topology=topology,
             activation_checkpoint_interval=self.neox_args.checkpoint_num_layers
             if self.neox_args.checkpoint_activations
@@ -142,6 +186,22 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 "ParallelMambaResidualLayerPipe",
             ],
         )
+
+    def _pipeline_loss(self, output, labels):
+        return cross_entropy(
+            output,
+            labels,
+            _fp16=self.neox_args.fp16_lm_cross_entropy,
+            _fused=self.neox_args.cross_entropy_fusion,
+            z_loss=self.neox_args.z_loss if self.training else 0.0,
+            metrics=self.get_additional_losses(),
+        )
+
+    def get_additional_losses(self):
+        """Microbatch metrics aggregated by the DeepSpeed pipeline engine."""
+        if self.training and self.neox_args.z_loss != 0.0:
+            return self._loss_metrics
+        return None
 
     def insert_layers(
         self, layers: Union[nn.Module, nn.ModuleList, nn.Sequential, List], idx
@@ -186,7 +246,8 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
         self.specs = []
 
         # Embedding layer
-        # input will be (input_ids, position_ids, attention_mask)
+        # input will be (input_ids, position_ids, attention_mask), with
+        # (cu_seqlens, num_documents, max_seqlen) before attention_mask for packed sequences
 
         if weight_tying:
             self.specs.append(
@@ -197,7 +258,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                     self.hidden_size,
                     self.neox_args.padded_vocab_size,
                     self.neox_args.max_position_embeddings,
-                    self.neox_args.hidden_dropout,
+                    self.neox_args.embedding_dropout,
                     self.init_method,
                     self.num_tokentypes,
                     tied_weight_attr="word_embeddings_weight",
@@ -211,7 +272,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                     self.hidden_size,
                     self.neox_args.padded_vocab_size,
                     self.neox_args.max_position_embeddings,
-                    self.neox_args.hidden_dropout,
+                    self.neox_args.embedding_dropout,
                     self.init_method,
                     self.num_tokentypes,
                 )
@@ -238,17 +299,23 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 max_distance=self.neox_args.rpe_max_distance,
                 heads=self.neox_args.num_attention_heads,
             )
+            mark_weight_decay_group(rpe_emb.parameters(), "position_embeddings")
 
         # Transformer layers
         for i in range(self.neox_args.num_layers):
             layer_type = self.neox_args.attention_config[i]
+            (
+                _,
+                hidden_init_method,
+                output_layer_init_method,
+            ) = get_init_methods_for_parameterization(self.neox_args, layer_number=i)
             if layer_type in ["gmlp", "amlp"]:
                 self.specs.append(
                     LayerSpec(
                         GMLPBlock,
-                        init_method=self.init_method,
+                        init_method=hidden_init_method,
                         layer_number=i,
-                        output_layer_init_method=self.output_layer_init_method,
+                        output_layer_init_method=output_layer_init_method,
                         neox_args=self.neox_args,
                         mask_fn=gpt2_attention_mask_func,
                     )
@@ -266,8 +333,8 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                     LayerSpec(
                         ParallelMambaResidualLayerPipe,
                         neox_args=self.neox_args,
-                        init_method=self.init_method,
-                        output_layer_init_method=self.output_layer_init_method,
+                        init_method=hidden_init_method,
+                        output_layer_init_method=output_layer_init_method,
                         layer_number=i,
                     )
                 )
@@ -277,8 +344,8 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                         ParallelTransformerLayerPipe,
                         neox_args=self.neox_args,
                         attention_mask_func=gpt2_attention_mask_func,
-                        init_method=self.init_method,
-                        output_layer_init_method=self.output_layer_init_method,
+                        init_method=hidden_init_method,
+                        output_layer_init_method=output_layer_init_method,
                         layer_number=i,
                         rpe=rpe_emb if self.neox_args.pos_emb == "rpe" else None,
                         rotary=self.neox_args.pos_emb == "rotary",
@@ -290,22 +357,21 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
         self.specs.append(_post_transformer_block)
 
         # NormPipe is a (deprecated) helper class that used to be used to pass presents along the pipeline - since presents are now cached to the `TransformerLayer` class this is no longer needed
-        norm, eps = get_norm(self.neox_args)
-        self.specs.append(
-            LayerSpec(NormPipe, norm, self.neox_args.hidden_size, eps=eps)
-        )
+        if self.neox_args.final_norm:
+            norm, eps = get_norm(self.neox_args)
+            self.specs.append(
+                LayerSpec(NormPipe, norm, self.neox_args.hidden_size, eps=eps)
+            )
+        else:
+            # Keep layer numbering stable for both pipeline and sequential models.
+            self.specs.append(LayerSpec(nn.Identity))
 
         # outputs are now a single tensor: hidden_states
 
         def _logits_helper(embedding, lm_output):
             """Just a wrapper to massage inputs/outputs from pipeline."""
-            if self.neox_args.use_mup:
-                # Since we're using pipeline parallelism, we can't directly use MuReadout. Instead, use this workaround that does the same thing as MuReadout.
-                # https://github.com/microsoft/mup/issues/6#issuecomment-1082156274
-                lm_output = (
-                    lm_output
-                    / self.tied_modules.embed.word_embeddings.weight.infshape.width_mult()
-                )
+            if self.output_multiplier != 1.0:
+                lm_output = lm_output * self.output_multiplier
 
             logits = parallel_lm_logits(
                 lm_output,
@@ -316,6 +382,9 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             return logits
 
         if weight_tying:
+            # The output stage needs only the token table. Unused position tables
+            # there would drift under weight decay and then reset on reload, since a
+            # pipeline checkpoint saves only the input stage's copy (#1577).
             self.specs.append(
                 TiedLayerSpec(
                     "embed",
@@ -324,9 +393,10 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                     self.hidden_size,
                     self.neox_args.padded_vocab_size,
                     self.neox_args.max_position_embeddings,
-                    self.neox_args.hidden_dropout,
+                    self.neox_args.embedding_dropout,
                     self.init_method,
-                    self.num_tokentypes,
+                    num_tokentypes=0,
+                    use_pos_emb=False,
                     forward_fn=_logits_helper,
                     tied_weight_attr="word_embeddings_weight",
                 )
@@ -338,7 +408,6 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                     neox_args=self.neox_args,
                     init_method=self.init_method,
                     parallel_output=self.parallel_output,
-                    is_last_layer=True,
                 )
             )
 

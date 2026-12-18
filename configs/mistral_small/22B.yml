@@ -1,0 +1,43 @@
+# Based on https://huggingface.co/mistralai/Mistral-Small-Instruct-2409/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (8)
+  "model_parallel_size": 1,
+  # Pads the vocab to 32,768 rows, the HF embedding size (see #1396), for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 4096,
+
+  # model settings
+  "num_layers": 56,
+  "hidden_size": 6144,
+  "intermediate_size": 49152, # 16384*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 48, # head_dim 128
+  "num_kv_heads": 8,
+  # This preset uses the published 32K model window as its training length.
+  "seq_length": 32768,
+  "max_position_embeddings": 32768,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 1000000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 56]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "</s>", # Mistral's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/Mistral-Small-Instruct-2409/tokenizer.json",
+
+  "init_method_std": 0.02
+}

@@ -19,6 +19,7 @@ from torch.nn.parameter import Parameter
 from megatron import mpu
 from megatron.model.positional_embeddings import SinusoidalPositionalEmbedding
 from megatron.model.init_functions import get_init_methods
+from megatron.model.utils import mark_weight_decay_group
 
 
 class Embedding(torch.nn.Module):
@@ -55,8 +56,9 @@ class Embedding(torch.nn.Module):
             neox_args.sequence_parallel
         )  # if we are using sequence parallelism, then we'll want to scatter our inputs across the seqlen dim across TP ranks
 
-        self.use_mup = neox_args.use_mup
-        self.mup_embedding_mult = neox_args.mup_embedding_mult
+        self.embedding_multiplier = (
+            neox_args.mup_embedding_mult if neox_args.parameterization != "sp" else 1.0
+        )
         self.mup_rp_embedding_mult = neox_args.mup_rp_embedding_mult
 
         # Word embeddings (parallel).
@@ -67,6 +69,12 @@ class Embedding(torch.nn.Module):
             init_method=self.init_method,
         )
         self._word_embeddings_key = "word_embeddings"
+        embedding_groups = (
+            ("input_embeddings",)
+            if neox_args.no_weight_tying
+            else ("input_embeddings", "output_layer")
+        )
+        mark_weight_decay_group([self.word_embeddings.weight], *embedding_groups)
 
         if neox_args.use_bnb_optimizer:
             try:
@@ -92,6 +100,9 @@ class Embedding(torch.nn.Module):
                 self._position_embeddings_key = "position_embeddings"
                 # Initialize the position embeddings.
                 self.init_method(self.position_embeddings.weight)
+                mark_weight_decay_group(
+                    [self.position_embeddings.weight], "position_embeddings"
+                )
             elif self.embedding_type == "sinusoidal":
                 self.position_embeddings = SinusoidalPositionalEmbedding(
                     self.hidden_size
@@ -108,15 +119,15 @@ class Embedding(torch.nn.Module):
             )
             # Initialize the token-type embeddings.
             self.init_method(self.tokentype_embeddings.weight)
+            mark_weight_decay_group(
+                [self.tokentype_embeddings.weight], "input_embeddings"
+            )
         else:
             self.tokentype_embeddings = None
 
         # Embeddings dropout
         self.embedding_dropout = torch.nn.Dropout(embedding_dropout_prob)
         self.opt_pos_emb_offset = neox_args.opt_pos_emb_offset
-
-        # For ticking position ids forward
-        self.layer_past = None
 
     def add_tokentype_embeddings(self, num_tokentypes):
         """Add token-type embedding. This function is provided so we can add
@@ -135,16 +146,15 @@ class Embedding(torch.nn.Module):
         )
         # Initialize the token-type embeddings.
         self.init_method(self.tokentype_embeddings.weight)
+        mark_weight_decay_group([self.tokentype_embeddings.weight], "input_embeddings")
 
     def forward(self, input_ids, position_ids, tokentype_ids=None):
         # Embeddings.
         words_embeddings = self.word_embeddings(input_ids)
         if self.use_pos_emb and self.embedding_type in ["learned", "sinusoidal"]:
             if self.opt_pos_emb_offset:
-                if self.layer_past is not None:
-                    position_ids = position_ids + self.layer_past + 1
-                self.layer_past = position_ids[:, -1]
-                # OPT always adds 2 for some reason, according to the HF implementation
+                # The caller supplies absolute positions, including cached decode steps.
+                # OPT reserves leading rows in its position embedding table.
                 position_ids = position_ids + self.opt_pos_emb_offset
             position_embeddings = self.position_embeddings(position_ids)
             position_embeddings.mul_(self.mup_rp_embedding_mult)
@@ -160,9 +170,8 @@ class Embedding(torch.nn.Module):
         # Dropout.
         embeddings = self.embedding_dropout(embeddings)
 
-        if self.use_mup:
-            with torch.no_grad():
-                embeddings.mul_(self.mup_embedding_mult)
+        if self.embedding_multiplier != 1.0:
+            embeddings = embeddings * self.embedding_multiplier
 
         if self.sequence_parallel:
             # TODO: megatron-lm does dropout using the scattered embs. This would save a tiny bit of time, perhaps?
@@ -181,15 +190,10 @@ class EmbeddingPipe(Embedding):
         return self.word_embeddings.weight
 
     def forward(self, args):
-        assert (
-            len(args) == 3
-        ), f"Expected 3 arguments (input_ids, position_ids, attention_mask), but got {len(args)}."
-
-        input_ids = args[0]
-        position_ids = args[1]
-        attention_mask = args[2]
+        assert len(args) in (3, 6), f"Expected 3 or 6 arguments, but got {len(args)}."
+        input_ids, position_ids, *context = args
         embeddings = super().forward(input_ids, position_ids)
-        return embeddings, attention_mask
+        return (embeddings, *context)
 
 
 class SoftEmbedding(torch.nn.Module):
@@ -210,12 +214,12 @@ class SoftEmbedding(torch.nn.Module):
             self.initialize_embedding(wte)
         )
 
-    def initialize_embedding(self):
+    def initialize_embedding(self, wte):
         if self.init_string:
             embeds = torch.LongTensor(
                 self.neox_args.tokenizer.tokenize(self.init_string)
-            ).to(self.embedding_module.weight.device)
-            embeds = self.embedding_module(embeds)
+            ).to(wte.weight.device)
+            embeds = wte(embeds)
             if embeds.shape[0] >= self.n_tokens:
                 embeds = embeds[: self.n_tokens, :]  # slice
             else:
@@ -223,8 +227,8 @@ class SoftEmbedding(torch.nn.Module):
                     : self.n_tokens, :
                 ]  # pad up to n_tokens
             return embeds
-        return torch.Tensor(n_tokens, neox_args.hidden_size).uniform_(
-            -self.random_range, self.random_range
+        return torch.Tensor(self.n_tokens, self.neox_args.hidden_size).uniform_(
+            -self.init_range, self.init_range
         )
 
     def forward(self, args: tuple):
@@ -243,7 +247,7 @@ class SoftEmbedding(torch.nn.Module):
             embedding = embedding[:, : self.neox_args.seq_length, ...]
             return embedding, attention_mask
         else:
-            if not (exists(layer_past) and layer_past.numel() > 0):
+            if not (layer_past is not None and layer_past.numel() > 0):
                 # if in inference, on the first forward pass, we want to do the same as in training (append soft embedding)
                 embedding = torch.cat((soft_embedding, embedding), dim=1)
                 embedding = embedding[:, : self.neox_args.seq_length, ...]

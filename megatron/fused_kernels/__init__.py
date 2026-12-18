@@ -20,41 +20,16 @@
 
 import os
 import pathlib
-import subprocess
+import sys
 import torch
 from torch.utils import cpp_extension
 
-# Setting this param to a list has a problem of generating different
-# compilation commands (with different order of architectures) and
-# leading to recompilation of fused kernels. Set it to empty string
-# to avoid recompilation and assign arch flags explicitly in
-# extra_cuda_cflags below
+# An empty arch list makes cpp_extension build for the visible GPUs, which keeps
+# the compile command, and so the cached build, the same across runs.
 os.environ["TORCH_CUDA_ARCH_LIST"] = ""
 
 
 def load(neox_args=None):
-
-    # Check if cuda 11 is installed for compute capability 8.0
-    cc_flag = []
-    if torch.version.hip is None:
-        _, bare_metal_major, bare_metal_minor = _get_cuda_bare_metal_version(
-            cpp_extension.CUDA_HOME
-        )
-        if int(bare_metal_major) >= 11:
-            cc_flag.append("-gencode")
-            cc_flag.append("arch=compute_80,code=sm_80")
-            if int(bare_metal_minor) >= 1:
-                cc_flag.append("-gencode")
-                cc_flag.append("arch=compute_86,code=sm_86")
-            elif int(bare_metal_minor) >= 4:
-                cc_flag.append("-gencode")
-                cc_flag.append("arch=compute_87,code=sm_87")
-            elif int(bare_metal_minor) >= 8:
-                cc_flag.append("-gencode")
-                cc_flag.append("arch=compute_89,code=sm_89")
-        if int(bare_metal_major) >= 12:
-            cc_flag.append("-gencode")
-            cc_flag.append("arch=compute_90,code=sm_90")
 
     # Build path
     srcpath = pathlib.Path(__file__).parent.absolute()
@@ -69,15 +44,11 @@ def load(neox_args=None):
         name, sources, extra_cuda_flags, extra_include_paths
     ):
         if torch.version.hip is not None:
-            extra_cuda_cflags = ["-O3"] + extra_cuda_flags + cc_flag
+            extra_cuda_cflags = ["-O3"] + extra_cuda_flags
         else:
-            extra_cuda_cflags = (
-                ["-O3", "-gencode", "arch=compute_70,code=sm_70", "--use_fast_math"]
-                + extra_cuda_flags
-                + cc_flag
-            )
+            extra_cuda_cflags = ["-O3", "--use_fast_math"] + extra_cuda_flags
 
-        return cpp_extension.load(
+        module = cpp_extension.load(
             name=name,
             sources=sources,
             build_directory=buildpath,
@@ -88,6 +59,9 @@ def load(neox_args=None):
             extra_include_paths=extra_include_paths,
             verbose=verbose,
         )
+        # cpp_extension.load does not register the module, and the kernels are imported by name.
+        sys.modules[name] = module
+        return module
 
     # ==============
     # Fused softmax.
@@ -143,19 +117,6 @@ def load(neox_args=None):
     )
 
 
-def _get_cuda_bare_metal_version(cuda_dir):
-    raw_output = subprocess.check_output(
-        [cuda_dir + "/bin/nvcc", "-V"], universal_newlines=True
-    )
-    output = raw_output.split()
-    release_idx = output.index("release") + 1
-    release = output[release_idx].split(".")
-    bare_metal_major = release[0]
-    bare_metal_minor = release[1][0]
-
-    return raw_output, bare_metal_major, bare_metal_minor
-
-
 def _get_build_path(neox_args=None):
     if neox_args is not None:
         fused_kernels_build_path = getattr(neox_args, "fused_kernels_build_path", None)
@@ -188,5 +149,5 @@ def load_fused_kernels():
             f"ERROR: Fused kernels configured but not properly installed. Please run `from megatron.fused_kernels import load()` then `load()` to load them correctly"
         )
         print("=" * 100)
-        exit()
+        raise SystemExit(1)
     return

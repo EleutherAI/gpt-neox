@@ -1,0 +1,44 @@
+# Based on https://huggingface.co/sarvamai/sarvam-1/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (8)
+  "model_parallel_size": 1,
+  # The Sarvam-1 tokenizer has 68,096 tokens (a multiple of 512), so no extra
+  # padding is needed and the embedding matches HF for model_parallel_size <= 8.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings
+  "num_layers": 28,
+  "hidden_size": 2048,
+  "intermediate_size": 33024, # 11008*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 16, # head_dim 128
+  "num_kv_heads": 8,
+  # Sarvam doesn't publish its pretraining sequence length; this preset uses
+  # the model's 8K context.
+  "seq_length": 8192,
+  "max_position_embeddings": 8192,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 10000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-6,
+  "attention_config": [[["flash"], 28]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "</s>", # Sarvam's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/sarvam-1/tokenizer.json",
+
+  "init_method_std": 0.02
+}

@@ -44,8 +44,8 @@ class BlendableDataset(torch.utils.data.Dataset):
 
         # Build indices.
         start_time = time.time()
-        assert num_datasets < 255
-        self.dataset_index = np.zeros(self.size, dtype=np.uint8)
+        assert num_datasets <= np.iinfo(np.int16).max
+        self.dataset_index = np.zeros(self.size, dtype=np.int16)
         self.dataset_sample_index = np.zeros(self.size, dtype=np.int64)
 
         from megatron.data import helpers

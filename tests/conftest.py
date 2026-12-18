@@ -7,13 +7,9 @@
 
 import sys
 import pytest
-import os
 from os.path import abspath, dirname, join
 import torch
 import warnings
-
-# Set this environment variable for the T5 inference unittest(s) (e.g. google/t5-v1_1-small)
-os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 
 # allow having multiple repository checkouts and not needing to remember to rerun
 # 'pip install -e .[dev]' when switching between checkouts and running tests.
@@ -89,3 +85,14 @@ def pytest_fixture_setup(fixturedef, request):
     if getattr(fixturedef.func, "is_dist_fixture", False):
         dist_fixture_class = fixturedef.func()
         dist_fixture_class(request)
+
+
+# Bypass pytest-forked for tests marked with @pytest.mark.unforked (such as
+# single-process CUDA tests) to prevent "RuntimeError: Cannot re-initialize CUDA in forked subprocess"
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    if item.get_closest_marker("unforked"):
+        from _pytest.runner import runtestprotocol
+
+        runtestprotocol(item, nextitem=nextitem)
+        return True
