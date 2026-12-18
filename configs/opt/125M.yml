@@ -1,0 +1,87 @@
+# Based on https://huggingface.co/facebook/opt-125m/blob/main/config.json
+#
+# Training settings follow the OPT paper (https://arxiv.org/abs/2205.01068,
+# section 2.2 and table 1) and metaseq's OPT launcher
+# (https://github.com/facebookresearch/metaseq/blob/main/metaseq/launcher/opt_baselines.py).
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (12)
+  "model_parallel_size": 1,
+  # The OPT tokenizer has 50,265 tokens. Pads the vocab to 50,272 rows, the HF
+  # embedding size (see #1396), for model_parallel_size 1, 2 or 4.
+  "make_vocab_size_divisible_by": 1571,
+
+  # model settings
+  "num_layers": 12,
+  "hidden_size": 768,
+  "intermediate_size": 3072,
+  "num_attention_heads": 12, # head_dim 64
+  "seq_length": 2048,
+  "max_position_embeddings": 2048,
+  "pos_emb": "learned",
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 12]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": true,
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": true,
+  "activation": "relu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "</s>", # OPT's end-of-document token; change it if you use a different tokenizer
+  # OPT's HF repos have no tokenizer.json. OPT pretraining only appended </s>
+  # to each document, so write one that doesn't also prepend it, with
+  # AutoTokenizer.from_pretrained("facebook/opt-125m", add_bos_token=False).save_pretrained(path)
+  # (every OPT size uses the same tokenizer)
+  # "vocab-file": "/path/to/opt/tokenizer.json",
+
+  # Megatron-LM initialization: normal with std 0.006, and std / sqrt(2 * num_layers)
+  # for the attention and MLP output layers
+  "init_method": "normal",
+  "output_layer_init_method": "scaled_normal",
+  "init_method_std": 0.006,
+
+  # Dropout 0.1 throughout, except on the embeddings
+  "hidden_dropout": 0.1,
+  "attention_dropout": 0.1,
+  "embedding_dropout": 0.0,
+
+  "optimizer": {
+    "type": "Adam",
+    "params": {
+      "lr": 0.0006,
+      "betas": [0.9, 0.95],
+      "eps": 1.0e-8
+    }
+  },
+  "min_lr": 0.00006,
+  "weight_decay": 0.1,
+  # metaseq decays every parameter, including biases, LayerNorm weights and embeddings
+  "weight_decay_exclude": [],
+  "gradient_clipping": 1.0,
+
+  # Linear warmup over 375M tokens (715 steps), then linear decay to 10% of the
+  # peak LR at 300B tokens (572,204 steps), where training ends. NeoX's linear
+  # decay heads for 0 and stops at min_lr, so lr_decay_iters is stretched to
+  # 715 + (572,204 - 715) / 0.9 for it to reach min_lr at step 572,204.
+  "train_iters": 572204,
+  "lr_decay_iters": 635703,
+  "lr_decay_style": "linear",
+  "warmup": 0.0011247, # 715 steps
+
+  # 256 sequences of 2,048 tokens (about 0.5M tokens) per step, split across
+  # data-parallel GPUs. Raise gradient_accumulation_steps to shrink the
+  # per-GPU micro batch.
+  "train_batch_size": 256,
+
+  # fp16 with dynamic loss scaling
+  "precision": "fp16"
+}
