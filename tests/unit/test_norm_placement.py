@@ -15,12 +15,14 @@
 import copy
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 import megatron.model.transformer as transformer
+from megatron.checkpointing import check_checkpoint_args, save_ds_checkpoint
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_norm_placement
 
@@ -310,6 +312,45 @@ def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch):
     restored.load_state_dict(layer.state_dict(), strict=True)
     for actual, expected in zip(restored.parameters(), layer.parameters()):
         assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "saved_settings,resume_settings,mismatch",
+    [
+        (dict(norm_placement=INSIDE), {}, "norm_placement"),
+        (dict(final_norm=False), {}, "final_norm"),
+        (
+            dict(
+                norm_placement=SANDWICH,
+                sandwich_norm_depth_init={"attention": 0, "mlp": 1},
+            ),
+            dict(norm_placement=SANDWICH),
+            None,
+        ),
+    ],
+)
+def test_checkpoint_norm_settings(
+    monkeypatch, saved_settings, resume_settings, mismatch
+):
+    def args(settings):
+        return NeoXArgs.from_dict(
+            arg_config(norm="rmsnorm", no_save_rng=True, **settings)
+        )
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    model = Mock()
+    saved = args(saved_settings)
+    save_ds_checkpoint(1, model, saved)
+    metadata = model.save_checkpoint.call_args.kwargs["client_state"]["args"]
+    check_checkpoint_args(saved, metadata)
+
+    requested = args(resume_settings)
+    if mismatch:
+        with pytest.raises(AssertionError, match=mismatch):
+            check_checkpoint_args(requested, metadata)
+        # Legacy checkpoints predate both layout fields.
+        del metadata["norm_placement"], metadata["final_norm"]
+    check_checkpoint_args(requested, metadata)
 
 
 TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
