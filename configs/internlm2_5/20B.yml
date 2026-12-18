@@ -1,0 +1,49 @@
+# Based on https://huggingface.co/internlm/internlm2_5-20b/blob/main/config.json
+#
+# Same architecture as InternLM2 20B (configs/internlm2/20B.yml) apart from the
+# RoPE base and position limit.
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (8)
+  "model_parallel_size": 1,
+  # The InternLM2.5 tokenizer has 92,544 tokens (a multiple of 128), so no extra
+  # padding is needed and the embedding matches HF for any valid
+  # model_parallel_size.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings
+  "num_layers": 48,
+  "hidden_size": 6144,
+  "intermediate_size": 49152, # 16384*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 48, # head_dim 128
+  "num_kv_heads": 8,
+  # InternLM doesn't publish InternLM2.5's pretraining sequence length; this
+  # preset uses 32,768 tokens, the length of InternLM2's final pretraining
+  # stage, with InternLM2.5's RoPE base.
+  "seq_length": 32768,
+  "max_position_embeddings": 262144,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 50000000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 48]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "SPMTokenizer",
+  "tokenizer_eod_token": "</s>", # InternLM's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/internlm2_5-20b/tokenizer.model",
+
+  "init_method_std": 0.02
+}

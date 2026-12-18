@@ -1,0 +1,49 @@
+# Based on the InternLM tech report, section 2.3
+# (https://github.com/InternLM/InternLM-techreport/blob/main/InternLM.pdf)
+#
+# The report gives the depth, width, head count and 2K context. The rest of the
+# architecture follows InternLM 7B (7B.yml) and InternLM's training code,
+# including the MLP width rule: 8/3 x hidden_size, rounded up to a multiple
+# of 256.
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (80)
+  "model_parallel_size": 1,
+  # The report's 65.5K-token BPE vocab isn't public, so this uses the InternLM
+  # 7B/20B tokenizer: 103,168 tokens (a multiple of 256), with no extra padding
+  # for model_parallel_size 1, 2, 4, 8 or 16.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings
+  "num_layers": 82,
+  "hidden_size": 10240,
+  "intermediate_size": 82176, # 27392*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 80, # head_dim 128
+  "seq_length": 2048,
+  "max_position_embeddings": 2048,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 10000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5, # as in InternLM's training configs
+  "attention_config": [[["flash"], 82]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  # Q, K, V and output projections have biases; the MLP doesn't
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "SPMTokenizer",
+  "tokenizer_eod_token": "</s>", # InternLM's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/internlm-7b/tokenizer.model",
+
+  "init_method_std": 0.02
+}
