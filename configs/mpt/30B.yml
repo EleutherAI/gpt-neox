@@ -1,0 +1,49 @@
+# Based on https://huggingface.co/mosaicml/mpt-30b/blob/main/config.json
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (64)
+  "model_parallel_size": 1,
+  # MPT uses the GPT-NeoX-20B tokenizer (about 50K tokens). Pads the vocab to
+  # 50,432 rows, the HF embedding size (see #1396), for any valid
+  # model_parallel_size.
+  "make_vocab_size_divisible_by": 788,
+
+  # model settings
+  "num_layers": 48,
+  "hidden_size": 7168,
+  "intermediate_size": 28672, # expansion_ratio 4
+  "num_attention_heads": 64, # head_dim 112
+  # Pretrained on 2,048-token sequences
+  "seq_length": 2048,
+  "max_position_embeddings": 8192,
+  "pos_emb": "alibi", # MPT's alibi_bias_max of 8 gives the standard ALiBi slopes
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 48]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  # Unfused GELU is exact, matching MPT
+  "activation": "gelu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/gpt-neox-20b/tokenizer.json",
+
+  # MPT's init (init_config in the HF config) is kaiming_normal_ with fan_in and
+  # the ReLU gain, std = sqrt(2 / fan_in), for every weight including the
+  # embeddings, with the projections that write to the residual stream further
+  # divided by sqrt(2 * num_layers). Every weight except the MLP output
+  # projection has fan_in = hidden_size, so this matches MPT everywhere but
+  # there: MPT starts the MLP output projection at half this std.
+  "init_method": "normal",
+  "init_method_std": 0.016703827619526525, # sqrt(2 / hidden_size)
+  "output_layer_init_method": "scaled_normal"
+}
