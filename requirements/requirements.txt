@@ -11,8 +11,9 @@ packaging
 peft==0.9.0
 pybind11>=2.6.2
 regex
-# sentencepiece 0.2.3 needs protobuf 7.36.1 or newer, and requirements-wandb.txt pins 4.25.8
-sentencepiece<0.2.3
+# sentencepiece 0.2.2 can't load tokenizers with a null-character piece (e.g. InternLM), and
+# 0.2.3 needs protobuf 7.36.1 or newer, while requirements-wandb.txt pins 4.25.8
+sentencepiece==0.2.1
 six
 tiktoken>=0.1.2
 tokenizers>=0.12.1
