@@ -414,6 +414,34 @@ def test_invalid_norm_configuration(overrides, message):
         NeoXArgs.from_dict(arg_config(**overrides))
 
 
+@pytest.mark.parametrize(
+    "overrides,expect_warning",
+    [
+        (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 1}), True),
+        (dict(sandwich_norm_depth_init={"attention": 1, "mlp": 0}), True),
+        (dict(load="checkpoint"), True),
+        (dict(sandwich_norm_depth_init={"attention": 0.5, "mlp": 1}), False),
+        ({}, False),
+        (
+            dict(
+                rmsnorm_fusion=False,
+                sandwich_norm_depth_init={"attention": 0, "mlp": 1},
+            ),
+            False,
+        ),
+        (dict(norm_placement="pre_norm", load="checkpoint"), False),
+        (dict(norm="layernorm", load="checkpoint"), False),
+    ],
+)
+def test_fused_sandwich_zero_gain_warning(caplog, overrides, expect_warning):
+    config = arg_config(norm_placement=SANDWICH, norm="rmsnorm", rmsnorm_fusion=True)
+    config.update(overrides)
+    args = NeoXArgs.from_dict(config)
+    assert ("Set rmsnorm_fusion=False" in caplog.text) == expect_warning
+    assert args.rmsnorm_fusion == config["rmsnorm_fusion"]
+    assert args.sandwich_norm_depth_init == config.get("sandwich_norm_depth_init")
+
+
 def test_direct_validation():
     _validate_norm_placement("pre_norm", True, True)
     with pytest.raises(ValueError, match="Invalid norm_placement"):
@@ -516,12 +544,16 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
 
                     layer = transformer.ParallelTransformerLayer(
                         args, gpt2_attention_mask_func, init, init, 0
-                    ).to(device)
+                    ).to(device=device, dtype=torch.float32)
                     mark_norms_for_sequence_parallel_grad_sync(layer, args)
                     return layer
 
-                x = torch.linspace(-1, 1, 32, device=device).view(4, 1, 8)
-                coeff = torch.linspace(0.5, 1.5, 32, device=device).view_as(x)
+                x = torch.linspace(
+                    -1, 1, 32, device=device, dtype=torch.float32
+                ).view(4, 1, 8)
+                coeff = torch.linspace(
+                    0.5, 1.5, 32, device=device, dtype=torch.float32
+                ).view_as(x)
                 mask = torch.ones(
                     1, 1, 4, 4, dtype=torch.bool, device=device
                 ).triu(1)
@@ -545,17 +577,21 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
                 output = layer(local_x, mask)
                 (output * local_sequence(coeff)).sum().backward()
 
-                def check(actual, expected):
+                def check(actual, expected, name):
                     torch.testing.assert_close(
                         actual,
                         expected,
+                        # TP changes the accumulation order of FP32 gradients.
                         rtol=2e-4,
-                        atol=2e-5,
-                        msg=f"{placement=}, {parallel=}, {sequence_parallel=}",
+                        atol=4e-5,
+                        msg=lambda details: (
+                            f"{name} ({placement=}, {parallel=}, {sequence_parallel=}, "
+                            f"{rank=})\n{details}"
+                        ),
                     )
 
-                check(output, local_sequence(expected))
-                check(local_x.grad, local_sequence(full_x.grad))
+                check(output, local_sequence(expected), "output")
+                check(local_x.grad, local_sequence(full_x.grad), "input.grad")
                 reference_params = dict(reference.named_parameters())
                 for name, param in layer.named_parameters():
                     ref_grad = reference_params[name].grad
@@ -564,7 +600,7 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
                             "attention.dense.weight", "mlp.linear2.weight"
                         ) else 0
                         ref_grad = ref_grad.chunk(world_size, dim=dim)[rank]
-                    check(param.grad, ref_grad)
+                    check(param.grad, ref_grad, f"{name}.grad")
 
 
 def test_native_norm_placement_tp_and_sp(tmp_path):

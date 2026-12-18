@@ -205,6 +205,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Optional sandwich RMSNorm output gains: {attention: a, mlp: m}.
     Each finite, non-negative constant is divided by sqrt(num_layers).
     None keeps the default gain initialization.
+    Set rmsnorm_fusion=False when training with a zero gain. Fused RMSNorm can leave that gain frozen.
     """
 
     final_norm: bool = True
