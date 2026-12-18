@@ -1599,6 +1599,15 @@ Training Arguments
     https://arxiv.org/pdf/2204.02311
     https://arxiv.org/pdf/2309.10305
 
+- **gpt_j_z_loss**: bool
+
+    Default = False
+
+    Use GPT-J-style Z-loss for language-model training: (log Z - stop_gradient(max logit))^2,
+    rather than (log Z)^2. The maximum is over the full vocabulary. Set z_loss: 0.0001
+    to use GPT-J's coefficient; z_loss: 0.0 still disables the penalty. Does not change
+    reward-model Z-loss.
+
 - **kto_beta**: float
 
     Default = 0.1

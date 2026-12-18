@@ -32,8 +32,10 @@ def test_cross_entropy_routes_to_fused_implementation(monkeypatch):
     tp_group = object()
     calls = []
 
-    def fused_vocab_parallel_cross_entropy(logits, targets, group, compute_z_loss):
-        calls.append((logits, targets, group, compute_z_loss))
+    def fused_vocab_parallel_cross_entropy(
+        logits, targets, group, compute_z_loss, gpt_j_z_loss
+    ):
+        calls.append((logits, targets, group, compute_z_loss, gpt_j_z_loss))
         return torch.full_like(targets, 2.0, dtype=output.dtype)
 
     monkeypatch.setitem(
@@ -48,10 +50,13 @@ def test_cross_entropy_routes_to_fused_implementation(monkeypatch):
     loss = cross_entropy(output, (labels, loss_mask), _fused=True)
 
     assert loss.item() == 2.0
-    assert calls == [(output, labels, tp_group, False)]
+    assert calls == [(output, labels, tp_group, False, False)]
 
 
-def test_fused_cross_entropy_matches_reference_and_uses_two_collectives(monkeypatch):
+@pytest.mark.parametrize("gpt_j_z_loss", [False, True])
+def test_fused_cross_entropy_matches_reference_and_uses_two_collectives(
+    monkeypatch, gpt_j_z_loss
+):
     from megatron.fused_kernels.fused_cross_entropy import (
         fused_vocab_parallel_cross_entropy,
     )
@@ -69,12 +74,28 @@ def test_fused_cross_entropy_matches_reference_and_uses_two_collectives(monkeypa
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
 
-    fused_loss = fused_vocab_parallel_cross_entropy(fused_logits, targets, tp_group)
+    fused_loss = fused_vocab_parallel_cross_entropy(
+        fused_logits,
+        targets,
+        tp_group,
+        compute_z_loss=gpt_j_z_loss,
+        gpt_j_z_loss=gpt_j_z_loss,
+    )
     reference_loss = torch.nn.functional.cross_entropy(
         reference_logits.view(-1, reference_logits.size(-1)),
         targets.view(-1),
         reduction="none",
     ).view_as(targets)
+
+    if gpt_j_z_loss:
+        fused_loss, fused_penalty = fused_loss
+        shifted = reference_logits - reference_logits.detach().amax(
+            dim=-1, keepdim=True
+        )
+        reference_penalty = shifted.logsumexp(dim=-1).square()
+        torch.testing.assert_close(fused_penalty, reference_penalty)
+        fused_loss = fused_loss + 1e-4 * fused_penalty
+        reference_loss = reference_loss + 1e-4 * reference_penalty
 
     torch.testing.assert_close(fused_loss, reference_loss)
     fused_loss.sum().backward()

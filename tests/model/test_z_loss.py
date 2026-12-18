@@ -22,7 +22,9 @@ from tests.unit.test_qk_layernorm import _spawn_two_ranks, _tp_rank
 pytestmark = pytest.mark.cpu
 
 
-def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, fp16):
+def _check_sharded_lm_loss(
+    rank, world_size, device, dtype, fused, coefficient, fp16, gpt_j_z_loss
+):
     # Targets and token maxima lie on different shards. Large offsets exercise
     # logsumexp stability, and the largest offset belongs to a masked token.
     logits = torch.tensor(
@@ -44,7 +46,12 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
     # Keep the reference logsumexp gradient accurate at large offsets.
     reference = logits.detach().double().requires_grad_()
     token_losses = F.cross_entropy(reference.transpose(1, 2), labels, reduction="none")
-    penalty = reference.logsumexp(dim=-1).square()
+    if gpt_j_z_loss:
+        # GPT-J's sharded projection stops gradients through the global maximum.
+        shifted = reference - reference.detach().amax(dim=-1, keepdim=True)
+        penalty = shifted.logsumexp(dim=-1).square()
+    else:
+        penalty = reference.logsumexp(dim=-1).square()
     expected = ((token_losses + coefficient * penalty) * mask).sum() / mask.sum()
     expected.backward()
 
@@ -57,6 +64,7 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
         _fused=fused,
         z_loss=coefficient,
         metrics=metrics,
+        gpt_j_z_loss=gpt_j_z_loss,
     )
     loss.backward()
 
@@ -82,15 +90,35 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
 
 def _run_tensor_parallel_lm_loss(rank, world_size, store_path):
     with _tp_rank(rank, world_size, store_path) as device:
-        for coefficient in (0.0, 0.025):
+        for coefficient, gpt_j_z_loss in (
+            (0.0, False),
+            (0.0, True),
+            (0.025, False),
+            (1e-4, True),
+            (0.025, True),
+        ):
             for dtype in (torch.float32, torch.float16, torch.bfloat16):
                 for fused in (False, True):
                     _check_sharded_lm_loss(
-                        rank, world_size, device, dtype, fused, coefficient, False
+                        rank,
+                        world_size,
+                        device,
+                        dtype,
+                        fused,
+                        coefficient,
+                        False,
+                        gpt_j_z_loss,
                     )
             # fp16_lm_cross_entropy
             _check_sharded_lm_loss(
-                rank, world_size, device, torch.float16, False, coefficient, True
+                rank,
+                world_size,
+                device,
+                torch.float16,
+                False,
+                coefficient,
+                True,
+                gpt_j_z_loss,
             )
 
 
