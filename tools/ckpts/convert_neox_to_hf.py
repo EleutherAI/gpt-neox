@@ -14,6 +14,8 @@
 
 import os
 import sys
+import zipfile
+from pathlib import Path
 
 import yaml
 import argparse
@@ -281,11 +283,21 @@ def get_key(loaded_config, key, default=None):
             return default
 
 
+def _check_output_logit_scale(settings, source):
+    scale = get_key(settings, "output_logit_scale", 1.0)
+    if scale != 1.0:
+        raise NotImplementedError(
+            f"{source} sets output_logit_scale={scale!r}. "
+            "Hugging Face export requires output_logit_scale=1.0."
+        )
+
+
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
     """take in a loaded yaml from NeoX and assign relevant values to HF config.
     Returns: GPTNeoXConfig() object
     """
 
+    _check_output_logit_scale(neox_config, "The config")
     if get_key(neox_config, "rotary_proportional", False):
         raise NotImplementedError(
             "Hugging Face export does not support rotary_proportional. "
@@ -578,6 +590,18 @@ def convert(
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
+
+    # Both layouts store the fixed model arguments in the rank files. Older
+    # layer-only checkpoints rely on the supplied config.
+    for rank_file in Path(input_checkpoint_path).glob("mp_rank_*_model_states.pt"):
+        saved_args = torch.load(
+            rank_file,
+            map_location="meta",
+            mmap=zipfile.is_zipfile(rank_file),
+            weights_only=False,
+        ).get("args")
+        if saved_args is not None:
+            _check_output_logit_scale(saved_args, rank_file.name)
 
     if not is_rm:
         hf_model = AutoModelForCausalLM.from_config(hf_config)

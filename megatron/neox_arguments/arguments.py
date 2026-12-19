@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 import json
 import logging
+import math
 import copy
 import torch
 import argparse
@@ -1871,6 +1872,23 @@ class NeoXArgs(*BASE_CLASSES):
                 logging.error(error_message)
                 raise ValueError(error_message)
                 return False
+
+        if not math.isfinite(self.output_logit_scale) or self.output_logit_scale <= 0:
+            error_message = (
+                f"{FAIL}"
+                + self.__class__.__name__
+                + f".validate_values() output_logit_scale must be finite and greater than 0, got {self.output_logit_scale}."
+            )
+            logging.error(error_message)
+            raise ValueError(error_message)
+        if self.output_logit_scale != 1.0 and self.train_impl == "rm":
+            error_message = (
+                f"{FAIL}"
+                + self.__class__.__name__
+                + ".validate_values() output_logit_scale is not supported with train_impl='rm', whose output head produces a reward rather than vocabulary logits."
+            )
+            logging.error(error_message)
+            raise ValueError(error_message)
 
         if self.fp16_lm_cross_entropy and self.precision != "fp16":
             error_message = (
