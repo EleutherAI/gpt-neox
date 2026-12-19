@@ -41,7 +41,7 @@ from megatron.model.utils import (
     reduce_weight_grads_from_model_parallel_region,
 )
 from megatron.model.positional_embeddings import (
-    RotaryEmbedding,
+    build_rotary_embedding,
     apply_rotary_pos_emb_torch,
     apply_rotary_pos_emb,
     AliBi,
@@ -676,30 +676,8 @@ class ParallelSelfAttention(nn.Module):
 
         # TODO: this arg shouldn't need to be passed in - get from neox_args
         if rotary:
-            if neox_args.rotary_pct == 1:
-                self.rotary_ndims = None
-            else:
-                assert neox_args.rotary_pct < 1
-                self.rotary_ndims = int(
-                    self.hidden_size_per_attention_head * neox_args.rotary_pct
-                )
-            dim = (
-                self.rotary_ndims
-                if self.rotary_ndims is not None
-                else self.hidden_size_per_attention_head
-            )
-            self.rotary_emb = RotaryEmbedding(
-                dim,
-                base=neox_args.rotary_emb_base,
-                max_seq_len=neox_args.seq_length,
-                precision=neox_args.params_dtype,
-                save_inv_freqs=neox_args.rotary_save_freqs_buffer,
-                rope_scaling=neox_args.rope_scaling,
-                frequency_dim=(
-                    self.hidden_size_per_attention_head
-                    if neox_args.rotary_proportional
-                    else dim
-                ),
+            self.rotary_emb, self.rotary_ndims = build_rotary_embedding(
+                neox_args, layer_number, self.hidden_size_per_attention_head
             )
         else:
             self.rotary_emb = None

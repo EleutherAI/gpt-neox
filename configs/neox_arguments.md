@@ -731,6 +731,31 @@ Model Arguments
 
     Base for rotary positional embedding
 
+- **rope_config**: list
+
+    Default = None
+
+    Per-layer RoPE variant names for `pos_emb: rotary`. Accepts one name per layer
+    or the same repeated patterns as `attention_config`. The pattern must cover
+    exactly `num_layers`. Every layer defaults to `"default"`, which uses
+    `rotary_emb_base` and `rotary_pct`. Use `"nope"` to skip RoPE on a layer.
+    For example, `[[["default", "default", "default", "nope"], "all"]]`
+    skips RoPE on every fourth layer. Hugging Face export requires every layer
+    to use RoPE with the same base and percentage. NeoX checkpoints record the
+    resolved base and percentage or NoPE for each layer. Native loading and
+    Hugging Face export validate those settings when the checkpoint contains them.
+
+- **rope_variants**: dict
+
+    Default = None
+
+    Named overrides for `rope_config`. Each variant can set `base`, `pct`, or both.
+    Omitted fields inherit the model-wide values. The rotated width
+    `int(head_dim * pct)` must be positive and even.
+    With `rotary_emb_base: 1000000` and `rope_variants: {"local": {"base": 10000}}`,
+    the 26-layer pattern `[[["local", "local", "local", "local", "local", "default"], 4], [["local"], 2]]`
+    uses the larger base on layers 6, 12, 18 and 24. The attention pattern is independent.
+
 - **rope_scaling**: dict
 
     Default = None

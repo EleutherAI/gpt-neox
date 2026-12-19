@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import os
 import sys
+import zipfile
+from pathlib import Path
 
 import yaml
 import argparse
@@ -37,6 +40,7 @@ sys.path.append(
     )
 )
 from megatron.neox_arguments.neox_args import normalize_attention_bias
+from megatron.neox_arguments.rope import expand_rope_config, resolve_rope_variant
 from megatron.tokenizer import build_tokenizer
 
 
@@ -281,6 +285,41 @@ def get_key(loaded_config, key, default=None):
             return default
 
 
+def _check_checkpoint_rope(input_checkpoint_path, hf_config):
+    """Check the RoPE that the HF model will actually apply against every rank."""
+    if isinstance(hf_config, GPTNeoXConfig):
+        target = (hf_config.rotary_emb_base, hf_config.rotary_pct)
+    else:  # Llama and Mistral rotate the full head.
+        target = (hf_config.rope_theta, 1.0)
+
+    # Both layouts store client state in the rank files. Older checkpoints may
+    # have only layer files or no RoPE metadata, in which case the YAML is authoritative.
+    supports_mmap = "mmap" in inspect.signature(torch.load).parameters
+    for path in sorted(Path(input_checkpoint_path).glob("mp_rank_*_model_states.pt")):
+        # Inspect metadata without putting checkpoint weights on the GPU. Modern
+        # zip checkpoints can also avoid reading tensor storage from disk.
+        options = {"mmap": True} if supports_mmap and zipfile.is_zipfile(path) else {}
+        state = torch.load(path, map_location="meta", weights_only=False, **options)
+        if "layer_rope_settings" not in state:
+            continue
+        layers = state["layer_rope_settings"]
+        if (
+            not isinstance(layers, (list, tuple))
+            or len(layers) != hf_config.num_hidden_layers
+        ):
+            raise ValueError(
+                f"{path.name} must have one RoPE setting for each of the "
+                f"{hf_config.num_hidden_layers} layers in the export config."
+            )
+        for index, setting in enumerate(layers, start=1):
+            if not isinstance(setting, (list, tuple)) or tuple(setting) != target:
+                raise ValueError(
+                    f"RoPE mismatch at layer {index} in {path.name}. The checkpoint "
+                    f"records {setting!r} (None denotes NoPE), but the "
+                    f"{hf_config.model_type} export uses (base, pct) = {target} on every layer."
+                )
+
+
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
     """take in a loaded yaml from NeoX and assign relevant values to HF config.
     Returns: GPTNeoXConfig() object
@@ -291,6 +330,32 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "Hugging Face export does not support rotary_proportional. "
             "The converter would discard the full-head frequency spacing."
         )
+
+    rotary_base = get_key(neox_config, "rotary_emb_base", 10000.0)
+    rotary_pct = get_key(neox_config, "rotary_pct", 1.0)
+    rope_config = get_key(neox_config, "rope_config")
+    if rope_config is not None:
+        variants = get_key(neox_config, "rope_variants")
+        names = expand_rope_config(
+            rope_config,
+            variants,
+            get_key(neox_config, "num_layers"),
+            get_key(neox_config, "pos_emb"),
+        )
+        settings = {
+            resolve_rope_variant(name, variants, rotary_base, rotary_pct)
+            for name in names
+        }
+        if None in settings or len(settings) != 1:
+            raise NotImplementedError(
+                f"The '{architecture}' Hugging Face export requires uniform RoPE. "
+                "rope_config with NoPE layers or differing bases or percentages cannot be exported."
+            )
+        rotary_base, rotary_pct = settings.pop()
+        if architecture in ("llama", "mistral") and rotary_pct != 1:
+            raise NotImplementedError(
+                f"The '{architecture}' Hugging Face export requires full-head RoPE (pct=1)."
+            )
 
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
@@ -406,7 +471,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 "rms_norm_eps": get_key(neox_config, "rms-norm-epsilon", 1.0e-6),
                 "bos_token_id": tokenizer.eod,
                 "eos_token_id": tokenizer.eod,
-                "rope_theta": get_key(neox_config, "rotary-emb-base", 10000.0),
+                "rope_theta": rotary_base,
                 "rope_scaling": get_key(neox_config, "rope-scaling"),
             }
         )
@@ -423,10 +488,8 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         # GPT-NeoX HF model class-specific options
         args.update(
             {
-                "rotary_pct": get_key(neox_config, "rotary-pct", default=1.0),
-                "rotary_emb_base": get_key(
-                    neox_config, "rotary-emb-base", default=10000.0
-                ),
+                "rotary_pct": rotary_pct,
+                "rotary_emb_base": rotary_base,
                 "use_parallel_residual": get_key(neox_config, "gpt-j-residual", False),
                 "layer_norm_eps": get_key(neox_config, "layernorm-epsilon", 1e-5),
                 "intermediate_size": get_key(
@@ -578,6 +641,7 @@ def convert(
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
+    _check_checkpoint_rope(input_checkpoint_path, hf_config)
 
     if not is_rm:
         hf_model = AutoModelForCausalLM.from_config(hf_config)
