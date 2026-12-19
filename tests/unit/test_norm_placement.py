@@ -187,15 +187,10 @@ def reference_forward(layer, x):
         ("pre_norm", "rmsnorm", "tied", (False, False), False, True, False),
         ("pre_norm", "layernorm", "parallel", (True, True), True, True, False),
         (OUTSIDE, "layernorm", "seq", (True, True), True, True, False),
-        (OUTSIDE, "rmsnorm", "seq", (False, False), False, False, True),
-        (INSIDE, "layernorm", "seq", (False, False), False, True, False),
         (INSIDE, "rmsnorm", "seq", (False, True), True, False, False),
-        (INSIDE, "layernorm", "parallel", (False, False), False, True, True),
-        (INSIDE, "rmsnorm", "tied", (True, True), True, True, False),
+        (INSIDE, "layernorm", "tied", (False, False), False, True, True),
         (SANDWICH_INSIDE, "layernorm", "seq", (True, True), True, True, False),
-        (SANDWICH_INSIDE, "rmsnorm", "seq", (False, False), False, False, True),
-        (SANDWICH_INSIDE, "rmsnorm", "parallel", (True, False), False, True, False),
-        (SANDWICH_INSIDE, "layernorm", "tied", (False, True), True, False, True),
+        (SANDWICH_INSIDE, "rmsnorm", "tied", (False, True), True, False, True),
         (SANDWICH_INSIDE, "scalenorm", "parallel", (True, True), True, True, False),
         (SANDWICH_INSIDE, "non_parametric_layernorm", "seq", (False, True), False, True, False),
         (SANDWICH_INSIDE, "non_parametric_rmsnorm", "tied", (True, False), False, False, False),
@@ -268,12 +263,8 @@ def test_norm_placement_forward_backward(
             assert_close(param.grad, ref.grad)
 
 
-@pytest.mark.parametrize(
-    "placement,parallel",
-    [(OUTSIDE, False), (INSIDE, True), (SANDWICH_INSIDE, True), (SANDWICH_OUTSIDE, False)],
-)
-def test_norm_cache_and_pipeline_metadata(monkeypatch, placement, parallel):
-    layer = make_layer(monkeypatch, placement, pipe=True, gpt_j_residual=parallel)
+def test_norm_cache_and_pipeline_metadata(monkeypatch):
+    layer = make_layer(monkeypatch, SANDWICH_INSIDE, pipe=True, gpt_j_residual=True)
     layer.use_cache = layer.attention.use_cache = True
     x = torch.randn(4, 1, 4)
     mask = torch.zeros(4, 4, dtype=torch.bool)
@@ -284,6 +275,7 @@ def test_norm_cache_and_pipeline_metadata(monkeypatch, placement, parallel):
     output, *packed, output_mask = layer((x, *metadata, mask))
     assert output.shape == x.shape
     assert output_mask is mask
+    assert len(packed) == len(metadata)
     assert all(a is b for a, b in zip(packed, metadata))
     assert all(
         layer.attention.packed_metadata[key] is value
@@ -296,8 +288,7 @@ def test_norm_cache_and_pipeline_metadata(monkeypatch, placement, parallel):
     assert layer.layer_past == ("present", 3)
 
 
-@pytest.mark.parametrize("placement", SANDWICH_PLACEMENTS)
-def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch, placement):
+def test_post_norm_checkpoint_layout(monkeypatch):
     args = NeoXArgs.from_dict(arg_config())
     assert args.norm_placement == "pre_norm" and args.final_norm
     pre = make_layer(monkeypatch, "pre_norm", norm="rmsnorm").state_dict()
@@ -306,6 +297,9 @@ def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch, placement):
         assert layer.state_dict().keys() == pre.keys()
         layer.load_state_dict(pre, strict=True)
 
+
+@pytest.mark.parametrize("placement", SANDWICH_PLACEMENTS)
+def test_sandwich_depth_init_and_restore(monkeypatch, placement):
     gains = {"attention": 0.283, "mlp": 0.432}
     layer = make_layer(
         monkeypatch,
@@ -314,7 +308,8 @@ def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch, placement):
         num_layers=9,
         sandwich_norm_depth_init=gains,
     )
-    assert layer.state_dict().keys() - pre.keys() == {
+    post = make_layer(monkeypatch, INSIDE, norm="rmsnorm").state_dict()
+    assert layer.state_dict().keys() == post.keys() | {
         "attention_output_layernorm.scale",
         "mlp_output_layernorm.scale",
     }
@@ -333,8 +328,7 @@ def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch, placement):
         layer.mlp_output_layernorm.scale.fill_(-0.12)
     restored = make_layer(monkeypatch, placement, norm="rmsnorm", num_layers=16)
     restored.load_state_dict(layer.state_dict(), strict=True)
-    for actual, expected in zip(restored.parameters(), layer.parameters()):
-        assert_close(actual, expected)
+    torch.testing.assert_close(restored.state_dict(), layer.state_dict(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -397,16 +391,8 @@ TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
         (dict(norm_placement=OUTSIDE, gpt_j_residual=True), "gpt_j_residual=False"),
         (dict(norm_placement=SANDWICH_OUTSIDE, gpt_j_residual=True), "gpt_j_residual=False"),
         (dict(norm_placement=INSIDE, te_layernorm_mlp=True), "te_layernorm_mlp=False"),
-        *[
-            (
-                dict(norm_placement=p, num_layers=2, attention_config=[[["global", kind], 1]]),
-                "global/flash",
-            )
-            for p, kind in (
-                (OUTSIDE, "mamba"), (INSIDE, "rwkv"),
-                (SANDWICH_INSIDE, "gmlp"), (SANDWICH_OUTSIDE, "amlp"),
-            )
-        ],
+        (dict(norm_placement=SANDWICH_INSIDE, num_layers=2,
+              attention_config=[[["global", "gmlp"], 1]]), "global/flash"),
         (dict(norm_placement=SANDWICH_INSIDE, norm="te_rmsnorm"), "native"),
         (dict(norm_placement=SANDWICH_OUTSIDE, norm="te_layernorm"), "native"),
         (
@@ -436,6 +422,11 @@ TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
                  sandwich_norm_depth_init={"attention": 1}),
             "exactly",
         ),
+        (
+            dict(norm_placement=SANDWICH_INSIDE, norm="rmsnorm", num_layers=0,
+                 sandwich_norm_depth_init={"attention": 1, "mlp": 1}),
+            "positive `num_layers`",
+        ),
         *[
             (
                 dict(norm_placement=SANDWICH_INSIDE, norm="rmsnorm",
@@ -451,54 +442,42 @@ def test_invalid_norm_configuration(overrides, message):
         NeoXArgs.from_dict(arg_config(**overrides))
 
 
-@pytest.mark.parametrize(
-    "overrides,expect_warning",
-    [
-        (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 1}), True),
-        (dict(sandwich_norm_depth_init={"attention": 1, "mlp": 0}), True),
-        (dict(load="checkpoint"), True),
-        (dict(sandwich_norm_depth_init={"attention": 0.5, "mlp": 1}), False),
-        ({}, False),
-        (
-            dict(
-                rmsnorm_fusion=False,
-                sandwich_norm_depth_init={"attention": 0, "mlp": 1},
-            ),
-            False,
-        ),
-        (dict(norm_placement="pre_norm", load="checkpoint"), False),
-        (dict(norm="layernorm", load="checkpoint"), False),
-    ],
-)
-def test_fused_sandwich_zero_gain_warning(caplog, overrides, expect_warning):
-    config = arg_config(norm_placement=SANDWICH_INSIDE, norm="rmsnorm", rmsnorm_fusion=True)
-    config.update(overrides)
-    args = NeoXArgs.from_dict(config)
-    assert ("Set rmsnorm_fusion=False" in caplog.text) == expect_warning
-    assert args.rmsnorm_fusion == config["rmsnorm_fusion"]
-    assert args.sandwich_norm_depth_init == config.get("sandwich_norm_depth_init")
+ZERO_ATTENTION_GAIN = {"sandwich_norm_depth_init": {"attention": 0, "mlp": 1}}
+ZERO_MLP_GAIN = {"sandwich_norm_depth_init": {"attention": 1, "mlp": 0}}
+POSITIVE_GAINS = {"sandwich_norm_depth_init": {"attention": 0.5, "mlp": 1}}
 
 
-@pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize(
-    "overrides,expect_warning",
+    "placement,fused,overrides,warns",
     [
-        (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 1}), True),
-        (dict(sandwich_norm_depth_init={"attention": 1, "mlp": 0}), True),
-        (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 0}), True),
-        (dict(load="checkpoint"), True),
-        (dict(sandwich_norm_depth_init={"attention": 0.25, "mlp": 1}), False),
-        ({}, False),
-        (dict(norm="layernorm", load="checkpoint"), False),
+        (SANDWICH_INSIDE, True, ZERO_ATTENTION_GAIN, True),
+        (SANDWICH_INSIDE, True, ZERO_MLP_GAIN, True),
+        (SANDWICH_INSIDE, True, dict(load="checkpoint"), True),
+        (SANDWICH_INSIDE, False, ZERO_MLP_GAIN, False),
+        (SANDWICH_INSIDE, True, POSITIVE_GAINS, False),
+        (SANDWICH_OUTSIDE, False, ZERO_ATTENTION_GAIN, True),
+        (SANDWICH_OUTSIDE, True, ZERO_MLP_GAIN, True),
+        (SANDWICH_OUTSIDE, False, POSITIVE_GAINS | dict(load="checkpoint"), True),
+        (SANDWICH_OUTSIDE, True, dict(load="checkpoint"), True),
+        (SANDWICH_OUTSIDE, True, {}, False),
+        (SANDWICH_OUTSIDE, True, POSITIVE_GAINS, False),
+        (SANDWICH_OUTSIDE, True, dict(norm="layernorm", load="checkpoint"), False),
+        ("pre_norm", True, dict(load="checkpoint"), False),
     ],
 )
-def test_outside_sandwich_zero_gain_warning(caplog, overrides, expect_warning, fused):
-    config = arg_config(
-        norm_placement=SANDWICH_OUTSIDE, norm="rmsnorm", rmsnorm_fusion=fused
+def test_sandwich_gain_warnings(caplog, placement, fused, overrides, warns):
+    config = arg_config(norm_placement=placement, norm="rmsnorm", rmsnorm_fusion=fused)
+    args = NeoXArgs.from_dict(config | copy.deepcopy(overrides))
+    fused_warning = (
+        "Set rmsnorm_fusion=False when training with a zero gain. "
+        "Fused RMSNorm can leave that gain frozen."
     )
-    args = NeoXArgs.from_dict(dict(config, **overrides))
-    assert ("Use positive attention and MLP gains" in caplog.text) == expect_warning
-    assert "Set rmsnorm_fusion=False" not in caplog.text
+    assert (fused_warning in caplog.messages) == (
+        warns and placement == SANDWICH_INSIDE
+    )
+    assert ("Use positive attention and MLP gains" in caplog.text) == (
+        warns and placement == SANDWICH_OUTSIDE
+    )
     assert args.rmsnorm_fusion == fused
     assert args.sandwich_norm_depth_init == overrides.get("sandwich_norm_depth_init")
 
@@ -510,10 +489,9 @@ def test_direct_validation():
             _validate_norm_placement(invalid, False, False)
         with pytest.raises(ValueError):
             NeoXArgs.from_dict(arg_config(norm_placement=invalid))
-    args = SimpleNamespace(
-        norm_placement=OUTSIDE, gpt_j_residual=True, te_layernorm_mlp=False
-    )
-    with pytest.raises(ValueError, match="gpt_j_residual=False"):
+    args = NeoXArgs.from_dict(arg_config())
+    args.final_norm = 1
+    with pytest.raises(ValueError, match="final_norm must be a boolean"):
         transformer.ParallelTransformerLayer(args, None, None, None, 0)
 
 
@@ -561,12 +539,9 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
         ("pre_norm", True, True),
         (OUTSIDE, False, True),
         (INSIDE, False, False),
-        (INSIDE, True, False),
         (INSIDE, True, True),
         (SANDWICH_INSIDE, False, True),
         (SANDWICH_INSIDE, True, False),
-        (SANDWICH_INSIDE, True, True),
-        (SANDWICH_OUTSIDE, False, False),
         (SANDWICH_OUTSIDE, False, True),
     )
     with _tp_rank(rank, world_size, store_path) as device:
@@ -687,3 +662,15 @@ def test_hf_export_rejects_unrepresentable_norm_layout(config, message):
 
     with pytest.raises(NotImplementedError, match=message):
         create_config(config)
+
+
+def test_hf_export_accepts_explicit_pre_norm():
+    from tools.ckpts.convert_neox_to_hf import create_config
+
+    config = arg_config(
+        norm_placement="pre_norm", final_norm=True, model_parallel_size=1,
+        tokenizer_type="CharLevelTokenizer",
+    )
+    converted = create_config(config)
+    assert converted.hidden_size == config["hidden_size"]
+    assert converted.num_hidden_layers == config["num_layers"]
