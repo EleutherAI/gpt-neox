@@ -36,6 +36,8 @@ NORM_MODULES = (
     "TERMSNorm",
     "MixedFusedLayerNorm",
     "MixedFusedRMSNorm",
+    "PerHeadLayerNorm",
+    "PerHeadRMSNorm",
 )
 
 

@@ -250,6 +250,16 @@ class NeoXArgsModel(NeoXArgsTemplate):
     the query and key norm parameter shapes differ; otherwise an error is raised.
     """
 
+    qk_norm_weight_per_head: bool = False
+    """
+    Learn a separate Q/K norm weight (and bias, if the norm has one) for each
+    head, as Cohere's Command R+ does, instead of one weight shared by every
+    head. The query norm weight has shape [num_attention_heads, head_dim] and the
+    key norm weight [num_kv_heads, head_dim]; both are sharded by head across
+    tensor-parallel ranks. Requires `qk_norm_type` "per_head", `qk_norm_separate`,
+    and a "layernorm" or "rmsnorm" Q/K norm without its fused kernel.
+    """
+
     use_v_norm: bool = False
     """
     Normalize the attention values right after the V projection, the way

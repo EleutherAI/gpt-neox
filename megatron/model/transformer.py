@@ -29,7 +29,7 @@ from torch.distributed.nn.functional import (
 import packaging.version
 from importlib.metadata import version
 
-from .norms import get_norm
+from .norms import get_norm, get_per_head_norm
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
@@ -103,7 +103,9 @@ def _norm_family(norm_type):
     raise ValueError(f"norm {norm_type} not recognized")
 
 
-def _configure_attn_norm_tp_grads(norms, norm_layout, norm_type, across_tp, world_size):
+def _configure_attn_norm_tp_grads(
+    norms, norm_layout, norm_type, across_tp, world_size, weight_per_head=False
+):
     """Set how each Q/K/V norm parameter's gradient is handled across TP ranks.
 
     `norm_layout` is the `qk_norm_type` / `v_norm_type` the norms were built for.
@@ -118,7 +120,7 @@ def _configure_attn_norm_tp_grads(norms, norm_layout, norm_type, across_tp, worl
         parameter.skip_sequence_parallel_grad_sync = True
         if world_size == 1:
             continue
-        if norm_layout == "per_head":
+        if norm_layout == "per_head" and not weight_per_head:
             # Replicated on every rank, but each rank only sees its own heads.
             parameter.register_hook(reduce_weight_grads_from_model_parallel_region)
         elif not (across_tp and norm_type == "scalenorm"):
@@ -130,11 +132,22 @@ def _configure_attn_norm_tp_grads(norms, norm_layout, norm_type, across_tp, worl
 
 
 def _configure_qk_norm_tp_grads(
-    q_norm, k_norm, qk_norm_type, norm_type, across_tp, world_size
+    q_norm,
+    k_norm,
+    qk_norm_type,
+    norm_type,
+    across_tp,
+    world_size,
+    weight_per_head=False,
 ):
     """Set how each Q/K norm parameter's gradient is handled across TP ranks."""
     _configure_attn_norm_tp_grads(
-        (q_norm, k_norm), qk_norm_type, norm_type, across_tp, world_size
+        (q_norm, k_norm),
+        qk_norm_type,
+        norm_type,
+        across_tp,
+        world_size,
+        weight_per_head=weight_per_head,
     )
 
 
@@ -581,12 +594,28 @@ class ParallelSelfAttention(nn.Module):
                 )
 
             self.qk_norm_separate = neox_args.qk_norm_separate
-            self.q_layernorm = norm([q_norm_size], eps=eps)
-            if self.qk_norm_separate:
-                self.k_layernorm = norm([k_norm_size], eps=eps)
+            self.qk_norm_weight_per_head = neox_args.qk_norm_weight_per_head
+            if self.qk_norm_weight_per_head:
+                # "per_head" with its own weight for each head: [np, H] for Q and
+                # [kvp, H] for K, i.e. this rank's heads.
+                norm, eps = get_per_head_norm(neox_args, self.qk_norm_name)
+                self.q_layernorm = norm(
+                    self.num_attention_heads_per_partition,
+                    self.hidden_size_per_attention_head,
+                    eps=eps,
+                )
+                self.k_layernorm = norm(
+                    self.num_kv_heads_per_partition,
+                    self.hidden_size_per_attention_head,
+                    eps=eps,
+                )
             else:
-                # Shared: checkpoints store the same tensors under both names.
-                self.k_layernorm = self.q_layernorm
+                self.q_layernorm = norm([q_norm_size], eps=eps)
+                if self.qk_norm_separate:
+                    self.k_layernorm = norm([k_norm_size], eps=eps)
+                else:
+                    # Shared: checkpoints store the same tensors under both names.
+                    self.k_layernorm = self.q_layernorm
             _configure_qk_norm_tp_grads(
                 self.q_layernorm,
                 self.k_layernorm,
@@ -594,6 +623,7 @@ class ParallelSelfAttention(nn.Module):
                 self.qk_norm_name,
                 self.qk_norm_across_tp,
                 world_size,
+                weight_per_head=self.qk_norm_weight_per_head,
             )
 
         # V Normalization (e.g. Gemma 4)

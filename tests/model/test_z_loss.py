@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.model.gpt2_model import cross_entropy
-from tests.unit.test_qk_layernorm import _spawn_two_ranks, _tp_rank
+from tests.unit.test_qk_norm import _spawn_two_ranks, _tp_rank
 
 pytestmark = pytest.mark.cpu
 

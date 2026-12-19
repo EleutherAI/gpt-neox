@@ -33,7 +33,7 @@ from megatron.model.transformer import (
 from megatron.model.utils import mark_norms_for_sequence_parallel_grad_sync
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_v_norm_args
-from tests.unit.test_qk_layernorm import (
+from tests.unit.test_qk_norm import (
     _assert_norm_parameter_grads_match_full_projection,
     _make_norm_with_matching_shard,
     _spawn_two_ranks,
