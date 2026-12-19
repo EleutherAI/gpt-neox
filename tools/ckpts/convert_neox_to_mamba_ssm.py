@@ -14,7 +14,13 @@ sys.path.append(
     )
 )
 from megatron.tokenizer import build_tokenizer
-from tools.ckpts.convert_neox_to_hf import get_key, get_state, load_partitions
+from tools.ckpts.convert_neox_to_hf import (
+    check_checkpoint_rmsnorm,
+    check_rmsnorm_for_export,
+    get_key,
+    get_state,
+    load_partitions,
+)
 
 """
 Conversion utility for converting a Mamba model
@@ -104,15 +110,6 @@ def create_config(neox_config):
     )
 
 
-def _check_rmsnorm_num_groups(settings):
-    num_groups = get_key(settings, "rmsnorm_num_groups", 1)
-    if num_groups > 1:
-        raise ValueError(
-            f"Cannot export rmsnorm_num_groups={num_groups} to mamba_ssm. "
-            "Its final RMSNorm normalizes over the full hidden dimension."
-        )
-
-
 def convert(
     input_checkpoint_path,
     loaded_config,
@@ -121,24 +118,15 @@ def convert(
     precision: Literal["auto", "fp16", "bf16", "fp32"] = "auto",
 ):
 
-    _check_rmsnorm_num_groups(loaded_config)
+    check_rmsnorm_for_export(loaded_config, "mamba_ssm", "configuration")
 
     mp_partitions = get_key(loaded_config, "model-parallel-size")
     loaded_tp_ranks = load_partitions(
         input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
     )
-    if sequential:
-        for state in loaded_tp_ranks:
-            _check_rmsnorm_num_groups(state.get("args") or {})
-    else:
-        # Pipeline weights live in layer shards. The optional rank file holds
-        # the same client state as a sequential checkpoint.
-        rank_file = os.path.join(input_checkpoint_path, "mp_rank_00_model_states.pt")
-        if os.path.isfile(rank_file):
-            saved_args = torch.load(
-                rank_file, map_location="meta", weights_only=False
-            ).get("args")
-            _check_rmsnorm_num_groups(saved_args or {})
+    check_checkpoint_rmsnorm(
+        input_checkpoint_path, loaded_tp_ranks, sequential, "mamba_ssm"
+    )
 
     from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
 

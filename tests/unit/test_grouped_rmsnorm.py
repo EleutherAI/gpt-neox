@@ -115,17 +115,39 @@ def test_mamba_export_rejects_grouped_config(tmp_path, key):
 
 
 @pytest.mark.parametrize("sequential", [True, False], ids=["sequential", "pipeline"])
-def test_mamba_export_checks_saved_group_count(tmp_path, sequential):
+@pytest.mark.parametrize("yaml_groups", [None, 1], ids=["omitted", "explicit-one"])
+@pytest.mark.parametrize(
+    ("convert", "options"),
+    [
+        pytest.param(convert_neox_to_mamba_ssm.convert, {}, id="mamba"),
+        pytest.param(convert_neox_to_hf.convert, {"architecture": "llama"}, id="llama"),
+        pytest.param(
+            convert_neox_to_hf.convert, {"architecture": "mistral"}, id="mistral"
+        ),
+    ],
+)
+def test_export_checks_saved_group_count(
+    tmp_path, sequential, yaml_groups, convert, options
+):
     torch.save(
         {"args": {"rmsnorm_num_groups": 4}}, tmp_path / "mp_rank_00_model_states.pt"
     )
     if not sequential:
         torch.save({}, tmp_path / "layer_00-model_00-model_states.pt")
-    config = {"norm": "rmsnorm", "model-parallel-size": 1}
-    with pytest.raises(ValueError, match="rmsnorm_num_groups=4.*mamba_ssm"):
-        convert_neox_to_mamba_ssm.convert(
-            str(tmp_path), config, str(tmp_path / "mamba"), sequential=sequential
-        )
+    config = {
+        "norm": "rmsnorm",
+        "model-parallel-size": 1,
+        "num-layers": 1,
+        "hidden-size": 8,
+        "num-attention-heads": 2,
+        "max-position-embeddings": 16,
+        "tokenizer-type": "CharLevelTokenizer",
+        "use-bias-in-attn-linear": "none",
+    }
+    if yaml_groups is not None:
+        config["rmsnorm-num-groups"] = yaml_groups
+    with pytest.raises(ValueError, match="checkpoint specifies rmsnorm_num_groups=4"):
+        convert(tmp_path, config, tmp_path / "export", sequential=sequential, **options)
 
 
 def _build_model_and_collect_norm_groups():

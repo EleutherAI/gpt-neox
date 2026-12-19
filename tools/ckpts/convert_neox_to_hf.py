@@ -281,6 +281,32 @@ def get_key(loaded_config, key, default=None):
             return default
 
 
+def check_rmsnorm_for_export(settings, target, source):
+    num_groups = get_key(settings, "rmsnorm_num_groups", 1)
+    if num_groups > 1:
+        raise ValueError(
+            f"The {source} specifies rmsnorm_num_groups={num_groups}. "
+            f"{target} does not support grouped RMSNorm."
+        )
+
+
+def check_checkpoint_rmsnorm(
+    input_checkpoint_path, loaded_tp_ranks, sequential, target
+):
+    if sequential:
+        for state in loaded_tp_ranks:
+            check_rmsnorm_for_export(state.get("args") or {}, target, "checkpoint")
+    else:
+        # Pipeline weights live in layer shards. The optional rank file holds
+        # the same client state as a sequential checkpoint.
+        rank_file = os.path.join(input_checkpoint_path, "mp_rank_00_model_states.pt")
+        if os.path.isfile(rank_file):
+            saved_args = torch.load(
+                rank_file, map_location="meta", weights_only=False
+            ).get("args")
+            check_rmsnorm_for_export(saved_args or {}, target, "checkpoint")
+
+
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
     """take in a loaded yaml from NeoX and assign relevant values to HF config.
     Returns: GPTNeoXConfig() object
@@ -575,20 +601,18 @@ def convert(
             " implement it."
         )
 
-    # Grouped RMSNorm keeps the per-channel weight shape, so the weights would load without
-    # error, but none of these HF classes normalize per group: the export would silently
-    # compute a different model.
-    rmsnorm_num_groups = get_key(loaded_config, "rmsnorm_num_groups", 1)
-    if rmsnorm_num_groups > 1:
-        raise ValueError(
-            f"ERROR: Provided config uses grouped RMSNorm (rmsnorm_num_groups={rmsnorm_num_groups}),"
-            f" which the Huggingface {architecture} architecture cannot express. Only"
-            " rmsnorm_num_groups: 1 can be exported."
-        )
+    target = f"Hugging Face {architecture}"
+    check_rmsnorm_for_export(loaded_config, target, "configuration")
 
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
+
+    mp_partitions = get_key(loaded_config, "model-parallel-size")
+    loaded_tp_ranks = load_partitions(
+        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
+    )
+    check_checkpoint_rmsnorm(input_checkpoint_path, loaded_tp_ranks, sequential, target)
 
     if not is_rm:
         hf_model = AutoModelForCausalLM.from_config(hf_config)
@@ -617,17 +641,7 @@ def convert(
     print(f"Saving model into {precision} precision...")
     hf_model.to(dtype=name_to_dtype[precision])
 
-    mp_partitions = get_key(loaded_config, "model-parallel-size")
     gpt_j_residual = get_key(loaded_config, "gpt-j-residual", False)
-
-    # Sequential saves all model states from an MP rank in one file.
-    # so we only load the MP ranks only once and index into them with get_state().
-    # for the pipeline-parallel case (pipeline-parallel-size >= 1),
-    # we must load the correct layer's states at each step.
-    # (this does mean that less memory is required for PP conversion.)
-    loaded_tp_ranks = load_partitions(
-        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
-    )
 
     ### Embedding layer ###
     # Embedding is layer idx 0
