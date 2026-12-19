@@ -16,11 +16,13 @@ import os
 import socket
 from copy import deepcopy
 from time import monotonic
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.multiprocessing as mp
 
+from megatron.checkpointing import check_checkpoint_args, save_ds_checkpoint
 from megatron.model.parameterization import output_multiplier
 from megatron.model.transformer import scale_output_logits
 from megatron.neox_arguments import NeoXArgs
@@ -66,9 +68,13 @@ def test_output_logit_scale_defaults_to_one():
     assert _make_neox_args().output_logit_scale == 1.0
 
 
-@pytest.mark.parametrize("scale", [0.0, -0.0625])
-def test_non_positive_scale_is_rejected(scale):
-    with pytest.raises(ValueError, match="output_logit_scale must be greater"):
+@pytest.mark.parametrize(
+    "scale", [0.0, -0.0625, float("nan"), float("inf"), -float("inf")]
+)
+def test_invalid_scale_is_rejected(scale):
+    with pytest.raises(
+        ValueError, match="output_logit_scale must be finite and greater than 0"
+    ):
         _make_neox_args(output_logit_scale=scale)
 
 
@@ -84,6 +90,23 @@ def test_reward_model_head_accepts_default_scale():
 @pytest.mark.parametrize("scale", [0.0625, 0.125, SCALE, 2])
 def test_positive_scale_is_accepted(scale):
     assert _make_neox_args(output_logit_scale=scale).output_logit_scale == scale
+
+
+def test_checkpoint_validates_output_logit_scale(monkeypatch):
+    args = _make_neox_args(output_logit_scale=SCALE, no_save_rng=True)
+    model = Mock()
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    save_ds_checkpoint(1, model, args)
+    saved_args = model.save_checkpoint.call_args.kwargs["client_state"]["args"]
+    assert saved_args["output_logit_scale"] == SCALE
+    check_checkpoint_args(args, saved_args)
+
+    default_args = _make_neox_args()
+    with pytest.raises(AssertionError, match="output_logit_scale"):
+        check_checkpoint_args(default_args, saved_args)
+
+    del saved_args["output_logit_scale"]  # Older checkpoints omit this field.
+    check_checkpoint_args(default_args, saved_args)
 
 
 def test_unit_scale_returns_logits_unchanged():
@@ -109,14 +132,45 @@ def test_scale_stays_out_of_output_multiplier(parameterization):
     assert output_multiplier(scaled) == output_multiplier(default)
 
 
-def test_hf_export_refuses_scaled_logits(tmp_path):
+@pytest.mark.parametrize("scale", [0.0625, float("nan"), float("inf"), -float("inf")])
+def test_hf_export_refuses_scaled_logits(tmp_path, scale):
     pytest.importorskip("transformers")
     from tools.ckpts import convert_neox_to_hf
 
-    config = {"norm": "layernorm", "output-logit-scale": 0.0625}
-    with pytest.raises(NotImplementedError, match="output_logit_scale"):
+    config = {"norm": "layernorm", "output-logit-scale": scale}
+    with pytest.raises(NotImplementedError, match="config sets output_logit_scale"):
         convert_neox_to_hf.convert(
             str(tmp_path / "ckpt"), config, str(tmp_path / "hf"), sequential=False
+        )
+
+
+@pytest.mark.parametrize("architecture", ["neox", "llama", "mistral"])
+@pytest.mark.parametrize("scale", [0.25, float("nan"), float("inf"), -float("inf")])
+def test_hf_export_checks_checkpoint_scale(tmp_path, architecture, scale):
+    pytest.importorskip("transformers")
+    from tools.ckpts import convert_neox_to_hf
+
+    config = _config(
+        norm="layernorm" if architecture == "neox" else "rmsnorm",
+        use_bias_in_attn_linear="none",
+        tokenizer_type="CharLevelTokenizer",
+        model_parallel_size=2,
+        output_logit_scale=1.0,
+    )
+    # An explicit unit scale in the YAML or the first shard cannot override the second shard.
+    torch.save(
+        {"args": {"output_logit_scale": 1.0}}, tmp_path / "mp_rank_00_model_states.pt"
+    )
+    torch.save(
+        {"args": {"output_logit_scale": scale}},
+        tmp_path / "mp_rank_01_model_states.pt",
+        _use_new_zipfile_serialization=False,
+    )
+    with pytest.raises(
+        NotImplementedError, match="mp_rank_01.*sets output_logit_scale"
+    ):
+        convert_neox_to_hf.convert(
+            tmp_path, config, tmp_path / "hf", architecture=architecture
         )
 
 

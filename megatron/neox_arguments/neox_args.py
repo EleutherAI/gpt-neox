@@ -669,7 +669,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
     layers, so the training loss, evaluation and generation all see the scaled
     logits. Like HF, it scales the output layer's result, including any
     output-layer bias. It composes with the mup and completep output multiplier,
-    which scales the output layer's input instead. The value must be positive.
+    which scales the output layer's input instead. The value must be finite and positive.
     Cohere models multiply by their HF config's logit_scale (0.0625 for
     Command R). Granite models divide by their HF config's logits_scaling, so
     set this to 1 / logits_scaling (0.0625 for Granite 3.3 8B).

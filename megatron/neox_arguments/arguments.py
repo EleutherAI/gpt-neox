@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 import json
 import logging
+import math
 import copy
 import torch
 import argparse
@@ -1872,11 +1873,11 @@ class NeoXArgs(*BASE_CLASSES):
                 raise ValueError(error_message)
                 return False
 
-        if self.output_logit_scale <= 0:
+        if not math.isfinite(self.output_logit_scale) or self.output_logit_scale <= 0:
             error_message = (
                 f"{FAIL}"
                 + self.__class__.__name__
-                + f".validate_values() output_logit_scale must be greater than 0, got {self.output_logit_scale}."
+                + f".validate_values() output_logit_scale must be finite and greater than 0, got {self.output_logit_scale}."
             )
             logging.error(error_message)
             raise ValueError(error_message)
