@@ -357,10 +357,14 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
         self.specs.append(_post_transformer_block)
 
         # NormPipe is a (deprecated) helper class that used to be used to pass presents along the pipeline - since presents are now cached to the `TransformerLayer` class this is no longer needed
-        norm, eps = get_norm(self.neox_args)
-        self.specs.append(
-            LayerSpec(NormPipe, norm, self.neox_args.hidden_size, eps=eps)
-        )
+        if self.neox_args.final_norm:
+            norm, eps = get_norm(self.neox_args)
+            self.specs.append(
+                LayerSpec(NormPipe, norm, self.neox_args.hidden_size, eps=eps)
+            )
+        else:
+            # Keep layer numbering stable for both pipeline and sequential models.
+            self.specs.append(LayerSpec(nn.Identity))
 
         # outputs are now a single tensor: hidden_states
 

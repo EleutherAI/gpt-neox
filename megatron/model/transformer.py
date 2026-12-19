@@ -30,6 +30,10 @@ import packaging.version
 from importlib.metadata import version
 
 from .norms import get_norm
+from megatron.neox_arguments.arguments import (
+    _SANDWICH_NORM_PLACEMENTS,
+    _validate_norm_placement_args,
+)
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
@@ -1383,10 +1387,13 @@ class ParallelTransformerLayer(nn.Module):
         super().__init__()
         self.layer_number = layer_number
         self.neox_args = neox_args
+        _validate_norm_placement_args(neox_args)
+        self.norm_placement = neox_args.norm_placement
+        self.sandwich_norm = self.norm_placement in _SANDWICH_NORM_PLACEMENTS
 
         norm, eps = get_norm(neox_args)
 
-        # Layernorm on the input data.
+        # Keep existing parameter names for pre-/post-norm checkpoint layouts.
         self.input_layernorm = norm(neox_args.hidden_size, eps=eps)
         self.use_cache = use_cache
 
@@ -1404,7 +1411,10 @@ class ParallelTransformerLayer(nn.Module):
         if self.num_experts > 1:
             from megatron.model.moe import ParallelDroplessMoE
 
-        if self.gpt_j_residual:
+        # Nonlinear output norms must see the complete branch (including bias).
+        # MoE already assembles its expert outputs before returning them.
+        parallel_output = self.gpt_j_residual and self.norm_placement == "pre_norm"
+        if parallel_output:
             # GPT-J style layers allow us to defer the reduction of results across TP ranks until the end of the two sublayers.
             # the reduction we use is a simple allreduce for pure Tensor Parallel,
             # but needs to be a reduce-scatter when using Megatron-style Sequence Parallel (LN sharding.)
@@ -1427,7 +1437,7 @@ class ParallelTransformerLayer(nn.Module):
                 rpe=rpe,
                 use_cache=self.use_cache,
                 rotary=rotary,
-                parallel_output=self.gpt_j_residual,
+                parallel_output=parallel_output,
             )
 
         else:
@@ -1440,7 +1450,7 @@ class ParallelTransformerLayer(nn.Module):
                 rpe=rpe,
                 use_cache=self.use_cache,
                 rotary=rotary,
-                parallel_output=self.gpt_j_residual,
+                parallel_output=parallel_output,
             )
 
         # TE's LayerNormMLP applies the post-attention norm itself. MoE layers
@@ -1453,13 +1463,26 @@ class ParallelTransformerLayer(nn.Module):
         if not self.mlp_applies_norm:
             self.post_attention_layernorm = norm(neox_args.hidden_size, eps=eps)
 
+        if self.sandwich_norm:
+            self.attention_output_layernorm = norm(neox_args.hidden_size, eps=eps)
+            self.mlp_output_layernorm = norm(neox_args.hidden_size, eps=eps)
+            if neox_args.sandwich_norm_depth_init is not None:
+                depth_scale = math.sqrt(neox_args.num_layers)
+                with torch.no_grad():
+                    self.attention_output_layernorm.scale.fill_(
+                        neox_args.sandwich_norm_depth_init["attention"] / depth_scale
+                    )
+                    self.mlp_output_layernorm.scale.fill_(
+                        neox_args.sandwich_norm_depth_init["mlp"] / depth_scale
+                    )
+
         # MLP
         def get_mlp(**kw):
             return ParallelMLP(
                 neox_args=neox_args,
                 init_method=init_method,
                 output_layer_init_method=output_layer_init_method,
-                parallel_output=self.gpt_j_residual,
+                parallel_output=parallel_output,
                 multiple_of=neox_args.mlp_multiple_of,
                 **kw,
             )
@@ -1472,7 +1495,7 @@ class ParallelTransformerLayer(nn.Module):
                 neox_args=neox_args,
                 init_method=init_method,
                 output_layer_init_method=output_layer_init_method,
-                parallel_output=self.gpt_j_residual,
+                parallel_output=parallel_output,
                 multiple_of=neox_args.mlp_multiple_of,
                 **kw,
             )
@@ -1489,6 +1512,15 @@ class ParallelTransformerLayer(nn.Module):
                 output_layer_init_method=output_layer_init_method,
             )
 
+        # Native row-parallel biases are replicated but are added to sequence-
+        # sharded outputs in these paths, so sum their gradients across TP ranks.
+        if self.norm_placement != "pre_norm" and neox_args.sequence_parallel:
+            for module in self.modules():
+                if isinstance(module, mpu.RowParallelLinear) and module.bias is not None:
+                    module.bias.register_hook(
+                        reduce_weight_grads_from_model_parallel_region
+                    )
+
         self.layer_past = None  # used to cache k/v pairs in inference
 
     def _get_bias_dropout(self):
@@ -1501,6 +1533,80 @@ class ParallelTransformerLayer(nn.Module):
         else:
             fn = get_bias_dropout_add(self.training)
         return fn
+
+    def _output_norm_residual(self, output, bias, residual, norm):
+        """Apply bias, output normalization, branch scaling, dropout and add."""
+        inside = self.norm_placement in (
+            "post_norm_inside_residual",
+            "sandwich_norm_inside_residual",
+        )
+        if inside:
+            if bias is not None:
+                output = output + bias
+            output = norm(output)
+            bias = None
+
+        output, bias = _scale_branch(output, bias, self.residual_multiplier)
+        if bias is None:
+            output = residual + F.dropout(
+                output, p=self.hidden_dropout, training=self.training
+            )
+        else:
+            output = self._get_bias_dropout()(
+                output,
+                bias=bias.expand_as(residual),
+                residual=residual,
+                prob=self.hidden_dropout,
+            )
+
+        if self.norm_placement in (
+            "post_norm_outside_residual",
+            "sandwich_norm_outside_residual",
+        ):
+            output = norm(output)
+        return output
+
+    def _forward_output_norm(self, x, attention_mask, layer_past, **attention_kwargs):
+        """Sequential or parallel residuals with output-side normalization."""
+        attention_input = self.input_layernorm(x) if self.sandwich_norm else x
+        if self.gpt_j_residual:
+            if not self.sandwich_norm:
+                mlp_input = x
+            elif self.gpt_j_tied:
+                mlp_input = attention_input
+            else:
+                mlp_input = self.post_attention_layernorm(x)
+
+        attention_output, attention_bias = self.attention(
+            attention_input, attention_mask, layer_past=layer_past, **attention_kwargs
+        )
+        if self.use_cache:
+            attention_output, self.layer_past = attention_output
+
+        attention_norm = (
+            self.attention_output_layernorm
+            if self.sandwich_norm
+            else self.input_layernorm
+        )
+        residual = self._output_norm_residual(
+            attention_output,
+            attention_bias,
+            _scale_stream(x, self.residual_stream_multiplier),
+            attention_norm,
+        )
+        if not self.gpt_j_residual:
+            mlp_input = (
+                self.post_attention_layernorm(residual) if self.sandwich_norm else residual
+            )
+            residual = _scale_stream(residual, self.residual_stream_multiplier)
+
+        mlp_output, mlp_bias = self.mlp(mlp_input)
+        mlp_norm = (
+            self.mlp_output_layernorm
+            if self.sandwich_norm
+            else self.post_attention_layernorm
+        )
+        return self._output_norm_residual(mlp_output, mlp_bias, residual, mlp_norm)
 
     def forward(
         self,
@@ -1529,7 +1635,16 @@ class ParallelTransformerLayer(nn.Module):
             fp8_context = nullcontext()
 
         with fp8_context:
-            if self.gpt_j_residual:
+            if self.norm_placement != "pre_norm":
+                output = self._forward_output_norm(
+                    x,
+                    attention_mask,
+                    layer_past,
+                    cu_seqlens=cu_seqlens,
+                    num_documents=num_documents,
+                    max_seqlen=max_seqlen,
+                )
+            elif self.gpt_j_residual:
                 # pseudocode:
                 # x = x + attn(ln(x)) + mlp(ln(x))
                 # this means we can avoid doing the allreduce in the attn / mlp outputs

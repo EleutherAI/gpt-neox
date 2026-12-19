@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 import json
 import logging
+import math
 import copy
 import torch
 import argparse
@@ -243,6 +244,129 @@ def _validate_norm_across_tp_kernel(
             f"`layernorm_fusion=False`, select a different native `{prefix}_norm`, "
             f"or disable `{prefix}_norm_across_tp`."
         )
+
+
+_SANDWICH_NORM_PLACEMENTS = (
+    "sandwich_norm_inside_residual",
+    "sandwich_norm_outside_residual",
+)
+
+
+def _validate_norm_placement(norm_placement, gpt_j_residual, te_layernorm_mlp):
+    """Reject placements whose residual topology or fused MLP cannot apply them."""
+    if norm_placement not in (
+        "pre_norm",
+        "post_norm_outside_residual",
+        "post_norm_inside_residual",
+        *_SANDWICH_NORM_PLACEMENTS,
+    ):
+        raise ValueError(
+            f"Invalid norm_placement {norm_placement!r}; expected 'pre_norm', "
+            "'post_norm_outside_residual', 'post_norm_inside_residual', "
+            "'sandwich_norm_inside_residual', or 'sandwich_norm_outside_residual'."
+        )
+    if gpt_j_residual and norm_placement in (
+        "post_norm_outside_residual",
+        "sandwich_norm_outside_residual",
+    ):
+        raise ValueError(
+            "Outside-residual norm placements require gpt_j_residual=False: "
+            "there is no separate residual addition for each parallel branch."
+        )
+    if norm_placement != "pre_norm" and te_layernorm_mlp:
+        raise ValueError(
+            "Non-default norm placements require te_layernorm_mlp=False: "
+            "the fused MLP applies its own input normalization."
+        )
+
+
+def _validate_norm_block_types(norm_placement, attention_config):
+    if norm_placement != "pre_norm" and any(
+        kind not in ("global", "flash") for kind in attention_config
+    ):
+        raise ValueError(
+            f"norm_placement={norm_placement!r} supports only global/flash "
+            "transformer blocks; other block types have their own normalization."
+        )
+
+
+def _validate_norm_placement_args(neox_args):
+    _validate_norm_placement(
+        neox_args.norm_placement, neox_args.gpt_j_residual, neox_args.te_layernorm_mlp
+    )
+    _validate_norm_block_types(neox_args.norm_placement, neox_args.attention_config)
+    if type(neox_args.final_norm) is not bool:
+        raise ValueError("final_norm must be a boolean.")
+
+    depth_init = neox_args.sandwich_norm_depth_init
+    sandwich = neox_args.norm_placement in _SANDWICH_NORM_PLACEMENTS
+    if not sandwich and depth_init is not None:
+        raise ValueError(
+            "`sandwich_norm_depth_init` requires a sandwich norm placement."
+        )
+    if sandwich and neox_args.norm in ("te_layernorm", "te_rmsnorm"):
+        raise ValueError(
+            "Sandwich norm requires a native norm, not Transformer Engine normalization."
+        )
+
+    # The current expert-parallel implementation assumes replicated input tokens
+    # across the TP group. Sequence sharding violates that assumption.
+    if (
+        neox_args.norm_placement != "pre_norm"
+        and neox_args.moe_num_experts > 1
+        and neox_args.sequence_parallel
+        and neox_args.model_parallel_size > 1
+    ):
+        raise ValueError(
+            "Non-default norm placements with MoE require sequence_parallel=False "
+            "when model_parallel_size > 1."
+        )
+
+    if sandwich or (
+        neox_args.norm_placement != "pre_norm"
+        and (
+            neox_args.gpt_j_residual
+            or (neox_args.sequence_parallel and neox_args.model_parallel_size > 1)
+        )
+    ):
+        te_options = (
+            "te_mha",
+            "te_fp8_mha",
+            "te_layernorm_mlp",
+            "te_columnparallel",
+            "te_rowparallel",
+        )
+        enabled_te = [name for name in te_options if getattr(neox_args, name)]
+        if enabled_te:
+            raise ValueError(
+                "Sandwich norm, parallel post-norm, and non-default placements "
+                "with sequence parallelism require native projections; disable "
+                + ", ".join(enabled_te) + "."
+            )
+
+    if depth_init is not None:
+        if neox_args.norm != "rmsnorm":
+            raise ValueError("`sandwich_norm_depth_init` requires `norm='rmsnorm'`.")
+        if not isinstance(depth_init, dict) or set(depth_init) != {"attention", "mlp"}:
+            raise ValueError(
+                "`sandwich_norm_depth_init` must be a mapping with exactly "
+                "'attention' and 'mlp' keys."
+            )
+        for branch, gain in depth_init.items():
+            if (
+                isinstance(gain, bool)
+                or not isinstance(gain, (int, float))
+                or not math.isfinite(gain)
+                or gain < 0
+            ):
+                raise ValueError(
+                    f"`sandwich_norm_depth_init.{branch}` must be a finite, "
+                    "non-negative number."
+                )
+        if neox_args.num_layers is None or neox_args.num_layers <= 0:
+            raise ValueError(
+                "`sandwich_norm_depth_init` requires positive `num_layers`."
+            )
 
 
 def _validate_qk_norm_args(
@@ -1471,6 +1595,7 @@ class NeoXArgs(*BASE_CLASSES):
             assert (
                 item in ATTENTION_TYPE_CHOICES
             ), f"Attention type {item} not recognized"
+        _validate_norm_block_types(self.norm_placement, self.attention_config)
         if "gmlp" in self.attention_config or "amlp" in self.attention_config:
             assert (
                 not self.partition_activations
@@ -1759,6 +1884,25 @@ class NeoXArgs(*BASE_CLASSES):
                 "`te_fp8_mha`: Transformer Engine's MultiheadAttention has a single "
                 "`bias` flag for both the Q/K/V and output projections."
             )
+
+        _validate_norm_placement_args(self)
+        if self.norm == "rmsnorm" and (
+            self.load or 0 in (self.sandwich_norm_depth_init or {}).values()
+        ):
+            if self.norm_placement == "sandwich_norm_outside_residual":
+                logging.warning(
+                    "Use positive attention and MLP gains for sandwich_norm_outside_residual. "
+                    "A zero gain, including one restored from a checkpoint, can zero the "
+                    "residual stream and prevent learning even with rmsnorm_fusion=False."
+                )
+            elif (
+                self.norm_placement == "sandwich_norm_inside_residual"
+                and self.rmsnorm_fusion
+            ):
+                logging.warning(
+                    "Set rmsnorm_fusion=False when training with a zero gain. "
+                    "Fused RMSNorm can leave that gain frozen."
+                )
 
         _validate_qk_norm_args(
             use_qk_norm=self.use_qk_norm,

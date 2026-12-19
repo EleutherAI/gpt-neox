@@ -79,10 +79,11 @@ def check_checkpoint_args(neox_args, checkpoint_args):
     assert isinstance(checkpoint_args, dict), "args stored in checkpoint is a dict"
     for checkpoint_arg_name, checkpoint_arg_value in checkpoint_args.items():
         args_value = getattr(neox_args, checkpoint_arg_name)
-        error_message = "{} value from checkpoint ({}) is not equal to the currently set argument value ({}).".format(
-            checkpoint_arg_name, checkpoint_arg_value, args_value
-        )
-        assert checkpoint_arg_value == args_value, error_message
+        if checkpoint_arg_value != args_value:
+            raise AssertionError(
+                f"{checkpoint_arg_name} value from checkpoint ({checkpoint_arg_value}) "
+                f"is not equal to the currently set argument value ({args_value})."
+            )
 
 
 def do_forward_pass(neox_args, model, inference=False):
@@ -209,6 +210,9 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
             "num_attention_heads": neox_args.num_attention_heads,
+            # sandwich_norm_depth_init only initializes the saved norm weights.
+            "norm_placement": neox_args.norm_placement,
+            "final_norm": neox_args.final_norm,
             "residual_stream_multiplier": neox_args.residual_stream_multiplier,
             "residual_branch_multiplier": neox_args.residual_branch_multiplier,
             "max_position_embeddings": neox_args.max_position_embeddings,
