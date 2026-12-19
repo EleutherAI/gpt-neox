@@ -17,11 +17,13 @@
 import math
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from megatron import mpu
+from megatron.checkpointing import check_checkpoint_args, save_ds_checkpoint
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.transformer import ParallelSelfAttention
 from megatron.neox_arguments import NeoXArgs
@@ -69,6 +71,26 @@ def _neox_args(**overrides):
 def test_rejects_unsupported_configs(overrides, message):
     with pytest.raises(ValueError, match=message):
         _neox_args(**{"attention_k_eq_v": "all", **overrides})
+
+
+@pytest.mark.parametrize(
+    ("mode", "other_mode"), [("none", "all"), ("global", "all"), ("all", "none")]
+)
+def test_checkpoint_saves_attention_k_eq_v(monkeypatch, mode, other_mode):
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    model = Mock()
+    args = _neox_args(attention_k_eq_v=mode, no_save_rng=True)
+    save_ds_checkpoint(1, model, args)
+
+    saved_args = model.save_checkpoint.call_args.kwargs["client_state"]["args"]
+    assert saved_args["attention_k_eq_v"] == mode
+    check_checkpoint_args(args, saved_args)
+    other_args = _neox_args(attention_k_eq_v=other_mode)
+    with pytest.raises(AssertionError, match="attention_k_eq_v"):
+        check_checkpoint_args(other_args, saved_args)
+
+    del saved_args["attention_k_eq_v"]  # Older checkpoints omit this field.
+    check_checkpoint_args(other_args, saved_args)
 
 
 @pytest.fixture
@@ -247,3 +269,44 @@ def test_hf_export_rejects_keys_as_values():
     config = {"attention-k-eq-v": "all", "use-bias-in-attn-linear": "none"}
     with pytest.raises(NotImplementedError, match="attention_k_eq_v"):
         convert_neox_to_hf.create_config(config, architecture="llama")
+
+
+@pytest.mark.parametrize("architecture", ["neox", "llama", "mistral"])
+@pytest.mark.parametrize(
+    ("sequential", "saved_mode", "overrides"),
+    [(True, "all", {}), (False, "global", {"attention-k-eq-v": "none"})],
+    ids=["sequential-omitted", "pipeline-explicit-none"],
+)
+def test_hf_export_checks_saved_mode(
+    tmp_path, architecture, sequential, saved_mode, overrides
+):
+    # A compact projection with two KV heads has the same width as a regular
+    # projection with one KV head. The YAML alone cannot distinguish them.
+    config = {
+        "num-layers": 1,
+        "hidden-size": HIDDEN,
+        "num-attention-heads": HEADS,
+        "num-kv-heads": 1,
+        "max-position-embeddings": SEQ,
+        "model-parallel-size": 1,
+        "tokenizer-type": "CharLevelTokenizer",
+        "use-bias-in-attn-linear": "none",
+        "norm": "layernorm" if architecture == "neox" else "rmsnorm",
+        **overrides,
+    }
+    torch.save(
+        {"args": {"attention_k_eq_v": saved_mode}},
+        tmp_path / "mp_rank_00_model_states.pt",
+    )
+    if not sequential:
+        torch.save({}, tmp_path / "layer_00-model_00-model_states.pt")
+
+    error = rf"checkpoint specifies attention_k_eq_v='{saved_mode}'.*'{architecture}'"
+    with pytest.raises(NotImplementedError, match=error):
+        convert_neox_to_hf.convert(
+            tmp_path,
+            config,
+            tmp_path / "hf",
+            sequential=sequential,
+            architecture=architecture,
+        )
