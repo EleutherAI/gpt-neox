@@ -246,22 +246,31 @@ def _validate_norm_across_tp_kernel(
         )
 
 
+_SANDWICH_NORM_PLACEMENTS = (
+    "sandwich_norm_inside_residual",
+    "sandwich_norm_outside_residual",
+)
+
+
 def _validate_norm_placement(norm_placement, gpt_j_residual, te_layernorm_mlp):
     """Reject placements whose residual topology or fused MLP cannot apply them."""
     if norm_placement not in (
         "pre_norm",
         "post_norm_outside_residual",
         "post_norm_inside_residual",
-        "sandwich_norm",
+        *_SANDWICH_NORM_PLACEMENTS,
     ):
         raise ValueError(
             f"Invalid norm_placement {norm_placement!r}; expected 'pre_norm', "
             "'post_norm_outside_residual', 'post_norm_inside_residual', "
-            "or 'sandwich_norm'."
+            "'sandwich_norm_inside_residual', or 'sandwich_norm_outside_residual'."
         )
-    if norm_placement == "post_norm_outside_residual" and gpt_j_residual:
+    if gpt_j_residual and norm_placement in (
+        "post_norm_outside_residual",
+        "sandwich_norm_outside_residual",
+    ):
         raise ValueError(
-            "Post-norm outside the residual requires gpt_j_residual=False: "
+            "Outside-residual norm placements require gpt_j_residual=False: "
             "there is no separate residual addition for each parallel branch."
         )
     if norm_placement != "pre_norm" and te_layernorm_mlp:
@@ -290,13 +299,15 @@ def _validate_norm_placement_args(neox_args):
         raise ValueError("final_norm must be a boolean.")
 
     depth_init = neox_args.sandwich_norm_depth_init
-    sandwich = neox_args.norm_placement == "sandwich_norm"
+    sandwich = neox_args.norm_placement in _SANDWICH_NORM_PLACEMENTS
     if not sandwich and depth_init is not None:
         raise ValueError(
-            "`sandwich_norm_depth_init` requires `norm_placement='sandwich_norm'`."
+            "`sandwich_norm_depth_init` requires a sandwich norm placement."
         )
-    if sandwich and neox_args.norm not in ("layernorm", "rmsnorm"):
-        raise ValueError("Sandwich norm requires native layernorm or rmsnorm.")
+    if sandwich and neox_args.norm in ("te_layernorm", "te_rmsnorm"):
+        raise ValueError(
+            "Sandwich norm requires a native norm, not Transformer Engine normalization."
+        )
 
     # The current expert-parallel implementation assumes replicated input tokens
     # across the TP group. Sequence sharding violates that assumption.
@@ -1876,14 +1887,14 @@ class NeoXArgs(*BASE_CLASSES):
 
         _validate_norm_placement_args(self)
         if (
-            self.norm_placement == "sandwich_norm"
+            self.norm_placement in _SANDWICH_NORM_PLACEMENTS
             and self.norm == "rmsnorm"
             and self.rmsnorm_fusion
             and (self.load or 0 in (self.sandwich_norm_depth_init or {}).values())
         ):
             logging.warning(
                 "With rmsnorm_fusion=True, a zero sandwich output gain can receive "
-                "zero gradient and keep its branch frozen. Use positive attention "
+                "zero gradient and remain frozen. Use positive attention "
                 "and MLP gains for new fused runs. Set rmsnorm_fusion=False to train "
                 "from zero gains, including those restored from a checkpoint."
             )

@@ -187,24 +187,26 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "pre_norm",
         "post_norm_outside_residual",
         "post_norm_inside_residual",
-        "sandwich_norm",
+        "sandwich_norm_inside_residual",
+        "sandwich_norm_outside_residual",
     ] = "pre_norm"
     """
     Normalization placement for each attention/MLP sublayer f (dropout omitted):
         - "pre_norm": x + f(N(x)).
         - "post_norm_outside_residual": N(x + f(x)).
         - "post_norm_inside_residual": x + N(f(x)) (OLMo2).
-        - "sandwich_norm": x + N_out(f(N_in(x))) (Gemma 2 / Peri-LN).
+        - "sandwich_norm_inside_residual": x + N_out(f(N_in(x))) (Gemma 2 / Peri-LN).
+        - "sandwich_norm_outside_residual": N_out(x + f(N_in(x))) (Huginn).
     Non-default placements require global/flash blocks and te_layernorm_mlp=False.
-    Outside-residual post-norm requires gpt_j_residual=False.
-    Sandwich norm requires native LayerNorm or RMSNorm.
+    Outside-residual placements require gpt_j_residual=False.
+    Sandwich placements require native norms and projections.
     """
 
     sandwich_norm_depth_init: Optional[dict] = None
     """
     Optional sandwich RMSNorm output gains: {attention: a, mlp: m}.
     Each finite, non-negative constant is divided by sqrt(num_layers).
-    None keeps the default gain initialization.
+    None keeps default gains; outside-residual gains scale the residual stream.
     Set rmsnorm_fusion=False when training with a zero gain. Fused RMSNorm can leave that gain frozen.
     """
 

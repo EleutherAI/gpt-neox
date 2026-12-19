@@ -30,7 +30,10 @@ import packaging.version
 from importlib.metadata import version
 
 from .norms import get_norm
-from megatron.neox_arguments.arguments import _validate_norm_placement_args
+from megatron.neox_arguments.arguments import (
+    _SANDWICH_NORM_PLACEMENTS,
+    _validate_norm_placement_args,
+)
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
@@ -1386,7 +1389,7 @@ class ParallelTransformerLayer(nn.Module):
         self.neox_args = neox_args
         _validate_norm_placement_args(neox_args)
         self.norm_placement = neox_args.norm_placement
-        self.sandwich_norm = self.norm_placement == "sandwich_norm"
+        self.sandwich_norm = self.norm_placement in _SANDWICH_NORM_PLACEMENTS
 
         norm, eps = get_norm(neox_args)
 
@@ -1533,7 +1536,10 @@ class ParallelTransformerLayer(nn.Module):
 
     def _output_norm_residual(self, output, bias, residual, norm):
         """Apply bias, output normalization, branch scaling, dropout and add."""
-        inside = self.sandwich_norm or self.norm_placement == "post_norm_inside_residual"
+        inside = self.norm_placement in (
+            "post_norm_inside_residual",
+            "sandwich_norm_inside_residual",
+        )
         if inside:
             if bias is not None:
                 output = output + bias
@@ -1553,7 +1559,10 @@ class ParallelTransformerLayer(nn.Module):
                 prob=self.hidden_dropout,
             )
 
-        if self.norm_placement == "post_norm_outside_residual":
+        if self.norm_placement in (
+            "post_norm_outside_residual",
+            "sandwich_norm_outside_residual",
+        ):
             output = norm(output)
         return output
 

@@ -30,7 +30,9 @@ pytestmark = pytest.mark.cpu
 
 OUTSIDE = "post_norm_outside_residual"
 INSIDE = "post_norm_inside_residual"
-SANDWICH = "sandwich_norm"
+SANDWICH_INSIDE = "sandwich_norm_inside_residual"
+SANDWICH_OUTSIDE = "sandwich_norm_outside_residual"
+SANDWICH_PLACEMENTS = (SANDWICH_INSIDE, SANDWICH_OUTSIDE)
 
 
 def arg_config(**overrides):
@@ -133,8 +135,9 @@ def assert_close(actual, expected):
 def reference_forward(layer, x):
     """Independent residual equations, with explicit scaling, bias and dropout."""
     placement = layer.norm_placement
-    pre = placement in ("pre_norm", SANDWICH)
-    inside = placement in (INSIDE, SANDWICH)
+    pre = placement in ("pre_norm", *SANDWICH_PLACEMENTS)
+    inside = placement in (INSIDE, SANDWICH_INSIDE)
+    outside = placement in (OUTSIDE, SANDWICH_OUTSIDE)
     stream = layer.neox_args.residual_stream_multiplier
     branch = layer.neox_args.residual_branch_multiplier
     attention_norm = layer.input_layernorm
@@ -150,11 +153,13 @@ def reference_forward(layer, x):
     attention_input = attention_norm(x) if pre else x
     a, ab = layer.attention(attention_input, None)
     a_norm = (
-        layer.attention_output_layernorm if placement == SANDWICH else attention_norm
+        layer.attention_output_layernorm
+        if placement in SANDWICH_PLACEMENTS
+        else attention_norm
     )
     residual = stream * x + update(a, ab, a_norm)
-    if placement == OUTSIDE:
-        residual = attention_norm(residual)
+    if outside:
+        residual = a_norm(residual)
 
     if layer.gpt_j_residual:
         mlp_input = x
@@ -165,12 +170,14 @@ def reference_forward(layer, x):
         residual = stream * residual
 
     m, mb = layer.mlp(mlp_input)
-    m_norm = layer.mlp_output_layernorm if placement == SANDWICH else mlp_norm
+    m_norm = (
+        layer.mlp_output_layernorm if placement in SANDWICH_PLACEMENTS else mlp_norm
+    )
     output = residual + update(m, mb, m_norm)
-    return mlp_norm(output) if placement == OUTSIDE else output
+    return m_norm(output) if outside else output
 
 
-# Representative combinations exercise both norm families, bias/no bias,
+# Representative combinations exercise native norm families, bias/no bias,
 # fused/unfused dropout, train/eval, sequential/parallel/tied residuals and MoE.
 @pytest.mark.parametrize(
     "placement,norm,residual,biases,fused,training,moe",
@@ -185,10 +192,18 @@ def reference_forward(layer, x):
         (INSIDE, "rmsnorm", "seq", (False, True), True, False, False),
         (INSIDE, "layernorm", "parallel", (False, False), False, True, True),
         (INSIDE, "rmsnorm", "tied", (True, True), True, True, False),
-        (SANDWICH, "layernorm", "seq", (True, True), True, True, False),
-        (SANDWICH, "rmsnorm", "seq", (False, False), False, False, True),
-        (SANDWICH, "rmsnorm", "parallel", (True, False), False, True, False),
-        (SANDWICH, "layernorm", "tied", (False, True), True, False, True),
+        (SANDWICH_INSIDE, "layernorm", "seq", (True, True), True, True, False),
+        (SANDWICH_INSIDE, "rmsnorm", "seq", (False, False), False, False, True),
+        (SANDWICH_INSIDE, "rmsnorm", "parallel", (True, False), False, True, False),
+        (SANDWICH_INSIDE, "layernorm", "tied", (False, True), True, False, True),
+        (SANDWICH_INSIDE, "scalenorm", "parallel", (True, True), True, True, False),
+        (SANDWICH_INSIDE, "non_parametric_layernorm", "seq", (False, True), False, True, False),
+        (SANDWICH_INSIDE, "non_parametric_rmsnorm", "tied", (True, False), False, False, False),
+        (SANDWICH_OUTSIDE, "layernorm", "seq", (True, True), True, True, False),
+        (SANDWICH_OUTSIDE, "rmsnorm", "seq", (False, False), False, False, True),
+        (SANDWICH_OUTSIDE, "scalenorm", "seq", (True, False), False, True, False),
+        (SANDWICH_OUTSIDE, "non_parametric_layernorm", "seq", (False, True), True, False, False),
+        (SANDWICH_OUTSIDE, "non_parametric_rmsnorm", "seq", (False, False), False, True, False),
     ],
 )
 def test_norm_placement_forward_backward(
@@ -219,13 +234,19 @@ def test_norm_placement_forward_backward(
         if not moe:
             assert not layer.mlp.parallel_output
     norms = [layer.input_layernorm, layer.post_attention_layernorm]
-    if placement == SANDWICH:
+    if placement in SANDWICH_PLACEMENTS:
         norms += [layer.attention_output_layernorm, layer.mlp_output_layernorm]
+    gain_attr = {"rmsnorm": "scale", "scalenorm": "g", "layernorm": "weight"}.get(norm, "weight")
     with torch.no_grad():
         for i, module in enumerate(norms):
-            gain = module.scale if norm == "rmsnorm" else module.weight
+            gain = getattr(module, gain_attr, None)
+            if gain is None:
+                assert not list(module.parameters())
+                continue
             assert_close(gain, torch.ones_like(gain))
-            gain.copy_(torch.linspace(0.7, 1.3, 4) + i * 0.2)
+            gain.copy_(
+                torch.linspace(0.7, 1.3, gain.numel()).reshape_as(gain) + i * 0.2
+            )
 
     reference = copy.deepcopy(layer)
     x = torch.linspace(-1, 2, 24).view(3, 2, 4).requires_grad_(True)
@@ -248,7 +269,8 @@ def test_norm_placement_forward_backward(
 
 
 @pytest.mark.parametrize(
-    "placement,parallel", [(OUTSIDE, False), (INSIDE, True), (SANDWICH, True)]
+    "placement,parallel",
+    [(OUTSIDE, False), (INSIDE, True), (SANDWICH_INSIDE, True), (SANDWICH_OUTSIDE, False)],
 )
 def test_norm_cache_and_pipeline_metadata(monkeypatch, placement, parallel):
     layer = make_layer(monkeypatch, placement, pipe=True, gpt_j_residual=parallel)
@@ -274,19 +296,20 @@ def test_norm_cache_and_pipeline_metadata(monkeypatch, placement, parallel):
     assert layer.layer_past == ("present", 3)
 
 
-def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch):
+@pytest.mark.parametrize("placement", SANDWICH_PLACEMENTS)
+def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch, placement):
     args = NeoXArgs.from_dict(arg_config())
     assert args.norm_placement == "pre_norm" and args.final_norm
     pre = make_layer(monkeypatch, "pre_norm", norm="rmsnorm").state_dict()
-    for placement in (OUTSIDE, INSIDE):
-        layer = make_layer(monkeypatch, placement, norm="rmsnorm")
+    for post_placement in (OUTSIDE, INSIDE):
+        layer = make_layer(monkeypatch, post_placement, norm="rmsnorm")
         assert layer.state_dict().keys() == pre.keys()
         layer.load_state_dict(pre, strict=True)
 
     gains = {"attention": 0.283, "mlp": 0.432}
     layer = make_layer(
         monkeypatch,
-        SANDWICH,
+        placement,
         norm="rmsnorm",
         num_layers=9,
         sandwich_norm_depth_init=gains,
@@ -308,7 +331,7 @@ def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch):
     with torch.no_grad():
         layer.attention_output_layernorm.scale.fill_(0.37)
         layer.mlp_output_layernorm.scale.fill_(-0.12)
-    restored = make_layer(monkeypatch, SANDWICH, norm="rmsnorm", num_layers=16)
+    restored = make_layer(monkeypatch, placement, norm="rmsnorm", num_layers=16)
     restored.load_state_dict(layer.state_dict(), strict=True)
     for actual, expected in zip(restored.parameters(), layer.parameters()):
         assert_close(actual, expected)
@@ -318,13 +341,18 @@ def test_checkpoint_layout_and_sandwich_depth_init(monkeypatch):
     "saved_settings,resume_settings,mismatch",
     [
         (dict(norm_placement=INSIDE), {}, "norm_placement"),
+        (
+            dict(norm_placement=SANDWICH_OUTSIDE),
+            dict(norm_placement=SANDWICH_INSIDE),
+            "norm_placement",
+        ),
         (dict(final_norm=False), {}, "final_norm"),
         (
             dict(
-                norm_placement=SANDWICH,
+                norm_placement=SANDWICH_INSIDE,
                 sandwich_norm_depth_init={"attention": 0, "mlp": 1},
             ),
-            dict(norm_placement=SANDWICH),
+            dict(norm_placement=SANDWICH_INSIDE),
             None,
         ),
     ],
@@ -348,6 +376,10 @@ def test_checkpoint_norm_settings(
     if mismatch:
         with pytest.raises(AssertionError, match=mismatch):
             check_checkpoint_args(requested, metadata)
+        if saved_settings.get("norm_placement") == SANDWICH_OUTSIDE:
+            metadata["norm_placement"] = "sandwich_norm"
+            with pytest.raises(AssertionError, match="norm_placement"):
+                check_checkpoint_args(requested, metadata)
         # Legacy checkpoints predate both layout fields.
         del metadata["norm_placement"], metadata["final_norm"]
     check_checkpoint_args(requested, metadata)
@@ -360,6 +392,7 @@ TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
     "overrides,message",
     [
         (dict(norm_placement=OUTSIDE, gpt_j_residual=True), "gpt_j_residual=False"),
+        (dict(norm_placement=SANDWICH_OUTSIDE, gpt_j_residual=True), "gpt_j_residual=False"),
         (dict(norm_placement=INSIDE, te_layernorm_mlp=True), "te_layernorm_mlp=False"),
         *[
             (
@@ -368,12 +401,13 @@ TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
             )
             for p, kind in (
                 (OUTSIDE, "mamba"), (INSIDE, "rwkv"),
-                (SANDWICH, "gmlp"), (SANDWICH, "amlp"),
+                (SANDWICH_INSIDE, "gmlp"), (SANDWICH_OUTSIDE, "amlp"),
             )
         ],
-        (dict(norm_placement=SANDWICH, norm="scalenorm"), "native"),
+        (dict(norm_placement=SANDWICH_INSIDE, norm="te_rmsnorm"), "native"),
+        (dict(norm_placement=SANDWICH_OUTSIDE, norm="te_layernorm"), "native"),
         (
-            dict(norm_placement=SANDWICH, moe_num_experts=2, **TP_SP),
+            dict(norm_placement=SANDWICH_INSIDE, moe_num_experts=2, **TP_SP),
             "sequence_parallel=False",
         ),
         (
@@ -385,23 +419,23 @@ TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
             "native projections",
         ),
         (
-            dict(norm_placement=SANDWICH, te_fp8_mha=True, te_columnparallel=True),
+            dict(norm_placement=SANDWICH_OUTSIDE, te_fp8_mha=True, te_columnparallel=True),
             "te_fp8_mha, te_columnparallel",
         ),
         (dict(sandwich_norm_depth_init={"attention": 1, "mlp": 1}), "requires"),
         (
-            dict(norm_placement=SANDWICH, norm="layernorm",
+            dict(norm_placement=SANDWICH_OUTSIDE, norm="non_parametric_rmsnorm",
                  sandwich_norm_depth_init={"attention": 1, "mlp": 1}),
             "requires",
         ),
         (
-            dict(norm_placement=SANDWICH, norm="rmsnorm",
+            dict(norm_placement=SANDWICH_INSIDE, norm="rmsnorm",
                  sandwich_norm_depth_init={"attention": 1}),
             "exactly",
         ),
         *[
             (
-                dict(norm_placement=SANDWICH, norm="rmsnorm",
+                dict(norm_placement=SANDWICH_INSIDE, norm="rmsnorm",
                      sandwich_norm_depth_init={"attention": gain, "mlp": 1}),
                 "non-negative",
             )
@@ -418,7 +452,10 @@ def test_invalid_norm_configuration(overrides, message):
     "overrides,expect_warning",
     [
         (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 1}), True),
-        (dict(sandwich_norm_depth_init={"attention": 1, "mlp": 0}), True),
+        (
+            dict(norm_placement=SANDWICH_OUTSIDE, sandwich_norm_depth_init={"attention": 1, "mlp": 0}),
+            True,
+        ),
         (dict(load="checkpoint"), True),
         (dict(sandwich_norm_depth_init={"attention": 0.5, "mlp": 1}), False),
         ({}, False),
@@ -434,7 +471,7 @@ def test_invalid_norm_configuration(overrides, message):
     ],
 )
 def test_fused_sandwich_zero_gain_warning(caplog, overrides, expect_warning):
-    config = arg_config(norm_placement=SANDWICH, norm="rmsnorm", rmsnorm_fusion=True)
+    config = arg_config(norm_placement=SANDWICH_INSIDE, norm="rmsnorm", rmsnorm_fusion=True)
     config.update(overrides)
     args = NeoXArgs.from_dict(config)
     assert ("Set rmsnorm_fusion=False" in caplog.text) == expect_warning
@@ -444,8 +481,11 @@ def test_fused_sandwich_zero_gain_warning(caplog, overrides, expect_warning):
 
 def test_direct_validation():
     _validate_norm_placement("pre_norm", True, True)
-    with pytest.raises(ValueError, match="Invalid norm_placement"):
-        _validate_norm_placement("post_norm", False, False)
+    for invalid in ("post_norm", "sandwich_norm"):
+        with pytest.raises(ValueError, match="Invalid norm_placement"):
+            _validate_norm_placement(invalid, False, False)
+        with pytest.raises(ValueError):
+            NeoXArgs.from_dict(arg_config(norm_placement=invalid))
     args = SimpleNamespace(
         norm_placement=OUTSIDE, gpt_j_residual=True, te_layernorm_mlp=False
     )
@@ -499,9 +539,11 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
         (INSIDE, False, False),
         (INSIDE, True, False),
         (INSIDE, True, True),
-        (SANDWICH, False, True),
-        (SANDWICH, True, False),
-        (SANDWICH, True, True),
+        (SANDWICH_INSIDE, False, True),
+        (SANDWICH_INSIDE, True, False),
+        (SANDWICH_INSIDE, True, True),
+        (SANDWICH_OUTSIDE, False, False),
+        (SANDWICH_OUTSIDE, False, True),
     )
     with _tp_rank(rank, world_size, store_path) as device:
         # Dropout is disabled, so no CUDA RNG tracker is needed on either backend.
@@ -512,7 +554,7 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
                     num_attention_heads=4,
                     seq_length=4,
                     max_position_embeddings=4,
-                    norm="layernorm",
+                    norm="scalenorm" if placement == SANDWICH_OUTSIDE else "layernorm",
                     norm_placement=placement,
                     gpt_j_residual=parallel,
                     hidden_dropout=0.0,
@@ -612,7 +654,7 @@ def test_native_norm_placement_tp_and_sp(tmp_path):
 @pytest.mark.parametrize(
     "config,message",
     [
-        ({"norm-placement": SANDWICH}, "only supports pre_norm"),
+        ({"norm-placement": SANDWICH_INSIDE}, "only supports pre_norm"),
         ({"final-norm": False}, "requires final_norm=True"),
     ],
 )
