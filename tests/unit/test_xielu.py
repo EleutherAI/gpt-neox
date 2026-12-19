@@ -20,6 +20,7 @@ import socket
 import sys
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -397,6 +398,40 @@ def test_model_parallel_2_matches_1_and_checkpoints_keep_the_scalars(tmp_path):
     reference, save = str(tmp_path / "reference.pt"), str(tmp_path / "checkpoints")
     _spawn(_reference_worker, 1, reference, None)
     _spawn(_tp_worker, 2, reference, save)
+
+
+def test_checkpoint_checks_fixed_xielu_settings(monkeypatch):
+    from megatron.checkpointing import load_checkpoint, save_ds_checkpoint
+
+    model = Mock()
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
+
+    def save(activation):
+        args = _neox_args(activation=activation, no_save_rng=True)
+        save_ds_checkpoint(1, model, args)
+        state = model.save_checkpoint.call_args.kwargs["client_state"]
+        model.load_checkpoint.return_value = ("global_step1", state)
+        return state["args"]
+
+    def resume(**overrides):
+        args = _neox_args(no_load_rng=True, **overrides)
+        return load_checkpoint(args, model, None, None)
+
+    saved = save("xielu")
+    assert resume(xielu_alpha_p_init=1.5, xielu_alpha_n_init=1.2) == 1
+    for name, changed in [("xielu_beta", 0.5), ("xielu_eps", -1e-6)]:
+        with pytest.raises(AssertionError, match=name):
+            resume(**{name: changed})
+
+        with monkeypatch.context() as patch:
+            patch.delitem(saved, name)
+            with pytest.raises(ValueError, match=f"missing required argument {name}"):
+                resume()
+
+    save("gelu")
+    assert resume(activation="gelu", xielu_beta=0.5, xielu_eps=-1e-6) == 1
 
 
 def test_hugging_face_conversion_is_refused(tmp_path, monkeypatch):
