@@ -65,6 +65,8 @@ def _make_flash_attention(mode, num_heads=2, head_dim=16):
     torch.nn.Module.__init__(attention)
     attention.__dict__.update(
         gqa=False,
+        keys_as_values=False,
+        num_kv_projections=2,
         query_key_value=QKV(),
         dense=lambda hidden_states: (hidden_states, None),
         num_attention_heads_per_partition=num_heads,

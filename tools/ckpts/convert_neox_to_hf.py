@@ -281,6 +281,15 @@ def get_key(loaded_config, key, default=None):
             return default
 
 
+def _check_attention_k_eq_v(settings, architecture, source):
+    mode = get_key(settings, "attention_k_eq_v", "none")
+    if mode != "none":
+        raise NotImplementedError(
+            f"The {source} specifies attention_k_eq_v={mode!r}. "
+            f"The '{architecture}' export requires a separate V projection."
+        )
+
+
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
     """take in a loaded yaml from NeoX and assign relevant values to HF config.
     Returns: GPTNeoXConfig() object
@@ -330,6 +339,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"activation='squared_relu' cannot be exported to {architecture}: its "
             "Hugging Face MLP is gated. Export with --architecture neox instead."
         )
+    _check_attention_k_eq_v(neox_config, architecture, "configuration")
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -579,6 +589,24 @@ def convert(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
 
+    mp_partitions = get_key(loaded_config, "model-parallel-size")
+    # Sequential ranks contain the whole model. Pipeline ranks load one layer at a time.
+    loaded_tp_ranks = load_partitions(
+        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
+    )
+    if sequential:
+        for state in loaded_tp_ranks:
+            _check_attention_k_eq_v(state.get("args") or {}, architecture, "checkpoint")
+    else:
+        # The DeepSpeed rank file holds the client state for pipeline models.
+        # Checkpoints distributed as layer weights alone omit this file.
+        rank_file = os.path.join(input_checkpoint_path, "mp_rank_00_model_states.pt")
+        if os.path.isfile(rank_file):
+            saved_args = torch.load(
+                rank_file, map_location="meta", weights_only=False
+            ).get("args")
+            _check_attention_k_eq_v(saved_args or {}, architecture, "checkpoint")
+
     if not is_rm:
         hf_model = AutoModelForCausalLM.from_config(hf_config)
     else:
@@ -606,17 +634,7 @@ def convert(
     print(f"Saving model into {precision} precision...")
     hf_model.to(dtype=name_to_dtype[precision])
 
-    mp_partitions = get_key(loaded_config, "model-parallel-size")
     gpt_j_residual = get_key(loaded_config, "gpt-j-residual", False)
-
-    # Sequential saves all model states from an MP rank in one file.
-    # so we only load the MP ranks only once and index into them with get_state().
-    # for the pipeline-parallel case (pipeline-parallel-size >= 1),
-    # we must load the correct layer's states at each step.
-    # (this does mean that less memory is required for PP conversion.)
-    loaded_tp_ranks = load_partitions(
-        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
-    )
 
     ### Embedding layer ###
     # Embedding is layer idx 0
