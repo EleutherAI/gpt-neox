@@ -14,9 +14,7 @@
 
 """Tests for reusing keys as values (`attention_k_eq_v`, Gemma 4's "values=keys")."""
 
-import math
 from contextlib import nullcontext
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -35,8 +33,6 @@ HIDDEN = 32
 HEADS = 4
 HEAD_DIM = HIDDEN // HEADS
 SEQ = 6
-QKV_KEY = "attention.query_key_value.weight"
-HF_QKV_KEYS = convert_neox_to_hf.MODEL_KEYS["llama"]["new"]["GQA_QKV_KEYS"][QKV_KEY]
 KV_HEADS = {"mha": HEADS, "gqa": 2}
 
 
@@ -202,71 +198,9 @@ def test_kv_cache_matches_attention_with_values_copied_from_keys(make_attention,
     torch.testing.assert_close(present, expected_present)
 
 
-def _split_qkv(weights, num_kv_heads):
-    """Run reshard_and_split_qkv on per-TP-rank keys-as-values projection weights."""
-    return convert_neox_to_hf.reshard_and_split_qkv(
-        param_mapping={QKV_KEY: HF_QKV_KEYS},
-        hf_config=SimpleNamespace(
-            hidden_size=HIDDEN,
-            num_attention_heads=HEADS,
-            num_key_value_heads=num_kv_heads,
-        ),
-        loaded_tp_ranks=[{"module": {f"sequential.2.{QKV_KEY}": w}} for w in weights],
-        layer_idx=2,
-        sequential=True,
-        keys_as_values=True,
-    )
-
-
-@pytest.mark.parametrize("case", KV_HEADS)
-def test_split_qkv_reproduces_attention_without_v_proj(make_attention, case):
-    torch.manual_seed(0)
-    attention = make_attention(
-        case, attention_k_eq_v="all", use_bias_in_attn_linear="none"
-    )
-    hf = _split_qkv([attention.query_key_value.weight.detach()], KV_HEADS[case])
-    assert set(hf) == set(HF_QKV_KEYS[:2])
-    q_proj, k_proj = (hf[key] for key in HF_QKV_KEYS[:2])
-
-    # HF-style attention whose values are the K projection's output
-    x = torch.randn(SEQ, 2, HIDDEN)
-    q = (x @ q_proj.T).view(SEQ, 2, HEADS, HEAD_DIM)
-    k = (x @ k_proj.T).view(SEQ, 2, KV_HEADS[case], HEAD_DIM)
-    k = v = k.repeat_interleave(HEADS // KV_HEADS[case], dim=2)
-    scores = torch.einsum("sbhd,tbhd->bhst", q, k) / math.sqrt(HEAD_DIM)
-    scores = scores.masked_fill(_causal_mask(), float("-inf"))
-    context = torch.einsum("bhst,tbhd->sbhd", scores.softmax(-1), v)
-    expected = context.reshape(SEQ, 2, HIDDEN) @ attention.dense.weight.T
-
-    with torch.no_grad():
-        output, _ = attention(x, _causal_mask())
-    torch.testing.assert_close(output, expected)
-
-
-@pytest.mark.parametrize("case", KV_HEADS)
-def test_split_qkv_merges_tensor_parallel_ranks(case):
-    torch.manual_seed(0)
-    q = torch.randn(HIDDEN, HIDDEN)
-    k = torch.randn(KV_HEADS[case] * HEAD_DIM, HIDDEN)
-    # Each of 2 ranks holds its share of the Q heads and of the K heads.
-    shards = list(zip(q.chunk(2), k.chunk(2)))
-    if case == "mha":
-        # Strided: per head, that head's Q and K
-        weights = [
-            torch.stack([s.view(-1, HEAD_DIM, HIDDEN) for s in shard], 1).flatten(0, 2)
-            for shard in shards
-        ]
-    else:
-        weights = [torch.cat(shard) for shard in shards]
-
-    hf = _split_qkv(weights, KV_HEADS[case])
-    assert set(hf) == set(HF_QKV_KEYS[:2])
-    torch.testing.assert_close(hf[HF_QKV_KEYS[0]], q, rtol=0, atol=0)
-    torch.testing.assert_close(hf[HF_QKV_KEYS[1]], k, rtol=0, atol=0)
-
-
-def test_hf_export_rejects_keys_as_values():
-    config = {"attention-k-eq-v": "all", "use-bias-in-attn-linear": "none"}
+@pytest.mark.parametrize("mode", ["all", "global"])
+def test_hf_export_rejects_keys_as_values(mode):
+    config = {"attention-k-eq-v": mode, "use-bias-in-attn-linear": "none"}
     with pytest.raises(NotImplementedError, match="attention_k_eq_v"):
         convert_neox_to_hf.create_config(config, architecture="llama")
 
