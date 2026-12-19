@@ -8,6 +8,7 @@
 import sys
 import pytest
 from os.path import abspath, dirname, join
+from unittest.mock import Mock
 import torch
 import warnings
 
@@ -33,6 +34,23 @@ def validate_version(expected, found):
     version_depth = expected.count(".") + 1
     found = ".".join(found.split(".")[:version_depth])
     return found == expected
+
+
+@pytest.fixture
+def checkpoint_model(monkeypatch):
+    """Keep DeepSpeed client state in memory while exercising NeoX's save/load paths."""
+    from megatron import mpu
+
+    model = Mock()
+
+    def save(path, tag, client_state):
+        model.load_checkpoint.return_value = (tag, client_state)
+
+    model.save_checkpoint.side_effect = save
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
+    return model
 
 
 @pytest.fixture(scope="session", autouse=True)

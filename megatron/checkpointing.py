@@ -40,10 +40,12 @@ except ModuleNotFoundError:
     )
 import torch
 from glob import glob
+from itertools import zip_longest
 
 from megatron import mpu
 from megatron import print_rank_0
 from megatron.model.norms import get_norm
+from megatron.neox_arguments.rope import resolve_rope_variant
 from megatron.utils import natural_sort
 from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
@@ -70,6 +72,21 @@ def _attention_norm_settings(neox_args):
         ):
             settings[name]["separate"] = neox_args.qk_norm_separate
     return settings
+
+
+def _layer_rope_settings(neox_args):
+    """Record the effective (base, pct) of each layer, or None when it skips RoPE."""
+    layers = [None] * neox_args.num_layers
+    if neox_args.pos_emb == "rotary":
+        for index, name in enumerate(neox_args.rope_config):
+            if neox_args.attention_config[index] in ("global", "flash"):
+                layers[index] = resolve_rope_variant(
+                    name,
+                    neox_args.rope_variants,
+                    neox_args.rotary_emb_base,
+                    neox_args.rotary_pct,
+                )
+    return layers
 
 
 def check_checkpoint_args(neox_args, checkpoint_args):
@@ -205,6 +222,7 @@ def save_ds_checkpoint(iteration, model, neox_args):
     sd = {
         "iteration": iteration,
         "attention_norms": _attention_norm_settings(neox_args),
+        "layer_rope_settings": _layer_rope_settings(neox_args),
         "args": {
             "num_layers": neox_args.num_layers,
             "hidden_size": neox_args.hidden_size,
@@ -482,6 +500,19 @@ def load_checkpoint(
             )
 
     # Check arguments.
+    if "layer_rope_settings" in state_dict:
+        layers = zip_longest(
+            state_dict["layer_rope_settings"],
+            _layer_rope_settings(neox_args),
+            fillvalue="missing layer",
+        )
+        for layer_number, (saved, requested) in enumerate(layers, start=1):
+            if saved != requested:
+                raise ValueError(
+                    f"RoPE mismatch at layer {layer_number} (one-based). "
+                    f"Saved (base, pct) = {saved!r}, requested {requested!r}. "
+                    "None denotes a layer without RoPE."
+                )
     if "attention_norms" in state_dict:
         requested = _attention_norm_settings(neox_args)
         for name, saved in state_dict["attention_norms"].items():

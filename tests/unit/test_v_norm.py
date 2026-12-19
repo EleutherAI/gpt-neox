@@ -14,7 +14,6 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -181,21 +180,6 @@ def test_non_parametric_rmsnorm_is_accepted_wherever_a_norm_type_is():
         qk_norm="non_parametric_rmsnorm",
     )
     assert args.norm == args.qk_norm == "non_parametric_rmsnorm"
-
-
-@pytest.fixture
-def checkpoint_model(monkeypatch):
-    """Keep DeepSpeed client state in memory while exercising NeoX's save/load paths."""
-    model = Mock()
-
-    def save(path, tag, client_state):
-        model.load_checkpoint.return_value = (tag, client_state)
-
-    model.save_checkpoint.side_effect = save
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
-    monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
-    return model
 
 
 @pytest.mark.parametrize("name", ["qk_norm", "v_norm"])

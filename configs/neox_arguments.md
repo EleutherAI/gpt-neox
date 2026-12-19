@@ -741,7 +741,8 @@ Model Arguments
     `rotary_emb_base` and `rotary_pct`. Use `"nope"` to skip RoPE on a layer.
     For example, `[[["default", "default", "default", "nope"], "all"]]`
     skips RoPE on every fourth layer. Hugging Face export requires every layer
-    to use RoPE with the same base and percentage.
+    to use RoPE with the same base and percentage. NeoX checkpoints record the
+    resolved base and percentage or NoPE for each layer and validate them on load.
 
 - **rope_variants**: dict
 

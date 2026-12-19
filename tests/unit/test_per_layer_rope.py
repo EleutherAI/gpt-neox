@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from megatron import mpu
+from megatron.checkpointing import load_checkpoint, save_ds_checkpoint
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.transformer import ParallelSelfAttention
 from megatron.neox_arguments import NeoXArgs
@@ -58,6 +59,56 @@ def test_rope_patterns_survive_worker_launch():
     smollm = args_for_test(num_layers=8, rope_config=[[block, "all"]])
     assert smollm.rope_config == block * 2
     assert smollm.attention_config == ["global"] * 8
+
+
+@pytest.mark.cpu
+def test_checkpoint_checks_resolved_rope_settings(checkpoint_model):
+    config = dict(
+        attention_config=["global", "global", "global", "mamba"],
+        hidden_dropout=0.0,
+        rope_config=[[["local", "nope", "default", "local"], "all"]],
+        rope_variants={"local": {"base": 10_000, "pct": 0.5}},
+    )
+    save_ds_checkpoint(7, checkpoint_model, args_for_test(**config, no_save_rng=True))
+
+    def resume(**overrides):
+        args = args_for_test(**{**config, **overrides}, no_load_rng=True)
+        return load_checkpoint(args, checkpoint_model, None, None)
+
+    # Renaming a variant or changing the RoPE selection on a Mamba layer is harmless.
+    iteration = resume(
+        rope_config=["alias", "nope", "default", "nope"],
+        rope_variants={
+            "alias": config["rope_variants"]["local"],
+            "unused": {"base": 99},
+        },
+    )
+    assert iteration == 7
+    for overrides, first_mismatch in (
+        ({"rope_variants": {"local": {"base": 20_000, "pct": 0.5}}}, 1),
+        ({"rope_variants": {"local": {"base": 10_000}}}, 1),
+        ({"rope_config": ["local", "default", "nope", "local"]}, 2),
+        ({"rotary_emb_base": 500_000}, 3),
+        ({"rotary_pct": 0.25}, 3),
+        ({"rope_config": None}, 1),
+    ):
+        with pytest.raises(
+            ValueError, match=f"RoPE mismatch at layer {first_mismatch} "
+        ):
+            resume(**overrides)
+
+    # Older checkpoints have no RoPE metadata to validate.
+    _, state = checkpoint_model.load_checkpoint.return_value
+    del state["layer_rope_settings"]
+    assert resume() == 7
+
+
+@pytest.mark.cpu
+def test_checkpoint_distinguishes_default_rope_from_nope(checkpoint_model):
+    save_ds_checkpoint(1, checkpoint_model, args_for_test(no_save_rng=True))
+    args = args_for_test(rope_config=["default"] * 3 + ["nope"], no_load_rng=True)
+    with pytest.raises(ValueError, match="RoPE mismatch at layer 4 "):
+        load_checkpoint(args, checkpoint_model, None, None)
 
 
 @pytest.mark.cpu
