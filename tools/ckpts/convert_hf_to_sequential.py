@@ -522,6 +522,11 @@ if __name__ == "__main__":
         neox_args = consume_neox_args2(args2)
     else:
         neox_args = NeoXArgs.from_ymls(args.config)
+    if neox_args.activation == "xielu":
+        raise NotImplementedError(
+            "activation='xielu' cannot be imported from Huggingface yet: converting"
+            " xIELU's learnable per-layer alpha_p and alpha_n is not implemented."
+        )
     neox_args.configure_distributed_args()
     neox_args.build_tokenizer()
     neox_args.initialize_tensorboard_writer()

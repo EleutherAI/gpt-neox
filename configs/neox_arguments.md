@@ -588,13 +588,48 @@ Model Arguments
 
     Pad the vocab size to be divisible by this value. This is added for computational efficiency reasons.
 
-- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu', 'squared_relu']
+- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu', 'squared_relu', 'xielu']
 
     Default = gelu
 
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
+    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu", "xielu"]
 
     "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
+
+    "xielu" is xIELU (https://arxiv.org/abs/2411.13010), used by Apertus. Unlike the others it has
+    learnable parameters: each MLP owns two scalars, alpha_p and alpha_n, set up by the `xielu_*`
+    arguments. It is not gated and is only supported in dense MLPs, not with mixture-of-experts or
+    `te_layernorm_mlp`. The Hugging Face converters do not support it yet.
+
+- **xielu_alpha_p_init**: float
+
+    Default = 0.8
+
+    Initial value of xIELU's learnable positive-branch coefficient alpha_p. Must be positive.
+    alpha_p is stored before its softplus, as in Hugging Face's XIELUActivation.
+    Only used with `activation: xielu`.
+
+- **xielu_alpha_n_init**: float
+
+    Default = 0.8
+
+    Initial value of xIELU's learnable negative-branch coefficient alpha_n, which includes `xielu_beta`
+    (alpha_n = xielu_beta + softplus of the stored parameter). Must be greater than `xielu_beta`.
+    Only used with `activation: xielu`.
+
+- **xielu_beta**: float
+
+    Default = 0.5
+
+    xIELU's fixed coefficient beta of the linear term, beta * x, in both branches.
+    Only used with `activation: xielu`.
+
+- **xielu_eps**: float
+
+    Default = -1e-06
+
+    xIELU's fixed epsilon: the negative branch uses expm1(min(x, xielu_eps)).
+    Only used with `activation: xielu`.
 
 - **use_flashattn_swiglu**: bool
 
@@ -1847,7 +1882,8 @@ Training Arguments
     Default = None
 
     Groups of parameters that receive zero weight decay. Setting this option requires
-    nonzero `weight_decay`. When decay is enabled, the default is `["norms", "biases"]`.
+    nonzero `weight_decay`. When decay is enabled, the default is
+    `["norms", "biases", "activations"]`.
     An explicit list replaces the default. A parameter is exempt if it matches any
     selected group.
 
@@ -1860,12 +1896,16 @@ Training Arguments
       and relative-position bias tables (`pos_emb: rpe`).
     - `output_layer` selects the final output projection or reward-model head.
     - `router` selects mixture-of-experts gating weights (`moe_num_experts > 1`).
+    - `activations` selects learnable activation parameters: xIELU's `alpha_p` and
+      `alpha_n` (`activation: xielu`). It selects nothing for other activations.
+      These scalars are exempt by default, as Megatron-LM, which trained Apertus,
+      exempts all 1-D parameters.
 
-    With untied weights, use `["norms", "biases", "input_embeddings"]` to add token
-    embeddings to the default exemptions. With `["input_embeddings"]` alone, norms
-    and biases are eligible for decay. With tied weights (`no_weight_tying: false`),
-    the input embedding and output layer share one tensor. List both `input_embeddings`
-    and `output_layer` to exempt it, or omit both.
+    With untied weights, use `["norms", "biases", "activations", "input_embeddings"]`
+    to add token embeddings to the default exemptions. With `["input_embeddings"]`
+    alone, norms, biases and activation parameters are eligible for decay. With tied
+    weights (`no_weight_tying: false`), the input embedding and output layer share one
+    tensor. List both `input_embeddings` and `output_layer` to exempt it, or omit both.
 
     An empty list (`[]`) applies the configured decay to every eligible parameter.
     Parameters marked `_no_weight_decay` in code, such as Mamba's `A_log` and `D`,

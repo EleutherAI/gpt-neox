@@ -358,7 +358,42 @@ def _validate_v_norm_args(
         )
 
 
-DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases")
+def _validate_xielu_args(
+    activation,
+    xielu_alpha_p_init,
+    xielu_alpha_n_init,
+    xielu_beta,
+    moe_num_experts,
+    te_layernorm_mlp,
+):
+    """Validate the xIELU options before model construction."""
+    if activation != "xielu":
+        return
+    if xielu_alpha_p_init <= 0:
+        raise ValueError(
+            "`xielu_alpha_p_init` must be positive, because alpha_p is stored before "
+            f"its softplus; got {xielu_alpha_p_init}."
+        )
+    if xielu_alpha_n_init <= xielu_beta:
+        raise ValueError(
+            "`xielu_alpha_n_init` must be greater than `xielu_beta`, because alpha_n "
+            "is `xielu_beta` plus the softplus of its stored parameter; got "
+            f"xielu_alpha_n_init={xielu_alpha_n_init} and xielu_beta={xielu_beta}."
+        )
+    if moe_num_experts > 1:
+        raise ValueError(
+            "`activation: xielu` is only supported in dense MLPs, not with "
+            "mixture-of-experts (`moe_num_experts` > 1)."
+        )
+    if te_layernorm_mlp:
+        raise ValueError(
+            "`activation: xielu` is not supported with `te_layernorm_mlp`: "
+            "Transformer Engine's LayerNormMLP has no activation with learnable "
+            "parameters."
+        )
+
+
+DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases", "activations")
 WEIGHT_DECAY_EXCLUDE_GROUPS = (
     *DEFAULT_WEIGHT_DECAY_EXCLUSIONS,
     "input_embeddings",
@@ -1814,6 +1849,15 @@ class NeoXArgs(*BASE_CLASSES):
                     "moe_layer_indices must list distinct transformer layers, from 0 to "
                     f"{self.num_layers - 1}; got {indices}"
                 )
+
+        _validate_xielu_args(
+            activation=self.activation,
+            xielu_alpha_p_init=self.xielu_alpha_p_init,
+            xielu_alpha_n_init=self.xielu_alpha_n_init,
+            xielu_beta=self.xielu_beta,
+            moe_num_experts=self.moe_num_experts,
+            te_layernorm_mlp=self.te_layernorm_mlp,
+        )
 
         if self.seq_length is not None:
             if not (self.max_position_embeddings >= self.seq_length):

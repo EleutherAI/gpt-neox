@@ -574,6 +574,11 @@ def convert(
             " none of the supported Huggingface architectures (neox, llama, mistral)"
             " implement it."
         )
+    if get_key(loaded_config, "activation", "gelu") == "xielu":
+        raise NotImplementedError(
+            "activation='xielu' cannot be exported to Huggingface yet: converting"
+            " xIELU's learnable per-layer alpha_p and alpha_n is not implemented."
+        )
 
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
