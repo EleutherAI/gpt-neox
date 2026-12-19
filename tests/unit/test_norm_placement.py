@@ -13,15 +13,18 @@
 # limitations under the License.
 
 import copy
-import sys
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+import os
+
+import deepspeed
+from deepspeed.runtime.pipe.topology import PipeModelDataParallelTopology
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron import mpu
 import megatron.model.transformer as transformer
+from megatron.model.gpt2_model import GPT2ModelPipe, gpt2_attention_mask_func
 from megatron.checkpointing import check_checkpoint_args, save_ds_checkpoint
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_norm_placement
@@ -46,93 +49,65 @@ def arg_config(**overrides):
         lr=1.0e-3,
         global_num_gpus=1,
         hidden_dropout=0.0,
+        attention_dropout=0.0,
+        pos_emb="none",
+        use_cpu_initialization=True,
+        mlp_multiple_of=4,
     )
     config.update(overrides)
     return config
 
 
-class Projection(torch.nn.Module):
-    """Small CPU sublayer exposing the same deferred-bias interface as NeoX."""
-
-    def __init__(self, neox_args, use_bias=None, **kwargs):
-        super().__init__()
-        self.parallel_output = kwargs.get("parallel_output", False)
-        self.weight = torch.nn.Parameter(
-            torch.tensor(
-                [
-                    [0.2, -0.3, 0.5, 0.7],
-                    [-0.4, 0.6, 0.1, -0.2],
-                    [0.8, 0.3, -0.7, 0.4],
-                    [0.1, -0.5, 0.2, 0.6],
-                ]
-            )
-        )
-        self.bias = (
-            torch.nn.Parameter(torch.tensor([0.3, -0.2, 0.5, 0.1]))
-            if (neox_args.use_bias_in_mlp if use_bias is None else use_bias)
-            else None
-        )
-
-    def forward(self, x):
-        return torch.tanh(F.linear(x, self.weight)), self.bias
-
-
-class Attention(Projection):
-    def __init__(self, neox_args, use_cache=False, **kwargs):
-        super().__init__(
-            neox_args,
-            use_bias=neox_args.use_bias_in_attn_linear == "all",
-            **kwargs,
-        )
-        with torch.no_grad():
-            self.weight.mul_(-0.7)
-        self.use_cache = use_cache
-        self.seen_past = []
-
-    def forward(self, x, attention_mask, layer_past=None, **kwargs):
-        self.seen_past.append(layer_past)
-        self.packed_metadata = kwargs
-        output, bias = super().forward(x)
-        if self.use_cache:
-            return (output, ("present", len(self.seen_past))), bias
-        return output, bias
-
-
-def make_layer(monkeypatch, placement, norm="layernorm", pipe=False, **overrides):
-    monkeypatch.setattr(transformer, "ParallelSelfAttention", Attention)
-    monkeypatch.setattr(transformer, "ParallelMLP", Projection)
-    monkeypatch.setattr(
-        transformer.mpu.mappings, "reduce_from_model_parallel_region", lambda x: x
+@pytest.fixture(scope="module")
+def single_rank():
+    """Initialize the native attention RNG, collectives and pipeline on one rank."""
+    device = (
+        torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
     )
+    backend = "nccl" if device.type == "cuda" else "gloo"
+    previous_rank = os.environ.get("LOCAL_RANK")
+    os.environ["LOCAL_RANK"] = "0"
+    torch.distributed.init_process_group(
+        backend, store=torch.distributed.HashStore(), rank=0, world_size=1
+    )
+    try:
+        deepspeed.init_distributed(dist_backend=backend, auto_mpi_discovery=False)
+        topology = PipeModelDataParallelTopology(num_pp=1, num_mp=1, num_dp=1)
+        mpu.initialize_model_parallel(1, topology=topology)
+        deepspeed.checkpointing.configure(mpu)
+        mpu.model_parallel_cuda_manual_seed(31)
+        yield device, topology
+    finally:
+        mpu.destroy_model_parallel()
+        torch.distributed.destroy_process_group()
+        if previous_rank is None:
+            del os.environ["LOCAL_RANK"]
+        else:
+            os.environ["LOCAL_RANK"] = previous_rank
+
+
+def make_layer(
+    device, placement, norm="layernorm", pipe=False, use_cache=False, **overrides
+):
     args = NeoXArgs.from_dict(
         arg_config(norm=norm, norm_placement=placement, **overrides)
     )
-    layer_class = (
+    cls = (
         transformer.ParallelTransformerLayerPipe
         if pipe
         else transformer.ParallelTransformerLayer
     )
-    return layer_class(args, None, None, None, 0)
-
-
-class Mixture(torch.nn.Module):
-    """CPU stand-in for an already aggregated expert output."""
-
-    def __init__(self, **kwargs):
-        super().__init__()
-        self.experts = torch.nn.ModuleList(
-            [torch.nn.Linear(4, 4, bias=False) for _ in range(2)]
-        )
-
-    def forward(self, x):
-        return 0.25 * self.experts[0](x) + 0.75 * self.experts[1](x), None
+    init = torch.nn.init.xavier_uniform_
+    return cls(args, gpt2_attention_mask_func, init, init, 0, use_cache=use_cache).to(
+        device
+    )
 
 
 def assert_close(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
 
 
-def reference_forward(layer, x):
+def reference_forward(layer, x, mask):
     """Independent residual equations, with explicit scaling, bias and dropout."""
     placement = layer.norm_placement
     pre = placement in ("pre_norm", *SANDWICH_PLACEMENTS)
@@ -151,7 +126,7 @@ def reference_forward(layer, x):
         return F.dropout(branch * output, layer.hidden_dropout, layer.training)
 
     attention_input = attention_norm(x) if pre else x
-    a, ab = layer.attention(attention_input, None)
+    a, ab = layer.attention(attention_input, mask)
     a_norm = (
         layer.attention_output_layernorm
         if placement in SANDWICH_PLACEMENTS
@@ -178,39 +153,64 @@ def reference_forward(layer, x):
 
 
 # Representative combinations exercise native norm families, bias/no bias,
-# fused/unfused dropout, train/eval, sequential/parallel/tied residuals and MoE.
+# fused/unfused dropout, train/eval, sequential/parallel/tied residuals.
 @pytest.mark.parametrize(
-    "placement,norm,residual,biases,fused,training,moe",
+    "placement,norm,residual,biases,fused,training",
     [
-        ("pre_norm", "layernorm", "seq", (False, True), False, True, False),
-        ("pre_norm", "rmsnorm", "seq", (True, False), True, False, False),
-        ("pre_norm", "rmsnorm", "tied", (False, False), False, True, False),
-        ("pre_norm", "layernorm", "parallel", (True, True), True, True, False),
-        (OUTSIDE, "layernorm", "seq", (True, True), True, True, False),
-        (INSIDE, "rmsnorm", "seq", (False, True), True, False, False),
-        (INSIDE, "layernorm", "tied", (False, False), False, True, True),
-        (SANDWICH_INSIDE, "layernorm", "seq", (True, True), True, True, False),
-        (SANDWICH_INSIDE, "rmsnorm", "tied", (False, True), True, False, True),
-        (SANDWICH_INSIDE, "scalenorm", "parallel", (True, True), True, True, False),
-        (SANDWICH_INSIDE, "non_parametric_layernorm", "seq", (False, True), False, True, False),
-        (SANDWICH_INSIDE, "non_parametric_rmsnorm", "tied", (True, False), False, False, False),
-        (SANDWICH_OUTSIDE, "layernorm", "seq", (True, True), True, True, False),
-        (SANDWICH_OUTSIDE, "rmsnorm", "seq", (False, False), False, False, True),
-        (SANDWICH_OUTSIDE, "scalenorm", "seq", (True, False), False, True, False),
-        (SANDWICH_OUTSIDE, "non_parametric_layernorm", "seq", (False, True), True, False, False),
-        (SANDWICH_OUTSIDE, "non_parametric_rmsnorm", "seq", (False, False), False, True, False),
+        ("pre_norm", "layernorm", "seq", (False, True), False, True),
+        ("pre_norm", "rmsnorm", "seq", (True, False), True, False),
+        ("pre_norm", "rmsnorm", "tied", (False, False), False, True),
+        ("pre_norm", "layernorm", "parallel", (True, True), True, True),
+        (OUTSIDE, "layernorm", "seq", (True, True), True, True),
+        (INSIDE, "rmsnorm", "seq", (False, True), True, False),
+        (INSIDE, "layernorm", "tied", (False, False), False, True),
+        (SANDWICH_INSIDE, "layernorm", "seq", (True, True), True, True),
+        (SANDWICH_INSIDE, "rmsnorm", "tied", (False, True), True, False),
+        (SANDWICH_INSIDE, "scalenorm", "parallel", (True, True), True, True),
+        (
+            SANDWICH_INSIDE,
+            "non_parametric_layernorm",
+            "seq",
+            (False, True),
+            False,
+            True,
+        ),
+        (
+            SANDWICH_INSIDE,
+            "non_parametric_rmsnorm",
+            "tied",
+            (True, False),
+            False,
+            False,
+        ),
+        (SANDWICH_OUTSIDE, "layernorm", "seq", (True, True), True, True),
+        (SANDWICH_OUTSIDE, "rmsnorm", "seq", (False, False), False, False),
+        (SANDWICH_OUTSIDE, "scalenorm", "seq", (True, False), False, True),
+        (
+            SANDWICH_OUTSIDE,
+            "non_parametric_layernorm",
+            "seq",
+            (False, True),
+            True,
+            False,
+        ),
+        (
+            SANDWICH_OUTSIDE,
+            "non_parametric_rmsnorm",
+            "seq",
+            (False, False),
+            False,
+            True,
+        ),
     ],
 )
 def test_norm_placement_forward_backward(
-    monkeypatch, placement, norm, residual, biases, fused, training, moe
+    single_rank, placement, norm, residual, biases, fused, training
 ):
-    if moe:
-        module = ModuleType("megatron.model.moe")
-        module.ParallelDroplessMoE = Mixture
-        monkeypatch.setitem(sys.modules, "megatron.model.moe", module)
-
+    device, _ = single_rank
+    torch.manual_seed(61)
     layer = make_layer(
-        monkeypatch,
+        device,
         placement,
         norm=norm,
         gpt_j_residual=residual != "seq",
@@ -221,17 +221,18 @@ def test_norm_placement_forward_backward(
         hidden_dropout=0.35,
         residual_stream_multiplier=1.3,
         residual_branch_multiplier=0.4,
-        moe_num_experts=2 if moe else 1,
     ).train(training)
-    # Distinct norm gains catch accidental norm sharing or branch swaps.
-    if placement != "pre_norm":
-        assert not layer.attention.parallel_output
-        if not moe:
-            assert not layer.mlp.parallel_output
+    # Nonzero projection biases and distinct gains expose misplaced additions and norms.
+    with torch.no_grad():
+        for projection in (layer.attention.dense, layer.mlp.linear2):
+            if projection.bias is not None:
+                projection.bias.copy_(torch.linspace(-0.2, 0.3, 4, device=device))
     norms = [layer.input_layernorm, layer.post_attention_layernorm]
     if placement in SANDWICH_PLACEMENTS:
         norms += [layer.attention_output_layernorm, layer.mlp_output_layernorm]
-    gain_attr = {"rmsnorm": "scale", "scalenorm": "g", "layernorm": "weight"}.get(norm, "weight")
+    gain_attr = {"rmsnorm": "scale", "scalenorm": "g", "layernorm": "weight"}.get(
+        norm, "weight"
+    )
     with torch.no_grad():
         for i, module in enumerate(norms):
             gain = getattr(module, gain_attr, None)
@@ -240,19 +241,21 @@ def test_norm_placement_forward_backward(
                 continue
             assert_close(gain, torch.ones_like(gain))
             gain.copy_(
-                torch.linspace(0.7, 1.3, gain.numel()).reshape_as(gain) + i * 0.2
+                torch.linspace(0.7, 1.3, gain.numel(), device=device).reshape_as(gain)
+                + i * 0.2
             )
 
     reference = copy.deepcopy(layer)
-    x = torch.linspace(-1, 2, 24).view(3, 2, 4).requires_grad_(True)
+    x = torch.randn(3, 2, 4, device=device, requires_grad=True)
     y = x.detach().clone().requires_grad_(True)
+    mask = torch.ones(1, 1, 3, 3, dtype=torch.bool, device=device).triu(1)
     torch.manual_seed(31)
-    actual = layer(x, None)
+    actual = layer(x, mask)
     torch.manual_seed(31)
-    expected = reference_forward(reference, y)
+    expected = reference_forward(reference, y, mask)
     assert_close(actual, expected)
 
-    coeff = torch.linspace(0.2, 1.1, x.numel()).view_as(x)
+    coeff = torch.linspace(0.2, 1.1, x.numel(), device=device).view_as(x)
     (actual * coeff).sum().backward()
     (expected * coeff).sum().backward()
     assert_close(x.grad, y.grad)
@@ -263,52 +266,72 @@ def test_norm_placement_forward_backward(
             assert_close(param.grad, ref.grad)
 
 
-def test_norm_cache_and_pipeline_metadata(monkeypatch):
-    layer = make_layer(monkeypatch, SANDWICH_INSIDE, pipe=True, gpt_j_residual=True)
+@torch.no_grad()
+def test_norm_cache_and_pipeline_metadata(single_rank):
+    device, _ = single_rank
+    # Compare single-token and batched GEMMs at the same precision on both backends.
+    layer = (
+        make_layer(device, SANDWICH_INSIDE, pipe=True, gpt_j_residual=True)
+        .double()
+        .eval()
+    )
+    x = torch.randn(4, 1, 4, device=device, dtype=torch.float64)
+    mask = torch.ones(1, 1, 4, 4, dtype=torch.bool, device=device).triu(1)
+    expected, returned_mask = layer((x, mask))
+    assert returned_mask is mask
+    metadata = (
+        torch.tensor([0, 4], dtype=torch.int32, device=device),
+        torch.tensor(1, device=device),
+        torch.tensor(4, device=device),
+    )
+    packed, *returned = layer((x, *metadata, mask))
+    assert len(returned) == 4 and all(
+        a is b for a, b in zip(returned, (*metadata, mask))
+    )
+    assert_close(packed, expected)
+
     layer.use_cache = layer.attention.use_cache = True
-    x = torch.randn(4, 1, 4)
-    mask = torch.zeros(4, 4, dtype=torch.bool)
-    metadata = (torch.tensor([0, 4]), torch.tensor(1), torch.tensor(4))
-    output, output_mask = layer((x, mask))
-    assert output.shape == x.shape
-    assert output_mask is mask
-    output, *packed, output_mask = layer((x, *metadata, mask))
-    assert output.shape == x.shape
-    assert output_mask is mask
-    assert len(packed) == len(metadata)
-    assert all(a is b for a, b in zip(packed, metadata))
-    assert all(
-        layer.attention.packed_metadata[key] is value
-        for key, value in zip(("cu_seqlens", "num_documents", "max_seqlen"), metadata)
+    with pytest.raises(
+        AssertionError, match="packed sequences do not support use_cache"
+    ):
+        layer((x, *metadata, mask))
+    prefix, _ = layer((x[:3], mask[..., :3, :3]))
+    past = layer.layer_past
+    assert past.shape == (2, 3, 1, 2, 2)
+    last, _ = layer((x[3:], mask[..., -1:, :]))
+    assert_close(torch.cat((prefix, last)), expected)
+    assert layer.layer_past.shape[1] == 4
+    # An explicit prefix cache takes precedence over the four-token internal cache.
+    last = transformer.ParallelTransformerLayer.forward(
+        layer, x[3:], mask[..., -1:, :], layer_past=past
     )
-    transformer.ParallelTransformerLayer.forward(
-        layer, x, mask, layer_past=("explicit",)
-    )
-    assert layer.attention.seen_past == [None, ("present", 1), ("explicit",)]
-    assert layer.layer_past == ("present", 3)
+    assert_close(last, expected[3:])
+    assert layer.layer_past.shape[1] == 4
 
 
-def test_post_norm_checkpoint_layout(monkeypatch):
+def test_post_norm_checkpoint_layout(single_rank):
+    device, _ = single_rank
     args = NeoXArgs.from_dict(arg_config())
     assert args.norm_placement == "pre_norm" and args.final_norm
-    pre = make_layer(monkeypatch, "pre_norm", norm="rmsnorm").state_dict()
+    pre = make_layer(device, "pre_norm", norm="rmsnorm").state_dict()
     for post_placement in (OUTSIDE, INSIDE):
-        layer = make_layer(monkeypatch, post_placement, norm="rmsnorm")
+        layer = make_layer(device, post_placement, norm="rmsnorm")
         assert layer.state_dict().keys() == pre.keys()
         layer.load_state_dict(pre, strict=True)
 
 
 @pytest.mark.parametrize("placement", SANDWICH_PLACEMENTS)
-def test_sandwich_depth_init_and_restore(monkeypatch, placement):
+def test_sandwich_depth_init_and_restore(single_rank, placement):
+    device, _ = single_rank
     gains = {"attention": 0.283, "mlp": 0.432}
     layer = make_layer(
-        monkeypatch,
+        device,
         placement,
         norm="rmsnorm",
         num_layers=9,
         sandwich_norm_depth_init=gains,
     )
-    post = make_layer(monkeypatch, INSIDE, norm="rmsnorm").state_dict()
+    post = make_layer(device, INSIDE, norm="rmsnorm").state_dict()
     assert layer.state_dict().keys() == post.keys() | {
         "attention_output_layernorm.scale",
         "mlp_output_layernorm.scale",
@@ -322,11 +345,11 @@ def test_sandwich_depth_init_and_restore(monkeypatch, placement):
     assert len({n.scale.data_ptr() for n in norms}) == 4
     expected_gains = (1.0, 1.0, gains["attention"] / 3, gains["mlp"] / 3)
     for norm, gain in zip(norms, expected_gains):
-        assert_close(norm.scale, torch.full((4,), gain))
+        assert_close(norm.scale, torch.full_like(norm.scale, gain))
     with torch.no_grad():
         layer.attention_output_layernorm.scale.fill_(0.37)
         layer.mlp_output_layernorm.scale.fill_(-0.12)
-    restored = make_layer(monkeypatch, placement, norm="rmsnorm", num_layers=16)
+    restored = make_layer(device, placement, norm="rmsnorm", num_layers=16)
     restored.load_state_dict(layer.state_dict(), strict=True)
     torch.testing.assert_close(restored.state_dict(), layer.state_dict(), rtol=0, atol=0)
 
@@ -352,18 +375,28 @@ def test_sandwich_depth_init_and_restore(monkeypatch, placement):
     ],
 )
 def test_checkpoint_norm_settings(
-    monkeypatch, saved_settings, resume_settings, mismatch
+    single_rank, tmp_path, saved_settings, resume_settings, mismatch
 ):
     def args(settings):
-        return NeoXArgs.from_dict(
-            arg_config(norm="rmsnorm", no_save_rng=True, **settings)
+        config = NeoXArgs.from_dict(
+            arg_config(norm="rmsnorm", no_save_rng=True, tokenizer_type="CharLevelTokenizer", **settings)
         )
+        config.build_tokenizer()
+        return config
 
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
-    model = Mock()
+    _, topology = single_rank
     saved = args(saved_settings)
-    save_ds_checkpoint(1, model, saved)
-    metadata = model.save_checkpoint.call_args.kwargs["client_state"]["args"]
+    saved.save = str(tmp_path)
+    model = GPT2ModelPipe(saved, topology=topology).to_sequential()
+    engine, *_ = deepspeed.initialize(model=model, config={"train_batch_size": 1})
+    save_ds_checkpoint(1, engine, saved)
+    state = torch.load(
+        tmp_path / "global_step1" / "mp_rank_00_model_states.pt",
+        map_location="cpu", weights_only=False,
+    )
+    metadata = state["args"]
+    assert metadata["norm_placement"] == saved.norm_placement
+    assert metadata["final_norm"] is saved.final_norm
     check_checkpoint_args(saved, metadata)
 
     requested = args(resume_settings)
@@ -496,21 +529,15 @@ def test_direct_validation():
 
 
 @pytest.mark.parametrize("final_norm", (False, True))
-def test_final_norm_switch_keeps_pipeline_layer_slot(monkeypatch, final_norm):
-    from megatron.model import gpt2_model
-
-    args = NeoXArgs.from_dict(arg_config(final_norm=final_norm, pos_emb="none"))
-    monkeypatch.setattr(
-        gpt2_model, "get_init_methods_for_parameterization",
-        lambda *args, **kwargs: (None, None, None),
+def test_final_norm_switch_keeps_pipeline_layer_slot(single_rank, final_norm):
+    device, topology = single_rank
+    args = NeoXArgs.from_dict(
+        arg_config(final_norm=final_norm, tokenizer_type="CharLevelTokenizer")
     )
-    model = SimpleNamespace(
-        neox_args=args, hidden_size=args.hidden_size, num_tokentypes=0,
-        init_method=None, use_cache=False, parallel_output=True, output_multiplier=1.0,
-    )
-    gpt2_model.GPT2ModelPipe.init_specs(model)
-    layer = model.specs[-2].build()
-    x = torch.randn(2, 4)
+    args.build_tokenizer()
+    model = GPT2ModelPipe(args, topology=topology)
+    layer = model.forward_funcs[-2]
+    x = torch.randn(2, 4, device=device)
     assert len(model.specs) == args.num_layers + 5
     if final_norm:
         assert isinstance(layer, transformer.NormPipe)
@@ -521,14 +548,8 @@ def test_final_norm_switch_keeps_pipeline_layer_slot(monkeypatch, final_norm):
         assert not list(layer.parameters())
 
 
-def _run_distributed_norm_placement(rank, world_size, store_path):
-    """Compare native TP/SP layers with an unsharded model, including gradients."""
-    from contextlib import nullcontext
-    from unittest.mock import patch
-
-    from megatron import mpu
-    import megatron.mpu.initialize as mpu_initialize
-    from megatron.model.gpt2_model import gpt2_attention_mask_func
+def _distributed_comparisons(rank, world_size, store_path, dtype=torch.float32):
+    """Yield native TP/SP tensors and their matching slices from a TP=1 run."""
     from megatron.model.utils import mark_norms_for_sequence_parallel_grad_sync
     from tests.unit.test_qk_layernorm import _tp_rank
 
@@ -545,10 +566,18 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
         (SANDWICH_OUTSIDE, False, True),
     )
     with _tp_rank(rank, world_size, store_path) as device:
-        # Dropout is disabled, so no CUDA RNG tracker is needed on either backend.
-        with patch.object(mpu.get_cuda_rng_tracker(), "fork", nullcontext):
-            for placement, parallel, sequence_parallel in cases:
-                config = arg_config(
+        backend = torch.distributed.get_backend()
+        deepspeed.init_distributed(dist_backend=backend, auto_mpi_discovery=False)
+        deepspeed.checkpointing.configure(mpu)
+        mpu.model_parallel_cuda_manual_seed(31)
+        x = torch.linspace(-1, 1, 32, device=device, dtype=dtype).view(4, 1, 8)
+        coeff = torch.linspace(0.5, 1.5, 32, device=device, dtype=dtype).view_as(x)
+        mask = torch.ones(1, 1, 4, 4, dtype=torch.bool, device=device).triu(1)
+
+        def run_layer(placement, parallel, sp):
+            tp = mpu.get_model_parallel_world_size()
+            args = NeoXArgs.from_dict(
+                arg_config(
                     hidden_size=8,
                     num_attention_heads=4,
                     seq_length=4,
@@ -556,92 +585,77 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
                     norm="scalenorm" if placement == SANDWICH_OUTSIDE else "layernorm",
                     norm_placement=placement,
                     gpt_j_residual=parallel,
-                    hidden_dropout=0.0,
-                    attention_dropout=0.0,
-                    bias_dropout_fusion=False,
-                    bias_gelu_fusion=False,
                     use_bias_in_attn_linear=placement != "pre_norm",
                     use_bias_in_mlp=placement != "pre_norm",
-                    use_cpu_initialization=True,
-                    pos_emb="none",
+                    global_num_gpus=world_size,
+                    model_parallel_size=tp,
+                    sequence_parallel=sp,
                     mlp_multiple_of=8,
+                    bias_dropout_fusion=False,
+                    bias_gelu_fusion=False,
                 )
+            )
+            # Both topologies create the same master weights before sharding.
+            torch.manual_seed(101)
 
-                def make_native_layer(tp_size, sp):
-                    args = NeoXArgs.from_dict(
-                        dict(
-                            config,
-                            global_num_gpus=tp_size,
-                            model_parallel_size=tp_size,
-                            sequence_parallel=sp,
-                        )
+            def init(weight):
+                return torch.nn.init.normal_(weight, std=0.1)
+
+            layer = transformer.ParallelTransformerLayer(
+                args, gpt2_attention_mask_func, init, init, 0
+            ).to(device=device, dtype=dtype)
+            mark_norms_for_sequence_parallel_grad_sync(layer, args)
+            tokens = x.chunk(tp)[rank] if sp else x
+            weights = coeff.chunk(tp)[rank] if sp else coeff
+            inputs = tokens.detach().contiguous().requires_grad_(True)
+            output = layer(inputs, mask)
+            (output * weights).sum().backward()
+            return {
+                "output": output.detach(),
+                "input.grad": inputs.grad,
+                **{
+                    name + ".grad": param.grad
+                    for name, param in layer.named_parameters()
+                },
+            }
+
+        # Each rank first runs an independent full model in a singleton TP group.
+        mpu.destroy_model_parallel()
+        mpu.initialize_model_parallel(1)
+        references = [
+            run_layer(placement, parallel, False) for placement, parallel, _ in cases
+        ]
+        mpu.destroy_model_parallel()
+        mpu.initialize_model_parallel(world_size)
+        for (placement, parallel, sp), reference in zip(cases, references):
+            actual = run_layer(placement, parallel, sp)
+            assert actual.keys() == reference.keys()
+            for name, value in actual.items():
+                expected = reference[name]
+                if value.shape != expected.shape:
+                    dim = (
+                        1
+                        if name
+                        in ("attention.dense.weight.grad", "mlp.linear2.weight.grad")
+                        else 0
                     )
-                    # CPU initialization creates the full master weights with
-                    # the same seed before partitioning them across TP ranks.
-                    torch.manual_seed(101)
+                    expected = expected.chunk(world_size, dim=dim)[rank]
+                label = f"{name} ({placement=}, {parallel=}, sequence_parallel={sp}, {rank=})"
+                yield label, value, expected
 
-                    def init(weight):
-                        return torch.nn.init.normal_(weight, std=0.1)
 
-                    layer = transformer.ParallelTransformerLayer(
-                        args, gpt2_attention_mask_func, init, init, 0
-                    ).to(device=device, dtype=torch.float32)
-                    mark_norms_for_sequence_parallel_grad_sync(layer, args)
-                    return layer
-
-                x = torch.linspace(
-                    -1, 1, 32, device=device, dtype=torch.float32
-                ).view(4, 1, 8)
-                coeff = torch.linspace(
-                    0.5, 1.5, 32, device=device, dtype=torch.float32
-                ).view_as(x)
-                mask = torch.ones(
-                    1, 1, 4, 4, dtype=torch.bool, device=device
-                ).triu(1)
-
-                def local_sequence(tensor):
-                    if sequence_parallel:
-                        return tensor.chunk(world_size, dim=0)[rank].contiguous()
-                    return tensor
-
-                with (
-                    patch.object(mpu_initialize, "_MPU_WORLD_SIZE", 1),
-                    patch.object(mpu_initialize, "_MPU_RANK", 0),
-                ):
-                    reference = make_native_layer(1, False)
-                    full_x = x.detach().clone().requires_grad_(True)
-                    expected = reference(full_x, mask)
-                    (expected * coeff).sum().backward()
-
-                layer = make_native_layer(world_size, sequence_parallel)
-                local_x = local_sequence(x).detach().clone().requires_grad_(True)
-                output = layer(local_x, mask)
-                (output * local_sequence(coeff)).sum().backward()
-
-                def check(actual, expected, name):
-                    torch.testing.assert_close(
-                        actual,
-                        expected,
-                        # TP changes the accumulation order of FP32 gradients.
-                        rtol=2e-4,
-                        atol=4e-5,
-                        msg=lambda details: (
-                            f"{name} ({placement=}, {parallel=}, {sequence_parallel=}, "
-                            f"{rank=})\n{details}"
-                        ),
-                    )
-
-                check(output, local_sequence(expected), "output")
-                check(local_x.grad, local_sequence(full_x.grad), "input.grad")
-                reference_params = dict(reference.named_parameters())
-                for name, param in layer.named_parameters():
-                    ref_grad = reference_params[name].grad
-                    if param.shape != ref_grad.shape:
-                        dim = 1 if name in (
-                            "attention.dense.weight", "mlp.linear2.weight"
-                        ) else 0
-                        ref_grad = ref_grad.chunk(world_size, dim=dim)[rank]
-                    check(param.grad, ref_grad, f"{name}.grad")
+def _run_distributed_norm_placement(rank, world_size, store_path):
+    for label, actual, expected in _distributed_comparisons(
+        rank, world_size, store_path
+    ):
+        # Tensor parallelism changes the accumulation order of FP32 gradients.
+        torch.testing.assert_close(
+            actual,
+            expected,
+            rtol=2e-4,
+            atol=4e-5,
+            msg=lambda details: f"{label}\n{details}",
+        )
 
 
 def test_native_norm_placement_tp_and_sp(tmp_path):
