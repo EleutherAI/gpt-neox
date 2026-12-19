@@ -141,9 +141,7 @@ def single_process(monkeypatch):
 def split_corpus(tmp_path):
     prefix = str(tmp_path / "split_text_document")
     # Token values encode the document id: document i holds tokens 100 * i + k.
-    documents = [
-        np.arange(100 * i, 100 * i + 3 + i, dtype=np.int32) for i in range(6)
-    ]
+    documents = [np.arange(100 * i, 100 * i + 3 + i, dtype=np.int32) for i in range(6)]
     builder = indexed_dataset.make_builder(prefix + ".bin", "mmap")
     for document in documents:
         builder.add_item(document)
