@@ -247,6 +247,21 @@ def test_checkpoint_checks_learned_qk_norm_sharing(checkpoint_model):
         load_checkpoint(requested, checkpoint_model, None, None)
 
 
+def test_checkpoint_checks_rmsnorm_num_groups(checkpoint_model):
+    args = _neox_args(rmsnorm_num_groups=4, no_save_rng=True, no_load_rng=True)
+    save_ds_checkpoint(1, checkpoint_model, args)
+    _, state = checkpoint_model.load_checkpoint.return_value
+    assert state["args"]["rmsnorm_num_groups"] == 4
+    assert load_checkpoint(args, checkpoint_model, None, None) == 1
+
+    requested = _neox_args(no_load_rng=True)
+    with pytest.raises(AssertionError, match="rmsnorm_num_groups"):
+        load_checkpoint(requested, checkpoint_model, None, None)
+
+    del state["args"]["rmsnorm_num_groups"]  # Legacy checkpoints omit the group count.
+    assert load_checkpoint(args, checkpoint_model, None, None) == 1
+
+
 # ---------------------------------------------------------------------------
 # Non-parametric RMSNorm
 # ---------------------------------------------------------------------------
