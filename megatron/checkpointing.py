@@ -69,6 +69,9 @@ def _attention_norm_settings(neox_args):
             "non_parametric_rmsnorm",
         ):
             settings[name]["separate"] = neox_args.qk_norm_separate
+            # Older checkpoints with shared head weights omit this key.
+            if neox_args.qk_norm_weight_per_head:
+                settings[name]["weight_per_head"] = True
     return settings
 
 

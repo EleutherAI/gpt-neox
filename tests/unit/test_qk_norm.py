@@ -26,6 +26,8 @@ import torch.multiprocessing as mp
 
 import megatron.model.transformer as transformer
 from megatron import mpu
+from megatron.checkpointing import _attention_norm_settings
+from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.norms import (
     NonParametricLayernorm,
     NonParametricRMSNorm,
@@ -33,6 +35,7 @@ from megatron.model.norms import (
     ScaleNorm,
     get_norm,
 )
+from megatron.model.parameterization import get_param_groups
 from megatron.model.utils import mark_norms_for_sequence_parallel_grad_sync
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_qk_norm_args
@@ -171,6 +174,7 @@ def test_get_norm_allows_qk_norm_to_override_model_norm():
     [
         {"qk_norm": "rmsnorm"},
         {"qk_norm_separate": True},
+        {"qk_norm_weight_per_head": True},
     ],
 )
 def test_qk_norm_options_require_qk_norm_to_be_enabled(overrides):
@@ -187,6 +191,59 @@ def test_qk_norm_rejects_transformer_engine_attention():
 def test_renamed_use_qk_layernorm_is_rejected():
     with pytest.raises(ValueError, match="renamed to `use_qk_norm`"):
         NeoXArgs.from_dict({"use_qk_layernorm": True})
+
+
+def _gqa_args(**overrides):
+    config = dict(
+        global_num_gpus=2,
+        model_parallel_size=2,
+        train_micro_batch_size_per_gpu=1,
+        use_cpu_initialization=True,
+        num_layers=1,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_kv_heads=2,
+        seq_length=8,
+        max_position_embeddings=8,
+        norm="layernorm",
+        use_qk_norm=True,
+        qk_norm_separate=True,
+    )
+    return NeoXArgs(**{**config, **overrides})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"qk_norm_type": "across_heads"}, "qk_norm_type='per_head'"),
+        ({"qk_norm_separate": False}, "qk_norm_separate=True"),
+        ({"qk_norm": "scalenorm"}, "'scalenorm'"),
+        ({"layernorm_fusion": True}, "layernorm_fusion=False"),
+        ({"qk_norm": "rmsnorm", "rmsnorm_fusion": True}, "rmsnorm_fusion=False"),
+    ],
+)
+def test_qk_norm_rejects_invalid_per_head_weights(overrides, error):
+    with pytest.raises(ValueError, match=error):
+        _gqa_args(qk_norm_weight_per_head=True, **overrides)
+
+
+def test_qk_norm_checkpoint_records_per_head_weights_only_when_enabled():
+    shared = _attention_norm_settings(_gqa_args())["qk_norm"]
+    args = _gqa_args(qk_norm_weight_per_head=True)
+    assert "weight_per_head" not in shared
+    assert _attention_norm_settings(args)["qk_norm"] == {
+        **shared,
+        "weight_per_head": True,
+    }
+
+
+@pytest.mark.parametrize("architecture", ["neox", "llama", "mistral"])
+def test_hf_export_rejects_per_head_qk_weights(architecture):
+    from tools.ckpts.convert_neox_to_hf import create_config
+
+    config = {"qk-norm-weight-per-head": True, "use-bias-in-attn-linear": "none"}
+    with pytest.raises(NotImplementedError, match="qk_norm_weight_per_head"):
+        create_config(config, architecture=architecture)
 
 
 def _make_norm(norm_type, size, device="cpu"):
@@ -658,8 +715,79 @@ def test_qk_scalenorm_across_tp_matches_full_projection_near_zero(tmp_path):
     _spawn_two_ranks(_run_distributed_qk_scalenorm_near_zero_test, tmp_path)
 
 
+def _check_per_head_gqa_shard(rank, device, norm_type, use_bias):
+    args = _gqa_args(
+        qk_norm=norm_type,
+        qk_norm_weight_per_head=True,
+        use_bias_in_norms=use_bias,
+        parameterization="mup",
+        mup_base_hidden_size=16,
+        optimizer={"type": "adam", "params": {"lr": 0.001}},
+        sequence_parallel=True,
+    )
+    layer = transformer.ParallelTransformerLayer(
+        args, gpt2_attention_mask_func, torch.nn.init.normal_, torch.nn.init.normal_, 0
+    ).to(device)
+    attention = layer.attention
+    mark_norms_for_sequence_parallel_grad_sync(layer, args)
+    # At width multiplier two, matrix parameters receive half the vector LR.
+    norm_params = {
+        id(p)
+        for group in get_param_groups(layer, args)
+        if group["lr_scale"] == 1 and group["weight_decay"] == 0
+        for p in group["params"]
+    }
+    assert id(attention.dense.weight) not in norm_params
+    torch.manual_seed(123 + rank)
+    norms = (attention.q_layernorm, attention.k_layernorm)
+    local_heads = (2, 1)  # Four query heads and two KV heads split over two ranks.
+    for norm, heads in zip(norms, local_heads):
+        for p in norm.parameters():
+            assert p.shape == (heads, 8) and id(p) in norm_params
+            assert p.model_parallel and p.partition_dim == 0 and p.partition_stride == 1
+            with torch.no_grad():
+                p.normal_()
+
+    inputs = [
+        torch.randn(
+            3, 1, heads, 8, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        for heads in local_heads
+    ]
+    for x, norm, output in zip(inputs, norms, attention.qk_norm(*inputs)):
+        values = x.detach().float().requires_grad_()
+        if norm_type == "rmsnorm":
+            variance = values.square().mean(-1, keepdim=True)
+            unit = values * torch.rsqrt(variance + args.rms_norm_epsilon)
+            gain = norm.scale
+        else:
+            unit = torch.nn.functional.layer_norm(
+                values, (8,), eps=args.layernorm_epsilon
+            )
+            gain = norm.weight
+            assert (norm.bias is not None) == use_bias
+        expected = unit * gain
+        if use_bias:
+            expected = expected + norm.bias
+        torch.testing.assert_close(output, expected.to(x.dtype))
+        output.sum().backward()
+        (expected_grad,) = torch.autograd.grad(expected.sum(), values)
+        torch.testing.assert_close(x.grad, expected_grad.to(x.dtype))
+        # Each rank owns its heads' gradients, including under sequence parallelism.
+        torch.testing.assert_close(gain.grad, unit.sum((0, 1)))
+        if use_bias:
+            torch.testing.assert_close(norm.bias.grad, torch.full_like(norm.bias, 3))
+
+
 def _run_distributed_qk_norm_grad_sync_test(rank, world_size, store_path):
     with _tp_rank(rank, world_size, store_path) as device:
+        for norm_type, use_bias in (
+            (None, False),
+            ("layernorm", True),
+            ("rmsnorm", False),
+        ):
+            _check_per_head_gqa_shard(rank, device, norm_type, use_bias)
+
         # [heads, head_dim]; each rank holds one head.
         query = torch.tensor([[1.0, 2.0], [4.0, 8.0]], device=device)
         key = torch.tensor([[3.0, 6.0], [5.0, -2.0]], device=device)
