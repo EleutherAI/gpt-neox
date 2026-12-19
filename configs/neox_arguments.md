@@ -417,6 +417,8 @@ Model Arguments
     Each finite, non-negative constant is divided by sqrt(num_layers).
     None keeps default gains; outside-residual gains scale the residual stream.
     Set rmsnorm_fusion=False when training with a zero gain. Fused RMSNorm can leave that gain frozen.
+    Use positive attention and MLP gains for outside-residual sandwich RMSNorm.
+    A zero gain can zero the residual stream and prevent learning even with fusion disabled.
 
 - **final_norm**: bool
 

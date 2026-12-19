@@ -376,13 +376,16 @@ def test_checkpoint_norm_settings(
     if mismatch:
         with pytest.raises(AssertionError, match=mismatch):
             check_checkpoint_args(requested, metadata)
-        if saved_settings.get("norm_placement") == SANDWICH_OUTSIDE:
-            metadata["norm_placement"] = "sandwich_norm"
-            with pytest.raises(AssertionError, match="norm_placement"):
-                check_checkpoint_args(requested, metadata)
         # Legacy checkpoints predate both layout fields.
         del metadata["norm_placement"], metadata["final_norm"]
     check_checkpoint_args(requested, metadata)
+
+
+@pytest.mark.parametrize("placement", SANDWICH_PLACEMENTS)
+def test_sandwich_checkpoint_requires_explicit_placement(placement):
+    args = NeoXArgs.from_dict(arg_config(norm_placement=placement))
+    with pytest.raises(AssertionError, match="norm_placement"):
+        check_checkpoint_args(args, {"norm_placement": "sandwich_norm"})
 
 
 TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
@@ -452,10 +455,7 @@ def test_invalid_norm_configuration(overrides, message):
     "overrides,expect_warning",
     [
         (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 1}), True),
-        (
-            dict(norm_placement=SANDWICH_OUTSIDE, sandwich_norm_depth_init={"attention": 1, "mlp": 0}),
-            True,
-        ),
+        (dict(sandwich_norm_depth_init={"attention": 1, "mlp": 0}), True),
         (dict(load="checkpoint"), True),
         (dict(sandwich_norm_depth_init={"attention": 0.5, "mlp": 1}), False),
         ({}, False),
@@ -477,6 +477,30 @@ def test_fused_sandwich_zero_gain_warning(caplog, overrides, expect_warning):
     assert ("Set rmsnorm_fusion=False" in caplog.text) == expect_warning
     assert args.rmsnorm_fusion == config["rmsnorm_fusion"]
     assert args.sandwich_norm_depth_init == config.get("sandwich_norm_depth_init")
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize(
+    "overrides,expect_warning",
+    [
+        (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 1}), True),
+        (dict(sandwich_norm_depth_init={"attention": 1, "mlp": 0}), True),
+        (dict(sandwich_norm_depth_init={"attention": 0, "mlp": 0}), True),
+        (dict(load="checkpoint"), True),
+        (dict(sandwich_norm_depth_init={"attention": 0.25, "mlp": 1}), False),
+        ({}, False),
+        (dict(norm="layernorm", load="checkpoint"), False),
+    ],
+)
+def test_outside_sandwich_zero_gain_warning(caplog, overrides, expect_warning, fused):
+    config = arg_config(
+        norm_placement=SANDWICH_OUTSIDE, norm="rmsnorm", rmsnorm_fusion=fused
+    )
+    args = NeoXArgs.from_dict(dict(config, **overrides))
+    assert ("Use positive attention and MLP gains" in caplog.text) == expect_warning
+    assert "Set rmsnorm_fusion=False" not in caplog.text
+    assert args.rmsnorm_fusion == fused
+    assert args.sandwich_norm_depth_init == overrides.get("sandwich_norm_depth_init")
 
 
 def test_direct_validation():

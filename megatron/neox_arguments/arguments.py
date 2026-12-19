@@ -1886,18 +1886,23 @@ class NeoXArgs(*BASE_CLASSES):
             )
 
         _validate_norm_placement_args(self)
-        if (
-            self.norm_placement in _SANDWICH_NORM_PLACEMENTS
-            and self.norm == "rmsnorm"
-            and self.rmsnorm_fusion
-            and (self.load or 0 in (self.sandwich_norm_depth_init or {}).values())
+        if self.norm == "rmsnorm" and (
+            self.load or 0 in (self.sandwich_norm_depth_init or {}).values()
         ):
-            logging.warning(
-                "With rmsnorm_fusion=True, a zero sandwich output gain can receive "
-                "zero gradient and remain frozen. Use positive attention "
-                "and MLP gains for new fused runs. Set rmsnorm_fusion=False to train "
-                "from zero gains, including those restored from a checkpoint."
-            )
+            if self.norm_placement == "sandwich_norm_outside_residual":
+                logging.warning(
+                    "Use positive attention and MLP gains for sandwich_norm_outside_residual. "
+                    "A zero gain, including one restored from a checkpoint, can zero the "
+                    "residual stream and prevent learning even with rmsnorm_fusion=False."
+                )
+            elif (
+                self.norm_placement == "sandwich_norm_inside_residual"
+                and self.rmsnorm_fusion
+            ):
+                logging.warning(
+                    "Set rmsnorm_fusion=False when training with a zero gain. "
+                    "Fused RMSNorm can leave that gain frozen."
+                )
 
         _validate_qk_norm_args(
             use_qk_norm=self.use_qk_norm,
