@@ -516,7 +516,8 @@ class NeoXArgsModel(NeoXArgsTemplate):
     For example, `[[["default", "default", "default", "nope"], "all"]]`
     skips RoPE on every fourth layer. Hugging Face export requires every layer
     to use RoPE with the same base and percentage. NeoX checkpoints record the
-    resolved base and percentage or NoPE for each layer and validate them on load.
+    resolved base and percentage or NoPE for each layer. Native loading and
+    Hugging Face export validate those settings when the checkpoint contains them.
     """
 
     rope_variants: dict = None

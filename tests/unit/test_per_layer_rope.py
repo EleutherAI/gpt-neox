@@ -22,7 +22,7 @@ from megatron.checkpointing import load_checkpoint, save_ds_checkpoint
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.transformer import ParallelSelfAttention
 from megatron.neox_arguments import NeoXArgs
-from tools.ckpts.convert_neox_to_hf import create_config
+from tools.ckpts.convert_neox_to_hf import convert, create_config
 
 
 def args_for_test(**overrides):
@@ -284,3 +284,50 @@ def test_export_uniform_variants(architecture):
         config["rotary_pct"] = 0.5
         with pytest.raises(NotImplementedError, match="full-head"):
             create_config(config, architecture=architecture)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "architecture, sequential, zip_format, saved, message",
+    [
+        ("neox", True, True, [(10000, 1.0), None], "RoPE mismatch at layer 2"),
+        (
+            "llama",
+            False,
+            True,
+            [(10000, 1.0), (50000, 1.0)],
+            "RoPE mismatch at layer 2",
+        ),
+        ("mistral", False, False, [(10000, 0.5)] * 2, "RoPE mismatch at layer 1"),
+        ("neox", True, False, [(10000, 1.0)], "one RoPE setting"),
+    ],
+)
+def test_export_checks_saved_rope_on_every_rank(
+    tmp_path, architecture, sequential, zip_format, saved, message
+):
+    config = dict(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=2,
+        max_position_embeddings=16,
+        model_parallel_size=2,
+        tokenizer_type="CharLevelTokenizer",
+        pos_emb="rotary",
+        norm="layernorm" if architecture == "neox" else "rmsnorm",
+        use_bias_in_attn_linear="none",
+    )
+    for rank, layers in enumerate(([(10000, 1.0)] * 2, saved)):
+        torch.save(
+            {"layer_rope_settings": layers, "module": {"weight": torch.ones(1)}},
+            tmp_path / f"mp_rank_{rank:02d}_model_states.pt",
+            _use_new_zipfile_serialization=zip_format,
+        )
+    with pytest.raises(ValueError, match=message) as exc:
+        convert(
+            tmp_path,
+            config,
+            tmp_path / "hf",
+            sequential=sequential,
+            architecture=architecture,
+        )
+    assert "mp_rank_01_model_states.pt" in str(exc.value)

@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import os
 import sys
+import zipfile
+from pathlib import Path
 
 import yaml
 import argparse
@@ -280,6 +283,41 @@ def get_key(loaded_config, key, default=None):
             return loaded_config[key]
         except KeyError:
             return default
+
+
+def _check_checkpoint_rope(input_checkpoint_path, hf_config):
+    """Check the RoPE that the HF model will actually apply against every rank."""
+    if isinstance(hf_config, GPTNeoXConfig):
+        target = (hf_config.rotary_emb_base, hf_config.rotary_pct)
+    else:  # Llama and Mistral rotate the full head.
+        target = (hf_config.rope_theta, 1.0)
+
+    # Both layouts store client state in the rank files. Older checkpoints may
+    # have only layer files or no RoPE metadata, in which case the YAML is authoritative.
+    supports_mmap = "mmap" in inspect.signature(torch.load).parameters
+    for path in sorted(Path(input_checkpoint_path).glob("mp_rank_*_model_states.pt")):
+        # Inspect metadata without putting checkpoint weights on the GPU. Modern
+        # zip checkpoints can also avoid reading tensor storage from disk.
+        options = {"mmap": True} if supports_mmap and zipfile.is_zipfile(path) else {}
+        state = torch.load(path, map_location="meta", weights_only=False, **options)
+        if "layer_rope_settings" not in state:
+            continue
+        layers = state["layer_rope_settings"]
+        if (
+            not isinstance(layers, (list, tuple))
+            or len(layers) != hf_config.num_hidden_layers
+        ):
+            raise ValueError(
+                f"{path.name} must have one RoPE setting for each of the "
+                f"{hf_config.num_hidden_layers} layers in the export config."
+            )
+        for index, setting in enumerate(layers, start=1):
+            if not isinstance(setting, (list, tuple)) or tuple(setting) != target:
+                raise ValueError(
+                    f"RoPE mismatch at layer {index} in {path.name}. The checkpoint "
+                    f"records {setting!r} (None denotes NoPE), but the "
+                    f"{hf_config.model_type} export uses (base, pct) = {target} on every layer."
+                )
 
 
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
@@ -603,6 +641,7 @@ def convert(
     hf_config = create_config(
         loaded_config, architecture=architecture, is_rm=is_rm, pad_token_id=pad_token_id
     )
+    _check_checkpoint_rope(input_checkpoint_path, hf_config)
 
     if not is_rm:
         hf_model = AutoModelForCausalLM.from_config(hf_config)
