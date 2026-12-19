@@ -15,6 +15,7 @@
 import numpy as np
 import pytest
 
+from megatron.data import gpt2_dataset, indexed_dataset
 from megatron.data.gpt2_dataset import GPT2Dataset
 
 
@@ -123,3 +124,56 @@ def test_inter_document_metadata_edge_cases(case):
     np.testing.assert_array_equal(sample["cu_seqlens"], case["expected_cu_seqlens"])
     assert sample["cu_seqlens"].dtype == np.int32
     assert sample["max_seqlen"] == np.int32(case["expected_max_seqlen"])
+
+
+@pytest.fixture
+def single_process(monkeypatch):
+    """Build index mappings without a CUDA process group."""
+    torch = gpt2_dataset.torch
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kwargs: 1)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "LongTensor", lambda values: np.array(values))
+    monkeypatch.setattr(gpt2_dataset.mpu, "get_io_parallel_group", lambda: None)
+
+
+@pytest.fixture
+def split_corpus(tmp_path):
+    prefix = str(tmp_path / "split_text_document")
+    # Token values encode the document id: document i holds tokens 100 * i + k.
+    documents = [np.arange(100 * i, 100 * i + 3 + i, dtype=np.int32) for i in range(6)]
+    builder = indexed_dataset.make_builder(prefix + ".bin", "mmap")
+    for document in documents:
+        builder.add_item(document)
+        builder.end_document()
+    builder.finalize(prefix + ".idx")
+    return prefix
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("pack_impl", ["pack_until_overflow", "unpacked"])
+def test_non_packed_samples_stay_inside_split_documents(
+    split_corpus, single_process, pack_impl
+):
+    # The valid/test splits of `data_path` + `split` get a document range that does
+    # not start at 0; their samples must never come from the training documents.
+    split_documents = np.arange(4, 6, dtype=np.int32)
+    dataset = GPT2Dataset(
+        name="valid",
+        data_prefix=split_corpus,
+        documents=split_documents,
+        indexed_dataset=indexed_dataset.make_dataset(
+            split_corpus, "mmap", skip_warmup=True
+        ),
+        num_samples=6,
+        num_epochs=None,
+        seq_length=8,
+        seed=1234,
+        pack_impl=pack_impl,
+    )
+
+    assert set(np.asarray(dataset.doc_idx).tolist()) <= set(split_documents.tolist())
+    for i in range(len(dataset)):
+        text = dataset[i]["text"]
+        document_ids = set((text[text > 0] // 100).tolist())
+        assert document_ids <= set(split_documents.tolist()), (i, text)

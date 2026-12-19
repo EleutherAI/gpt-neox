@@ -339,7 +339,9 @@ def _build_index_mappings(
                 sample_idx = []
                 doc_idx = []
                 # Iterate over files until we have enough samples.
-                temp_shuffle_idx = np.arange(len(documents))
+                # Shuffle this split's own document ids (e.g. the valid/test
+                # range of a train/valid/test split), not positions 0..n-1.
+                temp_shuffle_idx = np.array(documents, copy=True)
                 np_rng.shuffle(temp_shuffle_idx)
                 running_length = 0
                 curr_shuffle_idx = 0
@@ -389,16 +391,20 @@ def _build_index_mappings(
                 doc_idx = list()
                 doc_i = 0
                 while len(doc_idx) <= num_samples:
+                    # Map the position within this split to its document id.
+                    doc_id = documents[doc_i]
                     if not allow_chopped:
                         # +1 since we shift left/right by 1
-                        if sizes[doc_i] > seq_length + 1:
+                        if sizes[doc_id] > seq_length + 1:
                             doc_i = (doc_i + 1) % len(documents)
                             continue
                     # Just in case we have bad data in the loop...
-                    if np.all(label_dataset.get(doc_i)[:seq_length] == -100):
+                    if label_dataset is not None and np.all(
+                        label_dataset.get(doc_id)[:seq_length] == -100
+                    ):
                         doc_i = (doc_i + 1) % len(documents)
                         continue
-                    doc_idx.append(doc_i)
+                    doc_idx.append(doc_id)
                     doc_i = (doc_i + 1) % len(documents)
                 np.save(doc_idx_filename, doc_idx, allow_pickle=True)
                 np.save(sample_idx_filename, sample_idx, allow_pickle=True)
