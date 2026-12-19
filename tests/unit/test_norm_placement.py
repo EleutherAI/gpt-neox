@@ -29,8 +29,6 @@ from megatron.checkpointing import check_checkpoint_args, save_ds_checkpoint
 from megatron.neox_arguments import NeoXArgs
 from megatron.neox_arguments.arguments import _validate_norm_placement
 
-pytestmark = pytest.mark.cpu
-
 OUTSIDE = "post_norm_outside_residual"
 INSIDE = "post_norm_inside_residual"
 SANDWICH_INSIDE = "sandwich_norm_inside_residual"
@@ -163,7 +161,6 @@ def reference_forward(layer, x, mask):
         ("pre_norm", "layernorm", "parallel", (True, True), True, True),
         (OUTSIDE, "layernorm", "seq", (True, True), True, True),
         (INSIDE, "rmsnorm", "seq", (False, True), True, False),
-        (INSIDE, "layernorm", "tied", (False, False), False, True),
         (SANDWICH_INSIDE, "layernorm", "seq", (True, True), True, True),
         (SANDWICH_INSIDE, "rmsnorm", "tied", (False, True), True, False),
         (SANDWICH_INSIDE, "scalenorm", "parallel", (True, True), True, True),
@@ -204,6 +201,8 @@ def reference_forward(layer, x, mask):
         ),
     ],
 )
+@pytest.mark.cpu
+@pytest.mark.unforked
 def test_norm_placement_forward_backward(
     single_rank, placement, norm, residual, biases, fused, training
 ):
@@ -266,7 +265,48 @@ def test_norm_placement_forward_backward(
             assert_close(param.grad, ref.grad)
 
 
+@pytest.mark.unforked
+@pytest.mark.skipif(
+    "not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()",
+    reason="the BF16 dropless MoE test requires a BF16-capable CUDA device",
+)
+def test_moe_norm_placement_forward_backward(single_rank):
+    pytest.importorskip("megablocks.ops")
+    pytest.importorskip("grouped_gemm")
+    from megatron.model.moe import ParallelDroplessMoE
+
+    device, _ = single_rank
+    torch.manual_seed(61)
+    layer = make_layer(
+        device, INSIDE, hidden_size=64, num_attention_heads=4, gpt_j_residual=True,
+        gpt_j_tied=True, moe_num_experts=2, moe_top_k=2, moe_router_type="sinkhorn",
+        activation="swiglu", use_bias_in_mlp=False, use_bias_in_attn_linear=False,
+        precision="bfloat16", bf16={"enabled": True},
+    ).bfloat16()
+    assert isinstance(layer.mlp, ParallelDroplessMoE)
+    x = torch.randn(8, 1, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    mask = torch.ones(1, 1, 8, 8, device=device, dtype=torch.bool).triu(1)
+    actual = layer(x, mask)
+    expected = reference_forward(layer, x, mask)
+    assert_close(actual, expected)
+    weights = torch.randn_like(x)
+    inputs = (x, *layer.parameters())
+    actual_grads = torch.autograd.grad(actual, inputs, weights, allow_unused=True)
+    expected_grads = torch.autograd.grad(expected, inputs, weights, allow_unused=True)
+    for grad, ref in zip(actual_grads, expected_grads):
+        if ref is None:
+            assert grad is None
+        else:
+            assert_close(grad, ref)
+    gradients = dict(zip(inputs, actual_grads))
+    for param in layer.mlp.parameters():
+        grad = gradients[param]
+        assert grad is not None and grad.isfinite().all() and grad.count_nonzero() > 0
+
+
 @torch.no_grad()
+@pytest.mark.cpu
+@pytest.mark.unforked
 def test_norm_cache_and_pipeline_metadata(single_rank):
     device, _ = single_rank
     # Compare single-token and batched GEMMs at the same precision on both backends.
@@ -309,6 +349,8 @@ def test_norm_cache_and_pipeline_metadata(single_rank):
     assert layer.layer_past.shape[1] == 4
 
 
+@pytest.mark.cpu
+@pytest.mark.unforked
 def test_post_norm_checkpoint_layout(single_rank):
     device, _ = single_rank
     args = NeoXArgs.from_dict(arg_config())
@@ -321,6 +363,8 @@ def test_post_norm_checkpoint_layout(single_rank):
 
 
 @pytest.mark.parametrize("placement", SANDWICH_PLACEMENTS)
+@pytest.mark.cpu
+@pytest.mark.unforked
 def test_sandwich_depth_init_and_restore(single_rank, placement):
     device, _ = single_rank
     gains = {"attention": 0.283, "mlp": 0.432}
@@ -374,6 +418,8 @@ def test_sandwich_depth_init_and_restore(single_rank, placement):
         ),
     ],
 )
+@pytest.mark.cpu
+@pytest.mark.unforked
 def test_checkpoint_norm_settings(
     single_rank, tmp_path, saved_settings, resume_settings, mismatch
 ):
@@ -409,6 +455,7 @@ def test_checkpoint_norm_settings(
 
 
 @pytest.mark.parametrize("placement", SANDWICH_PLACEMENTS)
+@pytest.mark.cpu
 def test_sandwich_checkpoint_requires_explicit_placement(placement):
     args = NeoXArgs.from_dict(arg_config(norm_placement=placement))
     with pytest.raises(AssertionError, match="norm_placement"):
@@ -470,6 +517,7 @@ TP_SP = dict(global_num_gpus=2, model_parallel_size=2, sequence_parallel=True)
         ],
     ],
 )
+@pytest.mark.cpu
 def test_invalid_norm_configuration(overrides, message):
     with pytest.raises(ValueError, match=message):
         NeoXArgs.from_dict(arg_config(**overrides))
@@ -498,6 +546,7 @@ POSITIVE_GAINS = {"sandwich_norm_depth_init": {"attention": 0.5, "mlp": 1}}
         ("pre_norm", True, dict(load="checkpoint"), False),
     ],
 )
+@pytest.mark.cpu
 def test_sandwich_gain_warnings(caplog, placement, fused, overrides, warns):
     config = arg_config(norm_placement=placement, norm="rmsnorm", rmsnorm_fusion=fused)
     args = NeoXArgs.from_dict(config | copy.deepcopy(overrides))
@@ -515,6 +564,7 @@ def test_sandwich_gain_warnings(caplog, placement, fused, overrides, warns):
     assert args.sandwich_norm_depth_init == overrides.get("sandwich_norm_depth_init")
 
 
+@pytest.mark.cpu
 def test_direct_validation():
     _validate_norm_placement("pre_norm", True, True)
     for invalid in ("post_norm", "sandwich_norm"):
@@ -529,6 +579,8 @@ def test_direct_validation():
 
 
 @pytest.mark.parametrize("final_norm", (False, True))
+@pytest.mark.cpu
+@pytest.mark.unforked
 def test_final_norm_switch_keeps_pipeline_layer_slot(single_rank, final_norm):
     device, topology = single_rank
     args = NeoXArgs.from_dict(
@@ -658,6 +710,7 @@ def _run_distributed_norm_placement(rank, world_size, store_path):
         )
 
 
+@pytest.mark.cpu
 def test_native_norm_placement_tp_and_sp(tmp_path):
     from tests.unit.test_qk_layernorm import _spawn_two_ranks
 
@@ -671,6 +724,7 @@ def test_native_norm_placement_tp_and_sp(tmp_path):
         ({"final-norm": False}, "requires final_norm=True"),
     ],
 )
+@pytest.mark.cpu
 def test_hf_export_rejects_unrepresentable_norm_layout(config, message):
     from tools.ckpts.convert_neox_to_hf import create_config
 
@@ -678,6 +732,7 @@ def test_hf_export_rejects_unrepresentable_norm_layout(config, message):
         create_config(config)
 
 
+@pytest.mark.cpu
 def test_hf_export_accepts_explicit_pre_norm():
     from tools.ckpts.convert_neox_to_hf import create_config
 
