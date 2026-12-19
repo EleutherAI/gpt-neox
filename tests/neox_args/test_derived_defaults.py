@@ -50,6 +50,7 @@ def on_worker(config, overrides=None):
     [
         # derived defaults follow the worker's overrides
         ({}, {"num_layers": 3}, "attention_config", ["global"] * 3),
+        ({"pos_emb": "rotary"}, {"num_layers": 3}, "rope_config", ["default"] * 3),
         ({}, {"sample_input_file": PROMPTS}, "text_gen_type", "input-file"),
         # explicit settings keep their values
         (

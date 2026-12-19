@@ -38,6 +38,7 @@ from deepspeed.utils import logger as ds_logger
 from megatron.logging import Tee
 from megatron.tokenizer import build_tokenizer
 from megatron.utils import obtain_resource_pool, expand_attention_types
+from .rope import expand_rope_config, resolve_rope_variant
 from .deepspeed_args import NeoXArgsDeepspeedConfig, NeoXArgsDeepspeedRunner
 from .neox_args import (
     NeoXArgsModel,
@@ -104,7 +105,7 @@ BF16_DEFAULTS = {
 
 # Defaults that calculate_derived() fills in from other arguments. They are not
 # sent to workers, so each worker derives them after its own overwrite_values.
-DERIVED_DEFAULT_ARGS = ("attention_config", "text_gen_type")
+DERIVED_DEFAULT_ARGS = ("attention_config", "rope_config", "text_gen_type")
 
 
 def _resolve_precision(precision, config):
@@ -1460,6 +1461,12 @@ class NeoXArgs(*BASE_CLASSES):
         assert (
             len(self.attention_config) == self.num_layers
         ), "Length of attention config list must equal num_layers"
+        self.update_value(
+            "rope_config",
+            expand_rope_config(
+                self.rope_config, self.rope_variants, self.num_layers, self.pos_emb
+            ),
+        )
         removed = set(self.attention_config) & set(REMOVED_ATTENTION_TYPES)
         if removed:
             raise ValueError(
@@ -1740,18 +1747,34 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(error_message)
             return False
 
-        if self.rotary_proportional:
-            if self.pos_emb != "rotary":
-                raise ValueError("`rotary_proportional` requires `pos_emb: rotary`.")
-            if not 0 < self.rotary_pct < 1:
-                raise ValueError("`rotary_proportional` requires 0 < rotary_pct < 1.")
-            head_dim = self.hidden_size // self.num_attention_heads
-            rotary_dim = int(head_dim * self.rotary_pct)
-            if rotary_dim == 0 or rotary_dim % 2:
-                raise ValueError(
-                    "`rotary_proportional` requires a positive, even rotated width, "
-                    f"but int({head_dim} * {self.rotary_pct}) = {rotary_dim}."
+        if self.rotary_proportional and self.pos_emb != "rotary":
+            raise ValueError("`rotary_proportional` requires `pos_emb: rotary`.")
+        if self.rotary_proportional or "rope_config" not in self._derived_defaults:
+            settings = (
+                resolve_rope_variant(
+                    name, self.rope_variants, self.rotary_emb_base, self.rotary_pct
                 )
+                for name in set(self.rope_config)
+            )
+            pcts = {setting[1] for setting in settings if setting is not None}
+            if (
+                self.rotary_proportional
+                and pcts
+                and not any(0 < pct < 1 for pct in pcts)
+            ):
+                raise ValueError(
+                    "`rotary_proportional` requires a layer with 0 < rotary_pct < 1."
+                )
+            head_dim = self.hidden_size // self.num_attention_heads
+            for pct in pcts:
+                if not 0 < pct <= 1:
+                    raise ValueError("rope_config requires 0 < rotary_pct <= 1")
+                rotary_dim = int(head_dim * pct)
+                if rotary_dim == 0 or rotary_dim % 2:
+                    raise ValueError(
+                        "rope_config and rotary_proportional require a positive, even "
+                        f"rotated width, but int({head_dim} * {pct}) = {rotary_dim}."
+                    )
 
         if self.use_bias_in_attn_linear == "qkv" and (self.te_mha or self.te_fp8_mha):
             raise ValueError(

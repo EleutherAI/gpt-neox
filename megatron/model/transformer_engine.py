@@ -38,7 +38,7 @@ from megatron.mpu.layers import (
 from megatron.mpu.random import get_cuda_rng_tracker
 from megatron.mpu.utils import divide
 from megatron.mpu.utils import VocabUtility
-from megatron.model.positional_embeddings import RotaryEmbedding
+from megatron.model.positional_embeddings import build_rotary_embedding
 from megatron import mpu
 
 # https://github.com/NVIDIA/TransformerEngine/issues/405
@@ -501,32 +501,11 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
                 neox_args.hidden_size, neox_args.num_attention_heads
             )
 
-            if neox_args.rotary_pct == 1:
-                self.rotary_ndims = None
-            else:
-                assert neox_args.rotary_pct < 1
-                self.rotary_ndims = int(
-                    self.hidden_size_per_attention_head * neox_args.rotary_pct
-                )
-            dim = (
-                self.rotary_ndims
-                if self.rotary_ndims is not None
-                else self.hidden_size_per_attention_head
+            self.rotary_embeddings, self.rotary_ndims = build_rotary_embedding(
+                neox_args, layer_number, self.hidden_size_per_attention_head
             )
-            self.rotary_embeddings = RotaryEmbedding(
-                dim,
-                base=neox_args.rotary_emb_base,
-                max_seq_len=neox_args.seq_length,
-                precision=neox_args.params_dtype,
-                save_inv_freqs=neox_args.rotary_save_freqs_buffer,
-                rope_scaling=neox_args.rope_scaling,
-                frequency_dim=(
-                    self.hidden_size_per_attention_head
-                    if neox_args.rotary_proportional
-                    else dim
-                ),
-            )
-            self.rope_emb = self.rotary_embeddings.get_emb()
+            if self.rotary_embeddings is not None:
+                self.rope_emb = self.rotary_embeddings.get_emb()
 
     def forward(
         self,

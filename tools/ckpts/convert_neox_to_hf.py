@@ -37,6 +37,7 @@ sys.path.append(
     )
 )
 from megatron.neox_arguments.neox_args import normalize_attention_bias
+from megatron.neox_arguments.rope import expand_rope_config, resolve_rope_variant
 from megatron.tokenizer import build_tokenizer
 
 
@@ -292,6 +293,32 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "The converter would discard the full-head frequency spacing."
         )
 
+    rotary_base = get_key(neox_config, "rotary_emb_base", 10000.0)
+    rotary_pct = get_key(neox_config, "rotary_pct", 1.0)
+    rope_config = get_key(neox_config, "rope_config")
+    if rope_config is not None:
+        variants = get_key(neox_config, "rope_variants")
+        names = expand_rope_config(
+            rope_config,
+            variants,
+            get_key(neox_config, "num_layers"),
+            get_key(neox_config, "pos_emb"),
+        )
+        settings = {
+            resolve_rope_variant(name, variants, rotary_base, rotary_pct)
+            for name in names
+        }
+        if None in settings or len(settings) != 1:
+            raise NotImplementedError(
+                f"The '{architecture}' Hugging Face export requires uniform RoPE. "
+                "rope_config with NoPE layers or differing bases or percentages cannot be exported."
+            )
+        rotary_base, rotary_pct = settings.pop()
+        if architecture in ("llama", "mistral") and rotary_pct != 1:
+            raise NotImplementedError(
+                f"The '{architecture}' Hugging Face export requires full-head RoPE (pct=1)."
+            )
+
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
     )
@@ -406,7 +433,7 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 "rms_norm_eps": get_key(neox_config, "rms-norm-epsilon", 1.0e-6),
                 "bos_token_id": tokenizer.eod,
                 "eos_token_id": tokenizer.eod,
-                "rope_theta": get_key(neox_config, "rotary-emb-base", 10000.0),
+                "rope_theta": rotary_base,
                 "rope_scaling": get_key(neox_config, "rope-scaling"),
             }
         )
@@ -423,10 +450,8 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         # GPT-NeoX HF model class-specific options
         args.update(
             {
-                "rotary_pct": get_key(neox_config, "rotary-pct", default=1.0),
-                "rotary_emb_base": get_key(
-                    neox_config, "rotary-emb-base", default=10000.0
-                ),
+                "rotary_pct": rotary_pct,
+                "rotary_emb_base": rotary_base,
                 "use_parallel_residual": get_key(neox_config, "gpt-j-residual", False),
                 "layer_norm_eps": get_key(neox_config, "layernorm-epsilon", 1e-5),
                 "intermediate_size": get_key(

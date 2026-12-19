@@ -15,6 +15,8 @@
 import torch
 import math
 
+from megatron.neox_arguments.rope import resolve_rope_variant
+
 
 class SinusoidalPositionalEmbedding(torch.nn.Module):
     def __init__(self, dim, base=10000, precision=torch.half):
@@ -53,6 +55,29 @@ def scale_rope_inv_freq(inv_freq, rope_scaling):
         smooth = ((old_len / wavelen - low) / (high - low)).clamp(0, 1)
         return (1 - smooth) * inv_freq / factor + smooth * inv_freq
     raise ValueError(f"Unsupported rope_scaling type: {rope_type}")
+
+
+def build_rotary_embedding(neox_args, layer_number, head_dim):
+    """Return the embedding and optional partial width for a zero-based layer."""
+    name = neox_args.rope_config[layer_number] if neox_args.rope_config else "default"
+    settings = resolve_rope_variant(
+        name, neox_args.rope_variants, neox_args.rotary_emb_base, neox_args.rotary_pct
+    )
+    if settings is None:
+        return None, None
+    base, pct = settings
+    assert pct <= 1, "rotary_pct must be at most 1"
+    dim = int(head_dim * pct)
+    embedding = RotaryEmbedding(
+        dim,
+        max_seq_len=neox_args.seq_length,
+        base=base,
+        precision=neox_args.params_dtype,
+        save_inv_freqs=neox_args.rotary_save_freqs_buffer,
+        rope_scaling=neox_args.rope_scaling,
+        frequency_dim=head_dim if neox_args.rotary_proportional else dim,
+    )
+    return embedding, dim if pct != 1 else None
 
 
 class RotaryEmbedding(torch.nn.Module):
