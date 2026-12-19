@@ -23,7 +23,7 @@ import torch
 
 from megatron.model.norms import RMSNorm
 from megatron.neox_arguments import NeoXArgs
-from tools.ckpts import convert_neox_to_hf
+from tools.ckpts import convert_neox_to_hf, convert_neox_to_mamba_ssm
 
 pytestmark = pytest.mark.cpu
 
@@ -92,6 +92,39 @@ def test_hf_export_rejects_grouped_rmsnorm(tmp_path):
     with pytest.raises(ValueError, match="rmsnorm_num_groups=2"):
         convert_neox_to_hf.convert(
             str(tmp_path / "ckpt"), config, str(tmp_path / "hf"), architecture="llama"
+        )
+
+
+@pytest.mark.parametrize("key", ["rmsnorm-num-groups", "rmsnorm_num_groups"])
+def test_mamba_export_rejects_grouped_config(tmp_path, key):
+    config = tmp_path / "config.yml"
+    config.write_text(f"norm: rmsnorm\n{key}: 4\n")
+    target = tmp_path / "mamba"
+    with pytest.raises(ValueError, match="rmsnorm_num_groups=4.*mamba_ssm"):
+        convert_neox_to_mamba_ssm.main(
+            [
+                "--config_file",
+                str(config),
+                "--input_dir",
+                str(tmp_path),
+                "--output_dir",
+                str(target),
+            ]
+        )
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("sequential", [True, False], ids=["sequential", "pipeline"])
+def test_mamba_export_checks_saved_group_count(tmp_path, sequential):
+    torch.save(
+        {"args": {"rmsnorm_num_groups": 4}}, tmp_path / "mp_rank_00_model_states.pt"
+    )
+    if not sequential:
+        torch.save({}, tmp_path / "layer_00-model_00-model_states.pt")
+    config = {"norm": "rmsnorm", "model-parallel-size": 1}
+    with pytest.raises(ValueError, match="rmsnorm_num_groups=4.*mamba_ssm"):
+        convert_neox_to_mamba_ssm.convert(
+            str(tmp_path), config, str(tmp_path / "mamba"), sequential=sequential
         )
 
 

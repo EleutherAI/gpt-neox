@@ -1,11 +1,5 @@
 import torch
 
-from convert_neox_to_hf import load_partitions, get_key, get_state
-
-from mamba_ssm.models.config_mamba import MambaConfig
-from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
-
-
 import argparse
 from typing import Literal
 import yaml
@@ -20,6 +14,7 @@ sys.path.append(
     )
 )
 from megatron.tokenizer import build_tokenizer
+from tools.ckpts.convert_neox_to_hf import get_key, get_state, load_partitions
 
 """
 Conversion utility for converting a Mamba model
@@ -59,6 +54,8 @@ ARCH = {
 
 
 def create_config(neox_config):
+    from mamba_ssm.models.config_mamba import MambaConfig
+
     class TokenizerArgs:
         # kinda hacky.
         # this is to get something with the same interface as is used in build_tokenizer()
@@ -107,6 +104,15 @@ def create_config(neox_config):
     )
 
 
+def _check_rmsnorm_num_groups(settings):
+    num_groups = get_key(settings, "rmsnorm_num_groups", 1)
+    if num_groups > 1:
+        raise ValueError(
+            f"Cannot export rmsnorm_num_groups={num_groups} to mamba_ssm. "
+            "Its final RMSNorm normalizes over the full hidden dimension."
+        )
+
+
 def convert(
     input_checkpoint_path,
     loaded_config,
@@ -114,6 +120,27 @@ def convert(
     sequential: bool = True,
     precision: Literal["auto", "fp16", "bf16", "fp32"] = "auto",
 ):
+
+    _check_rmsnorm_num_groups(loaded_config)
+
+    mp_partitions = get_key(loaded_config, "model-parallel-size")
+    loaded_tp_ranks = load_partitions(
+        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
+    )
+    if sequential:
+        for state in loaded_tp_ranks:
+            _check_rmsnorm_num_groups(state.get("args") or {})
+    else:
+        # Pipeline weights live in layer shards. The optional rank file holds
+        # the same client state as a sequential checkpoint.
+        rank_file = os.path.join(input_checkpoint_path, "mp_rank_00_model_states.pt")
+        if os.path.isfile(rank_file):
+            saved_args = torch.load(
+                rank_file, map_location="meta", weights_only=False
+            ).get("args")
+            _check_rmsnorm_num_groups(saved_args or {})
+
+    from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
 
     mamba_config = create_config(loaded_config)
 
@@ -154,17 +181,6 @@ def convert(
         device="cuda" if torch.cuda.is_available() else "cpu",
         dtype=torch.float,
     )  # dtype)
-
-    mp_partitions = get_key(loaded_config, "model-parallel-size")
-
-    # Sequential saves all model states from an MP rank in one file.
-    # so we only load the MP ranks only once and index into them with get_state().
-    # for the pipeline-parallel case (pipeline-parallel-size >= 1),
-    # we must load the correct layer's states at each step.
-    # (this does mean that less memory is required for PP conversion.)
-    loaded_tp_ranks = load_partitions(
-        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
-    )
 
     mamba_model.backbone.embedding.load_state_dict(
         {
