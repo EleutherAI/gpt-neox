@@ -32,6 +32,7 @@ python tools/ckpts/hf_convert.py import --model meta-llama/Llama-3.2-1B --output
 
 To compare saved HF and NeoX generation logits for a prompt, follow the [two-command example](hf_conversion/README.md#comparing-generation-logits).
 For dataset comparisons across tensor and pipeline parallel configurations, use the [dataset sweep launcher](hf_conversion/README.md#running-a-dataset-sweep).
+To implement a converter, follow the [architecture contributor guide](hf_conversion/README.md#adding-an-architecture).
 
 ### `convert_hf_to_sequential.py`
 A script for converting publicly available Huggingface (HF) checkpoints to NeoX format.

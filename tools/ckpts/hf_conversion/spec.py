@@ -205,16 +205,7 @@ class ParamMap:
 
 
 class ArchSpec:
-    """Base class for one HF model class. Subclass it in archs/<family>.py.
-
-    A spec implements:
-      - handled_args: the guarded NeoX args it reads (see config.py);
-      - validate(): rejects values of those args the HF class can't represent;
-      - hf_mapped_fields / hf_inert_fields / hf_aliases: how it treats every
-        field of its HF config class (see hf_fields.py);
-      - to_hf_config() / from_hf_config(): config mapping both ways;
-      - param_map(): the parameters, for the shared converter.
-    """
+    """Translate a family's config in both directions and describe its weight layout."""
 
     name: str  # CLI name, e.g. "llama"
     hf_model_type: str  # HF config.model_type
@@ -233,6 +224,8 @@ class ArchSpec:
     # Fields the config class overwrites from another field (alias -> field);
     # import requires config.json to agree.
     hf_aliases: Dict[str, str] = {}
+    # Extra fields found in older config.json files, with their accepted values.
+    hf_legacy_defaults: Dict[str, Any] = {}
 
     # Mapped by common_hf_config_args / common_neox_args, for every class
     COMMON_HF_MAPPED = frozenset(

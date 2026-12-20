@@ -12,14 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NeoX's own weight layout, as Params a spec can list in its param_map.
-
-Whatever HF class a spec targets, NeoX stores attention and MLP weights the
-same way. These helpers hold that knowledge (how Q, K and V are packed per
-tensor-parallel rank, the order of the gated MLP's halves, what NeoX calls
-each weight) so it exists in one place. They take the HF key names as
-arguments, and the spec decides which helpers to use.
-"""
+"""NeoX parameter names and tensor-parallel layouts for common layers."""
 
 from typing import List
 
@@ -37,17 +30,14 @@ from ..spec import (
 
 
 def embedding(hf_key: str) -> Param:
-    """The token embedding (vocab-parallel, so split by rows)."""
+    """Split the token embedding along its vocabulary dimension."""
     return column("word_embeddings.weight", hf_key)
 
 
 def lm_head(
     cfg: NeoXConfig, head: Head, hf_key: str, score_key: str = "score.weight"
 ) -> List[Param]:
-    """The output layer: NeoX's untied final_linear, or a reward model's rm_linear.
-
-    Empty when the output layer is tied to the embedding (HF re-ties it on load).
-    """
+    """Map the reward head or untied LM head. A tied LM head uses the embedding."""
     if head == Head.SEQ_CLS:
         return [row("rm_linear.weight", score_key)]
     if cfg.get("no_weight_tying"):
@@ -56,10 +46,8 @@ def lm_head(
 
 
 def qkv(cfg: NeoXConfig, q: str, k: str, v: str) -> Param:
-    """NeoX's attention.query_key_value as HF's separate q, k and v projections.
-
-    Pass the weights' keys (".weight") or the biases' (".bias"). With GQA each
-    rank holds [Q_r; K_r; V_r]; without it NeoX interleaves Q, K and V per head.
+    """Map fused QKV to three HF projections. GQA packs a slice of each projection
+    on every rank. Multi-head attention interleaves Q, K and V per head.
     """
     suffix = q.rsplit(".", 1)[1]
     neox = f"attention.query_key_value.{suffix}"
@@ -79,32 +67,27 @@ def qkv_bias_zeros(cfg: NeoXConfig, q: str, k: str, v: str, reason: str) -> List
     ]
 
 
-def attention_out(hf_key: str) -> Param:
-    """The attention output projection (row-parallel)."""
-    return row("attention.dense.weight", hf_key)
-
-
-def attention_out_bias(hf_key: str) -> Param:
-    return row_bias("attention.dense.bias", hf_key)
-
-
-def gated_mlp(cfg: NeoXConfig, up: str, gate: str, down: str) -> List[Param]:
-    """A gated MLP's weights: NeoX's linear1 holds [up; gate] on each rank, linear2 is down."""
-    width = cfg.mlp_sizes(gated=True)[1]
-    return [
-        column("mlp.linear1.weight", (up, gate), parts=(width, width)),
-        row("mlp.linear2.weight", down),
-    ]
-
-
-def gated_mlp_bias(cfg: NeoXConfig, up: str, gate: str, down: str) -> List[Param]:
-    width = cfg.mlp_sizes(gated=True)[1]
-    return [
-        column("mlp.linear1.bias", (up, gate), parts=(width, width)),
-        row_bias("mlp.linear2.bias", down),
-    ]
-
-
 def rmsnorm(neox_module: str, hf_key: str) -> Param:
-    """An RMSNorm weight; NeoX's RMSNorm calls it `scale`."""
+    """NeoX stores the RMSNorm weight under `scale`."""
     return replicated(f"{neox_module}.scale", hf_key)
+
+
+def layernorm(cfg: NeoXConfig, neox: str, hf: str) -> List[Param]:
+    """Map a LayerNorm to an HF module that always has a bias."""
+    weight = replicated(f"{neox}.weight", f"{hf}.weight")
+    if cfg.get("use_bias_in_norms"):
+        bias = replicated(f"{neox}.bias", f"{hf}.bias")
+    else:
+        bias = zeros(f"{hf}.bias", [cfg.hidden_size], "use_bias_in_norms is false")
+    return [weight, bias]
+
+
+def plain_mlp_bias(cfg: NeoXConfig, up: str, down: str) -> List[Param]:
+    """Map both biases of an ungated HF MLP, supplying zeros when NeoX omits them."""
+    if cfg.get("use_bias_in_mlp"):
+        return [column("mlp.linear1.bias", up), row_bias("mlp.linear2.bias", down)]
+    width = cfg.mlp_sizes(gated=False)[0]
+    return [
+        zeros(up, [width], "use_bias_in_mlp is false"),
+        zeros(down, [cfg.hidden_size], "use_bias_in_mlp is false"),
+    ]

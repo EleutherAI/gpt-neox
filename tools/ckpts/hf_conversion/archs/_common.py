@@ -12,19 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Small config-mapping helpers that several specs use.
-
-Each spec still writes out its own config mapping; these only hold the bits
-that are easy to get wrong.
-"""
+"""Config conversions for activations, RoPE and attention head widths."""
 
 from typing import Any, Dict, Optional
 
 from ..config import NeoXConfig, UnsupportedConfigError
 
-# NeoX gated activation -> HF hidden_act. HF applies hidden_act to gate_proj
-# and multiplies by up_proj, which is NeoX's swiglu/geglu/reglu.
-GATED_ACTIVATIONS = {"swiglu": "silu", "geglu": "gelu", "reglu": "relu"}
+PLAIN_ACTIVATIONS = {"gelu": "gelu", "relu": "relu", "silu": "silu"}
 
 # HF's names for the tanh approximation of GELU. NeoX's "gelu" is the exact
 # GELU, unless bias_gelu_fusion is on: its fused kernel is the tanh
@@ -36,7 +30,7 @@ NEOX_ROPE_TYPES = ("linear", "llama3")
 
 
 def invert(mapping: Dict[str, str], value: str, what: str) -> str:
-    """The key of `mapping` whose value is `value`, e.g. HF "silu" -> NeoX "swiglu"."""
+    """Look up the NeoX name for an HF activation."""
     for k, v in mapping.items():
         if v == value:
             return k
@@ -45,10 +39,8 @@ def invert(mapping: Dict[str, str], value: str, what: str) -> str:
     )
 
 
-def plain_mlp_activation_to_hf(
-    cfg: NeoXConfig, activations: Dict[str, str], tanh_gelu: str
-) -> str:
-    """HF's name for the activation of NeoX's plain (ungated) MLP."""
+def plain_mlp_activation_to_hf(cfg: NeoXConfig, tanh_gelu: str) -> str:
+    """Select the HF activation that matches NeoX's GELU implementation."""
     activation = cfg.get("activation")
     if activation == "gelu" and cfg.get("bias_gelu_fusion"):
         if not cfg.get("use_bias_in_mlp"):
@@ -56,25 +48,23 @@ def plain_mlp_activation_to_hf(
                 "bias_gelu_fusion needs use_bias_in_mlp: NeoX can't run this config."
             )
         return tanh_gelu
-    return activations[activation]
+    return PLAIN_ACTIVATIONS[activation]
 
 
-def plain_mlp_activation_from_hf(
-    hf_act: str, activations: Dict[str, str], what: str
-) -> Dict[str, Any]:
-    """NeoX args for an HF plain-MLP activation, inverse of the function above."""
+def plain_mlp_activation_from_hf(hf_act: str, what: str) -> Dict[str, Any]:
+    """Map an HF activation to NeoX, including its GELU fusion setting."""
     if hf_act in TANH_GELUS:
         return {"activation": "gelu", "bias_gelu_fusion": True}
-    activation = invert(activations, hf_act, what)
+    activation = invert(PLAIN_ACTIVATIONS, hf_act, what)
     if activation == "gelu":
         return {"activation": "gelu", "bias_gelu_fusion": False}
     return {"activation": activation}
 
 
 def rope_scaling_from_hf(
-    rope_scaling: Optional[Dict[str, Any]]
+    rope_scaling: Optional[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
-    """HF rope_scaling -> NeoX rope_scaling (same format), or None for plain RoPE."""
+    """Return supported scaling settings or None for unscaled RoPE."""
     if not rope_scaling:
         return None
     rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
@@ -88,31 +78,8 @@ def rope_scaling_from_hf(
     return dict(rope_scaling)
 
 
-def require_gated_mlp(cfg: NeoXConfig, target: str) -> None:
-    """Reject configs whose gated MLP NeoX can't even build consistently."""
-    linear1_out, linear2_in = cfg.mlp_sizes(gated=True)
-    if linear1_out != 2 * linear2_in:
-        raise UnsupportedConfigError(
-            f"This config builds a gated MLP of mismatched widths "
-            f"({linear1_out} vs 2 x {linear2_in}), which {target} can't hold."
-        )
-
-
-def gated_mlp_neox_args(hf_intermediate_size: int) -> Dict[str, Any]:
-    """NeoX args that build a gated MLP whose branches are hf_intermediate_size wide.
-
-    NeoX takes 2/3 of intermediate_size for the pair of gated branches, so 3x
-    the HF width gives it back exactly; mlp_multiple_of 1 stops any rounding.
-    """
-    return {"intermediate_size": 3 * hf_intermediate_size, "mlp_multiple_of": 1}
-
-
 def head_dim_neox_args(hf_config) -> Dict[str, Any]:
-    """{"head_dim": ...} if the HF head width isn't hidden_size / heads, else {}.
-
-    Writing head_dim only when needed keeps other configs valid on NeoX
-    versions without the head_dim arg (EleutherAI/gpt-neox#1436).
-    """
+    """Write an explicit head width only when it differs from hidden_size / heads."""
     head_dim = hf_config.head_dim
     if (
         head_dim is None
@@ -123,7 +90,7 @@ def head_dim_neox_args(hf_config) -> Dict[str, Any]:
 
 
 def reject_decoupled_head_dim(cfg: NeoXConfig, target: str) -> None:
-    """For HF classes without a head_dim field: they always use hidden_size / heads."""
+    """Require the head width that HF derives from hidden_size / heads."""
     if cfg.decoupled_head_dim:
         raise UnsupportedConfigError(
             f"head_dim={cfg.head_dim} with {cfg.num_heads} heads doesn't match "

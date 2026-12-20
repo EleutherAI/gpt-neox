@@ -12,25 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The HF-side guard: every field of an imported config.json must be accounted for.
-
-It mirrors the NeoX-side guard in config.py. Each spec classifies every field
-its HF config class has (ArchSpec.hf_mapped_fields / hf_inert_fields /
-hf_aliases), and the fields every HF config inherits from PretrainedConfig are
-classified here. On import:
-
-- a field the installed HF config class doesn't define at all (e.g. one
-  written by a newer transformers, or by remote code) is an error, unless the
-  caller lists it in ignore_hf_fields after checking it;
-- a structural generic field away from its default is an error;
-- an alias that disagrees with the field it duplicates is an error;
-- a class field the spec doesn't classify is an error (a spec bug, caught by
-  tests when transformers is upgraded).
-
-The check runs on the raw config.json dict, not on the config object: HF
-config constructors can silently overwrite fields (GPTNeoXConfig sets
-rope_theta from rotary_emb_base), which hides what the file asked for.
-"""
+"""Validate raw config.json fields before a Transformers constructor can overwrite them."""
 
 from typing import Any, Dict, Iterable
 
@@ -88,13 +70,18 @@ def check_hf_config(spec, raw: Dict[str, Any], ignore: Iterable[str] = ()) -> No
             f"converts {spec.hf_model_type!r} models."
         )
 
-    unknown = sorted(set(raw) - set(defaults) - GENERIC_EXTRA_KWARGS - ignore)
+    unknown = set(raw) - set(defaults) - GENERIC_EXTRA_KWARGS - ignore
+    for key, default in spec.hf_legacy_defaults.items():
+        # JSON booleans and integers compare equal in Python (False == 0).
+        if key in unknown and type(raw[key]) is type(default) and raw[key] == default:
+            unknown.remove(key)
     if unknown:
+        fields = sorted(unknown)
         raise UnsupportedConfigError(
-            f"config.json sets {unknown}, which {target} doesn't define. The "
+            f"config.json sets {fields}, which {target} doesn't define. The "
             "checkpoint may come from a newer transformers or from remote code, "
             "so the converter can't tell whether they change the model. If you've "
-            "checked that they don't, pass --ignore-hf-fields " + " ".join(unknown)
+            "checked that they don't, pass --ignore-hf-fields " + " ".join(fields)
         )
 
     unclassified = sorted(

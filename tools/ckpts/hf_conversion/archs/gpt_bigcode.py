@@ -12,19 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPTBigCodeForCausalLM <-> NeoX: Granite Code 20B/34B, StarCoder and the like.
-
-Unlike the Llama-style classes:
-- learned absolute position embeddings (NeoX's pos_emb "learned"), no RoPE;
-- LayerNorm, always with a bias (exported as zeros when NeoX has none);
-- an ungated MLP, and every linear layer has a bias (zeros when NeoX has none);
-- attention is multi-query (one KV head) or multi-head; nothing in between;
-- Q, K and V live in one fused c_attn tensor laid out as NeoX's own:
-  [Q; K; V] with multi-query, interleaved per head without it.
-
-HF's config fields are n_embd, n_layer, n_head, n_positions and n_inner
-(hidden_size and friends are aliases).
-"""
+"""GPTBigCode uses learned positions, fused QKV and an ungated MLP."""
 
 from transformers import GPTBigCodeConfig
 
@@ -42,15 +30,12 @@ from ..spec import (
 )
 from . import _layout as layout
 from ._common import (
+    PLAIN_ACTIVATIONS,
     plain_mlp_activation_from_hf,
     plain_mlp_activation_to_hf,
     reject_decoupled_head_dim,
 )
 
-# NeoX activation -> HF activation_function, for the ungated MLP. NeoX's gelu
-# is exact (Granite Code 20B's "gelu"), or with bias_gelu_fusion the tanh
-# approximation (Granite Code 34B's and HF's default, "gelu_pytorch_tanh").
-ACTIVATIONS = {"gelu": "gelu", "relu": "relu", "silu": "silu"}
 TANH_GELU = "gelu_pytorch_tanh"
 
 
@@ -108,7 +93,7 @@ class GPTBigCodeSpec(ArchSpec):
         target = self.causal_lm_class
         require(cfg, "norm", ["layernorm", "te_layernorm"], target)
         require(cfg, "pos_emb", ["learned"], target)
-        require(cfg, "activation", list(ACTIVATIONS), target)
+        require(cfg, "activation", PLAIN_ACTIVATIONS, target)
         if cfg.num_kv_heads not in (1, cfg.num_heads):
             raise UnsupportedConfigError(
                 f"num_kv_heads={cfg.num_kv_heads}: {target} has multi-query (1 KV head) "
@@ -140,7 +125,7 @@ class GPTBigCodeSpec(ArchSpec):
             n_positions=cfg.get("max_position_embeddings") or cfg.get("seq_length"),
             n_inner=cfg.mlp_sizes(gated=False)[0],
             initializer_range=cfg.get("init_method_std"),
-            activation_function=plain_mlp_activation_to_hf(cfg, ACTIVATIONS, TANH_GELU),
+            activation_function=plain_mlp_activation_to_hf(cfg, TANH_GELU),
             layer_norm_epsilon=cfg.get("layernorm_epsilon"),
             multi_query=cfg.num_kv_heads == 1,
             scale_attn_weights=cfg.get("attention_softmax_scale") != 1.0,
@@ -176,7 +161,7 @@ class GPTBigCodeSpec(ArchSpec):
             "use_bias_in_norms": True,
             "pos_emb": "learned",
             **plain_mlp_activation_from_hf(
-                hf_config.activation_function, ACTIVATIONS, "activation_function"
+                hf_config.activation_function, "activation_function"
             ),
             "use_bias_in_attn_linear": "all",
             "use_bias_in_mlp": True,
@@ -190,26 +175,15 @@ class GPTBigCodeSpec(ArchSpec):
 
     def param_map(self, cfg: NeoXConfig, head: Head) -> ParamMap:
         hidden = cfg.hidden_size
-        ffn = cfg.mlp_sizes(gated=False)[0]
         kv = cfg.num_kv_heads * cfg.head_dim
         # c_attn is NeoX's fused QKV as is: with multi-query each rank holds
         # [Q_r; K; V] (one KV head can't split, so TP is 1); otherwise per-head
         # interleaving, which splits by rows like any column-parallel weight.
         parts = (cfg.query_size, kv, kv) if cfg.uses_gqa else None
 
-        def layernorm(neox, hf):
-            params = [replicated(f"{neox}.weight", f"{hf}.weight")]
-            if cfg.get("use_bias_in_norms"):
-                params.append(replicated(f"{neox}.bias", f"{hf}.bias"))
-            else:  # HF's LayerNorm always has a bias
-                params.append(
-                    zeros(f"{hf}.bias", [hidden], "use_bias_in_norms is false")
-                )
-            return params
-
         layer = [
-            *layernorm("input_layernorm", "ln_1"),
-            *layernorm("post_attention_layernorm", "ln_2"),
+            *layout.layernorm(cfg, "input_layernorm", "ln_1"),
+            *layout.layernorm(cfg, "post_attention_layernorm", "ln_2"),
             column(
                 "attention.query_key_value.weight", "attn.c_attn.weight", parts=parts
             ),
@@ -234,16 +208,8 @@ class GPTBigCodeSpec(ArchSpec):
             layer.append(
                 zeros("attn.c_proj.bias", [hidden], "no attention output bias")
             )
-        if cfg.get("use_bias_in_mlp"):
-            layer += [
-                column("mlp.linear1.bias", "mlp.c_fc.bias"),
-                row_bias("mlp.linear2.bias", "mlp.c_proj.bias"),
-            ]
-        else:
-            layer += [
-                zeros("mlp.c_fc.bias", [ffn], "use_bias_in_mlp is false"),
-                zeros("mlp.c_proj.bias", [hidden], "use_bias_in_mlp is false"),
-            ]
+        layer.extend(layout.plain_mlp_bias(cfg, "mlp.c_fc.bias", "mlp.c_proj.bias"))
+
         return ParamMap(
             hf_layer_prefix="transformer.h.{i}.",
             embedding=[
@@ -253,6 +219,6 @@ class GPTBigCodeSpec(ArchSpec):
                 replicated("position_embeddings.weight", "transformer.wpe.weight"),
             ],
             layer=layer,
-            final_norm=layernorm("norm", "transformer.ln_f"),
+            final_norm=layout.layernorm(cfg, "norm", "transformer.ln_f"),
             head=layout.lm_head(cfg, head, "lm_head.weight"),
         )

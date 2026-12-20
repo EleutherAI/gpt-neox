@@ -715,11 +715,11 @@ CONFIG_ROOT = os.path.join(os.path.dirname(__file__), os.pardir, os.pardir, "con
 
 
 def model_config_dirs():
-    skip = {"docker", "autotuning_configs", "finetuning_configs"}
+    skip = {"__pycache__", "docker", "autotuning_configs", "finetuning_configs"}
     return sorted(
-        d
-        for d in os.listdir(CONFIG_ROOT)
-        if os.path.isdir(os.path.join(CONFIG_ROOT, d)) and d not in skip
+        folder.name
+        for folder in os.scandir(CONFIG_ROOT)
+        if folder.is_dir() and folder.name not in skip and os.listdir(folder.path)
     )
 
 
@@ -1078,6 +1078,24 @@ def test_import_rejects_fields_the_hf_class_does_not_define():
     with pytest.raises(UnsupportedConfigError, match="--ignore-hf-fields layer_types"):
         spec.check_hf_config(raw)
     spec.check_hf_config(raw, ignore=["layer_types"])
+
+
+def test_qwen2_import_accepts_disabled_multimodal_rope():
+    spec = get_spec("qwen2")
+    spec.check_hf_config(raw_of("qwen2", use_mrope=False))
+    for unsupported in (True, 0):
+        raw = raw_of("qwen2", use_mrope=unsupported)
+        with pytest.raises(UnsupportedConfigError, match="use_mrope"):
+            spec.check_hf_config(raw)
+        spec.check_hf_config(raw, ignore=["use_mrope"])
+
+
+def test_olmo_import_accepts_legacy_single_partition():
+    spec = get_spec("olmo")
+    spec.check_hf_config(raw_of("olmo", pretraining_tp=1))
+    for unsupported in (2, True, 1.0):
+        with pytest.raises(UnsupportedConfigError, match="pretraining_tp"):
+            spec.check_hf_config(raw_of("olmo", pretraining_tp=unsupported))
 
 
 def test_import_rejects_an_alias_that_disagrees():

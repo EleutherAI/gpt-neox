@@ -12,13 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPTNeoXForCausalLM (Pythia, GPT-NeoX-20B) <-> NeoX.
-
-Unlike the Llama-style classes, HF's GPT-NeoX keeps NeoX's own fused,
-per-head-interleaved query_key_value and an ungated MLP, uses LayerNorm
-(always with a bias, exported as zeros when NeoX has none), and can apply
-RoPE to part of each head (rotary_pct).
-"""
+"""GPT-NeoX uses fused QKV and an ungated MLP, and supports partial RoPE."""
 
 from transformers import GPTNeoXConfig
 
@@ -29,22 +23,19 @@ from ..spec import (
     ParamMap,
     column,
     register,
-    replicated,
     row,
     row_bias,
     zeros,
 )
 from . import _layout as layout
 from ._common import (
+    PLAIN_ACTIVATIONS,
     plain_mlp_activation_from_hf,
     plain_mlp_activation_to_hf,
     reject_decoupled_head_dim,
     rope_scaling_from_hf,
 )
 
-# NeoX activation -> HF hidden_act, for the plain (ungated) MLP. With
-# bias_gelu_fusion, NeoX's gelu is the tanh approximation: HF's gelu_fast.
-ACTIVATIONS = {"gelu": "gelu", "relu": "relu", "silu": "silu"}
 TANH_GELU = "gelu_fast"
 
 
@@ -96,7 +87,7 @@ class GPTNeoXSpec(ArchSpec):
         target = self.causal_lm_class
         require(cfg, "norm", ["layernorm", "te_layernorm"], target)
         require(cfg, "pos_emb", ["rotary"], target)
-        require(cfg, "activation", list(ACTIVATIONS), target)
+        require(cfg, "activation", PLAIN_ACTIVATIONS, target)
         reject_decoupled_head_dim(cfg, target)
         if cfg.uses_gqa:
             raise UnsupportedConfigError(
@@ -113,7 +104,7 @@ class GPTNeoXSpec(ArchSpec):
         hf_config = GPTNeoXConfig(
             **self.common_hf_config_args(cfg, vocab_size),
             intermediate_size=cfg.mlp_sizes(gated=False)[0],
-            hidden_act=plain_mlp_activation_to_hf(cfg, ACTIVATIONS, TANH_GELU),
+            hidden_act=plain_mlp_activation_to_hf(cfg, TANH_GELU),
             rotary_pct=cfg.get("rotary_pct"),
             rotary_emb_base=cfg.get("rotary_emb_base"),
             rope_scaling=cfg.get("rope_scaling"),
@@ -138,9 +129,7 @@ class GPTNeoXSpec(ArchSpec):
             "rotary_pct": hf_config.rotary_pct,
             "rotary_emb_base": hf_config.rotary_emb_base,
             "rope_scaling": rope_scaling_from_hf(hf_config.rope_scaling),
-            **plain_mlp_activation_from_hf(
-                hf_config.hidden_act, ACTIVATIONS, "hidden_act"
-            ),
+            **plain_mlp_activation_from_hf(hf_config.hidden_act, "hidden_act"),
             "gpt_j_residual": hf_config.use_parallel_residual,
             "use_bias_in_attn_linear": "all" if hf_config.attention_bias else "none",
             "use_bias_in_mlp": True,
@@ -149,26 +138,14 @@ class GPTNeoXSpec(ArchSpec):
 
     def param_map(self, cfg: NeoXConfig, head: Head) -> ParamMap:
         hidden = cfg.hidden_size
-        ffn = cfg.mlp_sizes(gated=False)[0]
-        norm_bias = bool(cfg.get("use_bias_in_norms"))
         attn_bias = cfg.attention_bias
-        mlp_bias = bool(cfg.get("use_bias_in_mlp"))
-
-        def norm(neox, hf):
-            # HF's LayerNorm always has a bias; NeoX's can be turned off.
-            params = [replicated(f"{neox}.weight", f"{hf}.weight")]
-            if norm_bias:
-                params.append(replicated(f"{neox}.bias", f"{hf}.bias"))
-            else:
-                params.append(
-                    zeros(f"{hf}.bias", [hidden], "use_bias_in_norms is false")
-                )
-            return params
 
         # NeoX and HF GPT-NeoX share the per-head interleaved QKV layout.
         layer = [
-            *norm("input_layernorm", "input_layernorm"),
-            *norm("post_attention_layernorm", "post_attention_layernorm"),
+            *layout.layernorm(cfg, "input_layernorm", "input_layernorm"),
+            *layout.layernorm(
+                cfg, "post_attention_layernorm", "post_attention_layernorm"
+            ),
             column(
                 "attention.query_key_value.weight", "attention.query_key_value.weight"
             ),
@@ -192,21 +169,16 @@ class GPTNeoXSpec(ArchSpec):
                         "use_bias_in_attn_linear is 'qkv'",
                     )
                 )
-        if mlp_bias:
-            layer += [
-                column("mlp.linear1.bias", "mlp.dense_h_to_4h.bias"),
-                row_bias("mlp.linear2.bias", "mlp.dense_4h_to_h.bias"),
-            ]
-        else:
-            layer += [
-                zeros("mlp.dense_h_to_4h.bias", [ffn], "use_bias_in_mlp is false"),
-                zeros("mlp.dense_4h_to_h.bias", [hidden], "use_bias_in_mlp is false"),
-            ]
+        layer.extend(
+            layout.plain_mlp_bias(
+                cfg, "mlp.dense_h_to_4h.bias", "mlp.dense_4h_to_h.bias"
+            )
+        )
 
         return ParamMap(
             hf_layer_prefix="gpt_neox.layers.{i}.",
             embedding=[layout.embedding("gpt_neox.embed_in.weight")],
             layer=layer,
-            final_norm=norm("norm", "gpt_neox.final_layer_norm"),
+            final_norm=layout.layernorm(cfg, "norm", "gpt_neox.final_layer_norm"),
             head=layout.lm_head(cfg, head, "embed_out.weight"),
         )
