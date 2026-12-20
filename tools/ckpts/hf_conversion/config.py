@@ -12,24 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NeoX config access, and the guard against NeoX features an HF class can't hold.
-
-The guard works by elimination. Every field of ``NeoXArgsModel`` is assumed to
-change the model's forward pass, unless this file lists it as one that doesn't
-(``NO_MATH_ARGS``), as one that only matters once another arg turns a feature
-on (``DEPENDENT_ARGS``), or as one the shared converter handles for every
-architecture (``CORE_ARGS``). A family module must list each remaining arg
-it reads in ``HANDLED_ARGS``. Any arg that is neither handled nor at its NeoX
-default stops the conversion.
-
-So a new model arg added to ``NeoXArgsModel`` is guarded the day it lands:
-every exporter refuses checkpoints that use it until someone either teaches a
-family module to handle it or classifies it here.
-"""
+"""Read NeoX configs and reject explicitly supplied fields a family cannot export."""
 
 import dataclasses
 import importlib.util
-import math
 import os
 import sys
 from typing import Any, Dict, FrozenSet, Iterable, List, Literal, Optional, Union
@@ -41,14 +27,8 @@ _REPO_ROOT = os.path.abspath(
 )
 
 
-def _load_neox_args_module():
-    """Load megatron/neox_arguments/neox_args.py without importing megatron.
-
-    neox_args.py is written to be importable on its own (it falls back to
-    ``from template import ...``). Loading it by path skips
-    megatron/__init__.py, which pulls in DeepSpeed, so conversion only needs
-    torch, transformers and pyyaml.
-    """
+def _load_args_module(name: str):
+    """Read argument definitions without importing megatron or DeepSpeed."""
     args_dir = os.path.join(_REPO_ROOT, "megatron", "neox_arguments")
     had_template = "template" in sys.modules
     sys.path.insert(0, args_dir)
@@ -56,7 +36,7 @@ def _load_neox_args_module():
     os.chdir(_REPO_ROOT)  # neox_args.py runs `git describe` for a default value
     try:
         spec = importlib.util.spec_from_file_location(
-            "_neox_args_for_hf_conversion", os.path.join(args_dir, "neox_args.py")
+            f"_{name}_for_hf_conversion", os.path.join(args_dir, f"{name}.py")
         )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -68,20 +48,15 @@ def _load_neox_args_module():
     return module
 
 
-_NEOX_ARGS = _load_neox_args_module()
+_NEOX_ARGS = _load_args_module("neox_args")
+_DEEPSPEED_ARGS = _load_args_module("deepspeed_args")
 
 
-def _field_types() -> Dict[str, Any]:
-    types = {}
-    for obj in vars(_NEOX_ARGS).values():
-        if (
-            isinstance(obj, type)
-            and dataclasses.is_dataclass(obj)
-            and obj.__name__.startswith("NeoXArgs")
-        ):
-            for field in dataclasses.fields(obj):
-                types.setdefault(field.name, field.type)
-    return types
+def _argument_fields():
+    for module in (_NEOX_ARGS, _DEEPSPEED_ARGS):
+        for cls in vars(module).values():
+            if isinstance(cls, type) and dataclasses.is_dataclass(cls):
+                yield from dataclasses.fields(cls)
 
 
 def _field_default(field: dataclasses.Field) -> Any:
@@ -92,23 +67,9 @@ def _field_default(field: dataclasses.Field) -> Any:
     return None
 
 
-def _collect_defaults() -> Dict[str, Any]:
-    defaults = {}
-    for obj in vars(_NEOX_ARGS).values():
-        if (
-            isinstance(obj, type)
-            and dataclasses.is_dataclass(obj)
-            and obj.__name__.startswith("NeoXArgs")
-        ):
-            for field in dataclasses.fields(obj):
-                defaults.setdefault(field.name, _field_default(field))
-    return defaults
-
-
-# Defaults of the args neox_args.py defines (PENDING_ARGS below adds more)
-REAL_NEOX_DEFAULTS: Dict[str, Any] = _collect_defaults()
-NEOX_DEFAULTS: Dict[str, Any] = dict(REAL_NEOX_DEFAULTS)
-NEOX_TYPES: Dict[str, Any] = _field_types()
+REAL_NEOX_DEFAULTS = {field.name: _field_default(field) for field in _argument_fields()}
+NEOX_DEFAULTS = dict(REAL_NEOX_DEFAULTS)
+NEOX_TYPES = {field.name: field.type for field in _argument_fields()}
 MODEL_ARGS: FrozenSet[str] = frozenset(
     f.name for f in dataclasses.fields(_NEOX_ARGS.NeoXArgsModel)
 )
@@ -126,7 +87,6 @@ NO_MATH_ARGS = frozenset(
         "scaled_upper_triang_masked_softmax_fusion",
         "scaled_masked_softmax_fusion",
         "bias_dropout_fusion",
-        "rope_fusion",
         "fused_kernels_build_path",
         "fp16_lm_cross_entropy",
         "cross_entropy_fusion",
@@ -134,7 +94,6 @@ NO_MATH_ARGS = frozenset(
         "apply_query_key_layer_scaling",
         "use_cpu_initialization",
         "attention_softmax_in_fp32",
-        "rotary_save_freqs_buffer",
         "init_method",
         "output_layer_init_method",
         "mamba_selective_scan_fusion",
@@ -157,36 +116,6 @@ NO_MATH_ARGS = frozenset(
     }
 )
 
-# Args that only matter when another (guarded) arg turns a feature on. The
-# parent's check covers them, and a family that supports the parent's value
-# reads the children it needs itself.
-DEPENDENT_ARGS = {
-    "layernorm_epsilon": "norm",
-    "rms_norm_epsilon": "norm",
-    "scalenorm_epsilon": "norm",
-    "qk_norm": "use_qk_norm",
-    "qk_norm_type": "use_qk_norm",
-    "qk_norm_across_tp": "use_qk_norm",
-    "qk_norm_separate": "use_qk_norm",
-    "rpe_num_buckets": "pos_emb",
-    "rpe_max_distance": "pos_emb",
-    "opt_pos_emb_offset": "pos_emb",
-    "param_sharing_style": "num_unique_layers",
-    "attn_softmax_clipping_zeta": "attn_softmax_clipping",
-    "attn_softmax_clipping_gamma": "attn_softmax_clipping",
-    "gmlp_attn_dim": "attention_config",
-    "mamba_selective_fp32_params": "attention_config",
-    "mamba_use_bias_in_conv": "attention_config",
-    "mamba_use_bias_in_linears": "attention_config",
-    "dim_att": "attention_config",
-    "head_size": "attention_config",
-    "ffn_dim": "attention_config",
-    "gegelu_limit": "activation",
-    "v_norm": "use_v_norm",
-    "v_norm_type": "use_v_norm",
-    "v_norm_across_tp": "use_v_norm",
-}
-
 # Args the shared converter reads for every architecture.
 CORE_ARGS = frozenset(
     {
@@ -202,79 +131,38 @@ CORE_ARGS = frozenset(
         "max_position_embeddings",
         "make_vocab_size_divisible_by",
         "no_weight_tying",
+        "output_layer_parallelism",  # validated by check_neox_config()
         "attention_config",  # checked by check_attention_types()
         "init_method_std",
         "head_dim",  # NeoXConfig.head_dim; converters reject it where the HF class can't hold it
     }
 )
 
-# NeoX model args from open PRs that the converters already handle. Until its
-# PR merges, an arg here isn't in neox_args.py, so this gives it its default
-# and its place in the guard: "core" (handled for every architecture, like
-# CORE_ARGS), "guarded" (converters must handle it or leave it at its default), or
-# "dependent" (only matters once `parent` leaves its default). Configs that
-# set these only run with the PR applied. Once a PR merges, its args' real
-# definitions take over, and a test asks for the entries to be removed.
+# These model options are implemented on companion NeoX branches. Keep their
+# defaults here until their definitions land in neox_args.py.
 PENDING_ARGS = {
-    "head_dim": {
-        "default": None,
-        "kind": "core",
-        "pr": "EleutherAI/gpt-neox#1436 (explicit attention head_dim)",
-    },
-    "embedding_multiplier": {
-        "default": 1.0,
-        "kind": "guarded",
-        "pr": "aflah02/gpt-neox:embedding_multiplier (token embedding multiplier)",
-    },
-    "embedding_multiplier_dtype_rounding": {
-        "default": False,
-        "kind": "dependent",
-        "parent": "embedding_multiplier",
-        "pr": "aflah02/gpt-neox:embedding_multiplier",
-    },
-    "attention_softmax_scale": {
-        "default": None,
-        "kind": "guarded",
-        "pr": "EleutherAI/gpt-neox#1535 (attention softmax scale)",
-    },
-    "output_logit_scale": {
-        "default": 1.0,
-        "kind": "guarded",
-        "pr": "EleutherAI/gpt-neox#1542 (output logit scale)",
-    },
+    "head_dim": None,  # EleutherAI/gpt-neox#1436
+    "embedding_multiplier": 1.0,  # aflah02/gpt-neox:embedding_multiplier
+    "embedding_multiplier_dtype_rounding": False,
+    "attention_softmax_scale": None,  # EleutherAI/gpt-neox#1535
+    "output_logit_scale": 1.0,  # EleutherAI/gpt-neox#1542
 }
-for _name, _info in PENDING_ARGS.items():
-    NEOX_DEFAULTS.setdefault(_name, _info["default"])
-    if _info["kind"] == "dependent":
-        DEPENDENT_ARGS.setdefault(_name, _info["parent"])
+for name, default in PENDING_ARGS.items():
+    NEOX_DEFAULTS.setdefault(name, default)
 
-# Args outside NeoXArgsModel that change the forward pass. Their own options
-# (mup_*, moe_*) only matter once these leave their defaults.
-EXTRA_GUARDED_ARGS = frozenset({"parameterization", "moe_num_experts"})
+# Model features declared alongside the training and MoE arguments.
+EXTRA_GUARDED_ARGS = {
+    "parameterization",
+    "completep_alpha",
+    "hidden_dropout",
+    "embedding_dropout",
+    *(key for key in REAL_NEOX_DEFAULTS if key.startswith("mup_")),
+    *(field.name for field in dataclasses.fields(_NEOX_ARGS.NeoXArgsMoE)),
+}
 
-PENDING_GUARDED_ARGS = frozenset(
-    name for name, info in PENDING_ARGS.items() if info["kind"] == "guarded"
+GUARDED_ARGS = (
+    (MODEL_ARGS | EXTRA_GUARDED_ARGS | PENDING_ARGS.keys()) - NO_MATH_ARGS - CORE_ARGS
 )
-
-GUARDED_ARGS: FrozenSet[str] = frozenset(
-    (MODEL_ARGS | EXTRA_GUARDED_ARGS | PENDING_GUARDED_ARGS)
-    - NO_MATH_ARGS
-    - set(DEPENDENT_ARGS)
-    - CORE_ARGS
-)
-
-# Values that equal an arg's default for a given config although they're
-# spelled differently, e.g. an attention_softmax_scale of 1 / sqrt(head_dim).
-# Guarded args that change nothing unless the condition holds. With
-# activation "gelu", bias_gelu_fusion swaps the exact GELU for NeoX's fused
-# kernel, which is the tanh approximation; other activations ignore it.
-ONLY_MATTERS_WHEN = {
-    "bias_gelu_fusion": lambda cfg: cfg.get("activation") == "gelu",
-}
-
-EQUIVALENT_DEFAULTS = {
-    "attention_softmax_scale": lambda cfg: cfg.head_dim**-0.5,
-}
 
 # Attention types that compute ordinary softmax attention.
 STANDARD_ATTENTION_TYPES = frozenset({"global", "flash"})
@@ -420,33 +308,6 @@ def _same(value: Any, default: Any) -> bool:
     return False
 
 
-def unhandled_args(cfg: NeoXConfig, handled: Iterable[str]) -> Dict[str, Any]:
-    """Guarded args that are set away from their defaults but not handled."""
-    handled = set(handled)
-    found = {}
-    for key in sorted(GUARDED_ARGS - handled):
-        if not cfg.is_set(key):
-            continue
-        if key in ONLY_MATTERS_WHEN and not ONLY_MATTERS_WHEN[key](cfg):
-            continue
-        value = cfg.get(key)
-        default = NEOX_DEFAULTS.get(key)
-        if key == "use_bias_in_attn_linear":
-            value, default = normalize_attention_bias(value), normalize_attention_bias(
-                default
-            )
-        if not _same(value, default):
-            equivalent = EQUIVALENT_DEFAULTS.get(key)
-            if (
-                equivalent
-                and value is not None
-                and math.isclose(float(value), equivalent(cfg), rel_tol=1e-12)
-            ):
-                continue
-            found[key] = value
-    return found
-
-
 def check_attention_types(cfg: NeoXConfig, allowed=STANDARD_ATTENTION_TYPES) -> None:
     unsupported = sorted(set(cfg.attention_types()) - set(allowed))
     if unsupported:
@@ -456,15 +317,26 @@ def check_attention_types(cfg: NeoXConfig, allowed=STANDARD_ATTENTION_TYPES) -> 
         )
 
 
+def unhandled_args(cfg: NeoXConfig, handled: Iterable[str]) -> Dict[str, Any]:
+    """Return unknown keys and explicitly supplied model fields the family cannot export."""
+    supplied = cfg.values.keys()
+    unknown = supplied - NEOX_DEFAULTS.keys()
+    unsupported = supplied & (GUARDED_ARGS - set(handled))
+    return {key: cfg.values[key] for key in sorted(unknown | unsupported)}
+
+
 def check_neox_config(cfg: NeoXConfig, handled_args, target: str) -> None:
     """Reject unsupported NeoX features before reading the weights."""
     unhandled = unhandled_args(cfg, handled_args)
     if unhandled:
-        listed = ", ".join(f"{key}={value!r}" for key, value in unhandled.items())
+        fields = ", ".join(unhandled)
         raise UnsupportedConfigError(
-            f"The {target} export doesn't support these NeoX settings: {listed}. "
-            "Leave them at their defaults or extend the family module in hf_conversion/archs/."
+            f"{target} does not support these explicit NeoX config fields: {fields}. "
+            "Remove them from the export config or select a family that supports them."
         )
+    if cfg.get("activation") != "gelu":
+        require(cfg, "bias_gelu_fusion", [False], target)
+    require(cfg, "output_layer_parallelism", ["column"], target)
     check_attention_types(cfg)
 
 

@@ -67,6 +67,10 @@ HANDLED_ARGS = frozenset(
     {
         "norm",
         "use_bias_in_norms",
+        "layernorm_epsilon",
+        "hidden_dropout",
+        "rope_fusion",
+        "rotary_save_freqs_buffer",
         "pos_emb",
         "rotary_pct",
         "rotary_emb_base",

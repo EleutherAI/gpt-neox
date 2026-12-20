@@ -45,11 +45,10 @@ HANDLED_ARGS = frozenset(
         "norm",
         "use_bias_in_norms",
         "pos_emb",
-        # no RoPE with learned positions, so these change nothing here
-        "rotary_pct",
-        "rotary_emb_base",
-        "rope_scaling",
-        "rotary_proportional",
+        "layernorm_epsilon",
+        "hidden_dropout",
+        "embedding_dropout",
+        "gpt_j_residual",
         "activation",
         "bias_gelu_fusion",  # picks the GELU variant
         "use_bias_in_attn_linear",
@@ -87,6 +86,7 @@ def validate_config(cfg: NeoXConfig) -> None:
     check_neox_config(cfg, HANDLED_ARGS, CAUSAL_LM)
     require(cfg, "norm", ["layernorm", "te_layernorm"], CAUSAL_LM)
     require(cfg, "pos_emb", ["learned"], CAUSAL_LM)
+    require(cfg, "gpt_j_residual", [False], CAUSAL_LM)
     require(cfg, "activation", PLAIN_ACTIVATIONS, CAUSAL_LM)
     if cfg.num_kv_heads not in (1, cfg.num_heads):
         raise UnsupportedConfigError(

@@ -367,6 +367,10 @@ def test_guard_accepts_a_plain_llama_config():
     "override",
     [
         {"use_qk_norm": True},
+        {"use_qk_norm": False},
+        {"qk_norm_type": "per_head"},
+        {"attention_softmax_scale": 8**-0.5},  # equal to the implicit scale
+        {"rotary_emb_bsae": 10000},  # unknown key
         {"parameterization": "mup"},
         {"gpt_j_residual": True},
         {"sliding_window_width": 128},  # Mistral can, Llama can't
@@ -393,10 +397,9 @@ def test_family_rejects_values_it_cannot_export(override):
         get_family("llama").validate_config(neox_llama_config(**override))
 
 
-def test_bias_gelu_fusion_matters_only_for_gelu():
-    # Ignored by gated activations...
-    get_family("llama").validate_config(neox_llama_config(bias_gelu_fusion=True))
-    # ...but with plain gelu it is the tanh approximation, not the exact GELU
+def test_bias_gelu_fusion_requires_a_supported_activation():
+    with pytest.raises(UnsupportedConfigError, match="bias_gelu_fusion"):
+        get_family("llama").validate_config(neox_llama_config(bias_gelu_fusion=True))
     neox = get_family("neox")
     args = dict(
         norm="layernorm",
@@ -412,9 +415,7 @@ def test_bias_gelu_fusion_matters_only_for_gelu():
     assert neox.to_hf_config(exact, 1024, head).hidden_act == "gelu"
     assert neox.to_hf_config(fused, 1024, head).hidden_act == "gelu_fast"
     with pytest.raises(UnsupportedConfigError, match="bias_gelu_fusion"):
-        get_family("olmo").validate_config(
-            neox_llama_config(activation="gelu", bias_gelu_fusion=True)
-        )
+        neox.validate_config(NeoXConfig({**fused.values, "activation": "relu"}))
 
 
 @pytest.mark.parametrize("hf_act", ["gelu_fast", "gelu_pytorch_tanh", "gelu_new"])
@@ -434,16 +435,52 @@ def test_new_model_args_are_guarded_until_classified(monkeypatch):
         config_module, "GUARDED_ARGS", config_module.GUARDED_ARGS | {"logit_scale"}
     )
     monkeypatch.setitem(config_module.NEOX_DEFAULTS, "logit_scale", 1.0)
-    get_family("llama").validate_config(neox_llama_config(logit_scale=1.0))
-    with pytest.raises(UnsupportedConfigError, match="logit_scale"):
-        get_family("llama").validate_config(neox_llama_config(logit_scale=0.0625))
+    get_family("llama").validate_config(neox_llama_config())
+    for explicit in (1.0, 0.0625):
+        with pytest.raises(UnsupportedConfigError, match="logit_scale"):
+            get_family("llama").validate_config(neox_llama_config(logit_scale=explicit))
+
+
+def test_bigcode_export_rejects_explicit_rope_fields_before_reading_weights(tmp_path):
+    from tools.ckpts.hf_conversion.cli import main
+
+    model = tmp_path / "model.yml"
+    model.write_text("num-layers: 2\nposition-unused: true\npos-emb: learned\n")
+    overrides = tmp_path / "overrides.yml"
+    overrides.write_text(
+        "rotary-pct: 1.0\nrotary-emb-base: 500000\nrope-scaling: null\n"
+        "rotary-proportional: false\n"
+    )
+    out = tmp_path / "hf"
+    with pytest.raises(UnsupportedConfigError, match="GPTBigCodeForCausalLM") as exc:
+        main(
+            [
+                "export",
+                "--architecture",
+                "gpt_bigcode",
+                "--config",
+                str(model),
+                str(overrides),
+                "--input_dir",
+                str(tmp_path / "missing-checkpoint"),
+                "--output_dir",
+                str(out),
+            ]
+        )
+    for field in (
+        "position_unused",
+        "rotary_pct",
+        "rotary_emb_base",
+        "rope_scaling",
+        "rotary_proportional",
+    ):
+        assert field in str(exc.value)
+    assert not out.exists()
 
 
 def test_every_listed_arg_is_a_real_neox_arg():
     listed = (
         config_module.NO_MATH_ARGS
-        | set(config_module.DEPENDENT_ARGS)
-        | set(config_module.DEPENDENT_ARGS.values())
         | config_module.CORE_ARGS
         | config_module.EXTRA_GUARDED_ARGS
     )

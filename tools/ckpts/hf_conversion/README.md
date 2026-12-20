@@ -169,7 +169,9 @@ See the implementation of [QKV packing and head selection](archs/_layout.py).
    fields that leave the forward pass unaffected in `HF_INERT_FIELDS`.
    Optional `HF_ALIASES` and `HF_LEGACY_DEFAULTS` handle aliases and exact
    legacy values respectively. [Llama](archs/llama.py) · [OLMo](archs/olmo.py)
-3. **Validate NeoX settings.** List the guarded settings in `HANDLED_ARGS`.
+3. **Validate NeoX settings.** List the model fields the family maps or
+   validates in `HANDLED_ARGS`. An explicitly supplied unsupported field
+   raises an error even when its value equals the NeoX default.
    In `validate_config(cfg)`, call `rotary.check_config` for a Llama-style
    decoder or `check_neox_config` for a custom layout. Then check any
    family-specific limits. Check unsupported HF values in `from_hf_config`.
@@ -259,8 +261,8 @@ removed from that list.
 
 Import writes a pending arg into the NeoX config only when it differs from
 NeoX's default, so configs that don't need it don't depend on the PR.
-Export refuses a pending arg set away from its default unless the class
-can represent it. A decoupled `head_dim`, for example, only exports to
+Export rejects explicit pending fields the target family does not support.
+A decoupled `head_dim`, for example, only exports to
 classes with a `head_dim` field (Llama, Mistral, Qwen3).
 
 Granite's `residual_multiplier` maps to `residual_branch_multiplier`, which
@@ -272,9 +274,9 @@ last bit.
 ### GELU: exact, or the tanh approximation
 
 NeoX's `activation: gelu` is the exact GELU, unless `bias_gelu_fusion` is
-on: the fused kernel computes the tanh approximation. So the guard treats
-`bias_gelu_fusion` as changing the model whenever `activation` is `gelu`
-(other activations ignore it). The plain-MLP classes export it as HF's tanh
+on, in which case the fused kernel computes the tanh approximation.
+The gated-MLP families require `bias_gelu_fusion: false`. The plain-MLP
+classes export fused GELU as HF's tanh
 GELU, `gelu_fast` for GPT-NeoX (identical to NeoX's kernel) and
 `gelu_pytorch_tanh` for GPT-BigCode (as Granite Code 34B uses). Import maps
 `gelu_fast`, `gelu_new` and `gelu_pytorch_tanh` to `gelu` with
@@ -290,12 +292,17 @@ A converter that drops a setting it doesn't understand produces a model that
 loads fine but computes something else. The old Llama export dropped MLP
 biases, for example. These converters check both sides instead.
 
-**NeoX side (`config.py`).** Every field of `NeoXArgsModel` is assumed to
-change the forward pass, unless `config.py` lists it as not affecting the
-math, as depending on another arg, or as handled by the core for every
-architecture. Any remaining arg must be in the module's `HANDLED_ARGS` or be
-at its default. So **a new NeoX model arg blocks every export as soon as
-it's added**, until a family module handles it or `config.py` classifies it.
+**NeoX export.** Validation checks the keys supplied across all `--config`
+files before opening the checkpoint. It reports unknown top-level keys and
+model fields the selected family cannot export. The message names the
+target and lists the offending fields. Remove those keys from the export
+config or choose a family that supports them.
+
+For example, GPTBigCode uses learned positions. An explicit `rotary_pct: 1.0`,
+`rotary_emb_base: 10000`, `rope_scaling: null`, or `rotary_proportional: false`
+raises `UnsupportedConfigError`. Omitted fields inherit their NeoX defaults
+without triggering this check. Known training, launcher and shared
+implementation options can appear alongside the model settings.
 
 **HF side (`hf_fields.py`).** Import checks the raw `config.json`. It doesn't
 check the config object, because HF constructors can overwrite fields:

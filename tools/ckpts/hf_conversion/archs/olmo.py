@@ -27,7 +27,7 @@ HF_CONFIG = OlmoConfig
 CAUSAL_LM = "OlmoForCausalLM"
 SEQ_CLS = None
 
-HANDLED_ARGS = rotary.HANDLED_ARGS | {"rope_scaling"}
+HANDLED_ARGS = rotary.HANDLED_ARGS | {"layernorm_epsilon", "rope_scaling"}
 HF_MAPPED_FIELDS = rotary.HF_MAPPED_FIELDS | {
     "rope_scaling",
     "attention_bias",

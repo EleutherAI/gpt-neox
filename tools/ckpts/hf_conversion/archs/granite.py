@@ -26,6 +26,8 @@ CAUSAL_LM = "GraniteForCausalLM"
 SEQ_CLS = None
 
 HANDLED_ARGS = rotary.HANDLED_ARGS | {
+    "rms_norm_epsilon",
+    "embedding_multiplier_dtype_rounding",
     "rope_scaling",
     "embedding_multiplier",
     "attention_softmax_scale",

@@ -25,7 +25,7 @@ HF_CONFIG = LlamaConfig
 CAUSAL_LM = "LlamaForCausalLM"
 SEQ_CLS = "LlamaForSequenceClassification"
 
-HANDLED_ARGS = rotary.HANDLED_ARGS | {"rope_scaling"}
+HANDLED_ARGS = rotary.HANDLED_ARGS | {"rms_norm_epsilon", "rope_scaling"}
 HF_MAPPED_FIELDS = rotary.HF_MAPPED_FIELDS | {
     "head_dim",
     "rms_norm_eps",

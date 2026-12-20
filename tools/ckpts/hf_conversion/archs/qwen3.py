@@ -25,7 +25,14 @@ HF_CONFIG = Qwen3Config
 CAUSAL_LM = "Qwen3ForCausalLM"
 SEQ_CLS = "Qwen3ForSequenceClassification"
 
-HANDLED_ARGS = rotary.HANDLED_ARGS | {"rope_scaling", "use_qk_norm"}
+HANDLED_ARGS = rotary.HANDLED_ARGS | {
+    "rms_norm_epsilon",
+    "qk_norm",
+    "qk_norm_type",
+    "qk_norm_separate",
+    "rope_scaling",
+    "use_qk_norm",
+}
 HF_MAPPED_FIELDS = rotary.HF_MAPPED_FIELDS | {
     "head_dim",
     "rms_norm_eps",

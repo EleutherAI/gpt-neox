@@ -25,7 +25,7 @@ HF_CONFIG = MistralConfig
 CAUSAL_LM = "MistralForCausalLM"
 SEQ_CLS = "MistralForSequenceClassification"
 
-HANDLED_ARGS = rotary.HANDLED_ARGS | {"sliding_window_width"}
+HANDLED_ARGS = rotary.HANDLED_ARGS | {"rms_norm_epsilon", "sliding_window_width"}
 HF_MAPPED_FIELDS = rotary.HF_MAPPED_FIELDS | {
     "head_dim",
     "rms_norm_eps",

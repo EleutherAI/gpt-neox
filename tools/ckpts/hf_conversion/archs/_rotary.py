@@ -31,6 +31,11 @@ HANDLED_ARGS = frozenset(
         "pos_emb",
         "rotary_pct",
         "rotary_emb_base",
+        "rotary_save_freqs_buffer",
+        "rope_fusion",
+        "gpt_j_residual",
+        "bias_gelu_fusion",
+        "hidden_dropout",
         "activation",
         "use_bias_in_attn_linear",
         "use_bias_in_mlp",
@@ -51,6 +56,10 @@ def check_config(
     require(cfg, "norm", norms, target)
     require(cfg, "pos_emb", ["rotary"], target)
     require(cfg, "rotary_pct", [1.0], target)
+    require(cfg, "gpt_j_residual", [False], target)
+    require(cfg, "hidden_dropout", [0.0], target)
+    if cfg.is_set("use_bias_in_norms"):
+        require(cfg, "use_bias_in_norms", [False], target)
     require(cfg, "activation", GATED_ACTIVATIONS, target)
     linear1_out, linear2_in = cfg.mlp_sizes(gated=True)
     if linear1_out != 2 * linear2_in:
