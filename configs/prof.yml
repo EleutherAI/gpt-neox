@@ -1,4 +1,4 @@
-# Combined timing and allocator capture. See PROFILING.md for launch commands.
+# Combined timing and allocator capture. See PROFILING.md for settings and output paths.
 profile: true
 profile_step_start: 10
 profile_step_stop: 12

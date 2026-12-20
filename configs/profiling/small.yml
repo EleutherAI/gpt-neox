@@ -1,4 +1,4 @@
-# Six training iterations on one GPU. Prepare the bundled text as in PROFILING.md.
+# Six training iterations on one GPU. Prepare the bundled text as in tutorials/PROFILING_TUTORIAL.md.
 num_gpus: 1
 global_num_gpus: 1
 pipe_parallel_size: 0

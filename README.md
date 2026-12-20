@@ -649,7 +649,9 @@ If you need to supply a hostfile for use with the MPI-based DeepSpeed launcher, 
 
 # Profiling
 
-Use the [profiling guide](PROFILING.md) to capture a short training window with PyTorch or NVIDIA Nsight Systems, inspect GPU idle time and communication, or track CUDA allocations. It includes a runnable one-GPU example and instructions for profiling your own config.
+For an existing training run, look up the settings for timing traces and memory snapshots, how the capture window is numbered, and where each rank writes its files. [Profiling reference](PROFILING.md)
+
+For hands-on practice, capture two iterations on one GPU and follow a backward pass in Perfetto. To skip training, download the saved H100 trace and start at step 3. [Profiling tutorial](tutorials/PROFILING_TUTORIAL.md) · [Download the example trace](https://raw.githubusercontent.com/aflah02/ProfilingTesting-NeoX/e891f0be36c37ac15582e0940c58c850b862d7aa/torch/rank0.1797753071056249226.pt.trace.json) · [Jump to step 3](tutorials/PROFILING_TUTORIAL.md#3-follow-a-backward-pass-from-the-cpu-to-the-gpu)
 
 # Adoption and Publications
 

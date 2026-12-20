@@ -240,7 +240,7 @@ Logging Arguments
     Default = False
 
     Capture a PyTorch timing trace per rank in tensorboard_dir (default: tensorboard/).
-    Under nsys profile, signal the CUDA capture range for Nsight Systems. See the [profiling guide](../PROFILING.md).
+    Under nsys profile, signal the CUDA capture range for Nsight Systems. See the [profiling reference](../PROFILING.md).
 
 - **profile_step_start**: int
 
