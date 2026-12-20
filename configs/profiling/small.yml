@@ -1,0 +1,26 @@
+# Six training iterations on one GPU. Prepare the bundled text as in PROFILING.md.
+num_gpus: 1
+global_num_gpus: 1
+pipe_parallel_size: 0
+num_layers: 2
+hidden_size: 128
+num_attention_heads: 4
+seq_length: 128
+max_position_embeddings: 128
+pos_emb: rotary
+precision: fp32
+optimizer:
+  type: sgd
+  params:
+    lr: 0.01
+train_micro_batch_size_per_gpu: 2
+gradient_accumulation_steps: 2
+train_iters: 6
+eval_iters: 0
+log_interval: 1
+use_wandb: false
+tokenizer_type: CharLevelTokenizer
+data_path: logs/profiling/data/sample_text_document
+data_impl: mmap
+split: "100,0,0"
+num_workers: 0
