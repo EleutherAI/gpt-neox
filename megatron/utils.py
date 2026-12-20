@@ -422,7 +422,9 @@ def get_total_params(model):
     return total_n_parameters
 
 
-def setup_for_inference_or_eval(use_cache=True, overwrite_values=None, input_args=None):
+def setup_for_inference_or_eval(
+    use_cache=True, overwrite_values=None, input_args=None, *, config_files=None
+):
     """
     Initializes the model for evaluation or inference (doesn't load optimizer states, etc.) from command line args.
 
@@ -430,6 +432,7 @@ def setup_for_inference_or_eval(use_cache=True, overwrite_values=None, input_arg
         Whether to use key value caching in inference.
     overwrite_values: dict
         Optional Values to overwrite in the model config.
+    config_files: sequence of YAML paths for callers running under torchrun.
     """
 
     from megatron.neox_arguments import NeoXArgs
@@ -445,9 +448,12 @@ def setup_for_inference_or_eval(use_cache=True, overwrite_values=None, input_arg
     }
     if overwrite_values:
         _overwrite_values.update(overwrite_values)
-    neox_args = NeoXArgs.consume_neox_args(
-        overwrite_values=_overwrite_values, input_args=input_args
-    )
+    if config_files is None:
+        neox_args = NeoXArgs.consume_neox_args(
+            overwrite_values=_overwrite_values, input_args=input_args
+        )
+    else:
+        neox_args = NeoXArgs.from_ymls(config_files, overwrite_values=_overwrite_values)
     neox_args.configure_distributed_args()
     neox_args.build_tokenizer()
 

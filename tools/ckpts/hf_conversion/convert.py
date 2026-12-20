@@ -389,3 +389,5 @@ def _save_tokenizer(
     if os.path.exists(tok_json):
         neox_args["tokenizer_type"] = "HFTokenizer"
         neox_args["vocab_file"] = os.path.abspath(tok_json)
+        if tokenizer.eos_token is not None:
+            neox_args["tokenizer_eod_token"] = tokenizer.eos_token
