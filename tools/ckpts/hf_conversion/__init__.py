@@ -17,6 +17,7 @@
 See README.md in this folder for the design and how to add an architecture.
 """
 
+from .archs import FAMILIES, get_family
 from .config import NeoXConfig, UnsupportedConfigError
 from .convert import (
     UnmappedWeightsError,
@@ -25,19 +26,17 @@ from .convert import (
     import_from_hf,
     neox_to_hf_state_dict,
 )
-from .spec import ArchSpec, Head, available_specs, get_spec, register
+from .weights import Head
 
 __all__ = [
-    "ArchSpec",
+    "FAMILIES",
     "Head",
     "NeoXConfig",
     "UnmappedWeightsError",
     "UnsupportedConfigError",
-    "available_specs",
     "export_to_hf",
-    "get_spec",
+    "get_family",
     "hf_to_neox_modules",
     "import_from_hf",
     "neox_to_hf_state_dict",
-    "register",
 ]

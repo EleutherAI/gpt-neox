@@ -12,16 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NeoX <-> HF conversion for any registered architecture spec.
-
-Both directions check that every parameter is accounted for: export fails if
-the NeoX checkpoint holds a weight the spec doesn't map, or if the HF class
-expects one the spec didn't fill; import fails if the HF model has a weight
-the spec doesn't map.
-"""
+"""Convert configs and weights between NeoX checkpoints and Hugging Face models."""
 
 import math
 import os
+from types import ModuleType
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
@@ -29,8 +24,10 @@ import transformers
 import yaml
 
 from . import checkpoint as ckpt
+from .archs import family_for_hf_config, get_family, hf_class_name
 from .config import NeoXConfig, UnsupportedConfigError, to_neox_types
-from .spec import ArchSpec, Head, ParamMap, Shard, get_spec, spec_for_hf_config
+from .hf_fields import check_hf_config
+from .weights import Head, ParamMap, Shard
 
 DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
@@ -60,12 +57,12 @@ def checkpoint_dtype(cfg: NeoXConfig) -> torch.dtype:
 def neox_to_hf_state_dict(
     checkpoint_dir: str,
     cfg: NeoXConfig,
-    spec: ArchSpec,
+    family: ModuleType,
     head: Optional[Head] = None,
 ) -> Tuple[Any, Dict[str, torch.Tensor]]:
     """Convert a NeoX checkpoint to an HF config and state dict (no files written)."""
     head = head or head_for(cfg)
-    spec.check(cfg)
+    family.validate_config(cfg)
     if head == Head.SEQ_CLS and not cfg.get("no_weight_tying"):
         raise UnsupportedConfigError("Reward models need no_weight_tying: true.")
 
@@ -78,7 +75,7 @@ def neox_to_hf_state_dict(
         )
 
     num_layers = cfg.num_layers
-    pmap = spec.param_map(cfg, head)
+    pmap = family.weight_map(cfg, head)
     norm = cfg.get("norm")
     parallel_residual = bool(cfg.get("gpt_j_residual"))
     hf_state: Dict[str, torch.Tensor] = {}
@@ -105,7 +102,7 @@ def neox_to_hf_state_dict(
         )
         if leftover:
             raise UnmappedWeightsError(
-                f"NeoX module {idx} holds weights the {spec.name} export doesn't map: "
+                f"NeoX module {idx} holds weights the {family.HF_CONFIG.model_type} export doesn't map: "
                 f"{leftover}. The config probably enables a feature the HF class can't hold."
             )
 
@@ -119,14 +116,14 @@ def neox_to_hf_state_dict(
         convert_module(ckpt.head_module(num_layers), pmap.head)
 
     vocab_size = hf_state[pmap.embedding[0].hf[0]].shape[0]
-    hf_config = spec.to_hf_config(cfg, vocab_size, head)
-    hf_config.architectures = [spec.hf_class_name(head)]
-    _check_against_hf_class(hf_config, hf_state, spec, head)
+    hf_config = family.to_hf_config(cfg, vocab_size, head)
+    hf_config.architectures = [hf_class_name(family, head)]
+    _check_against_hf_class(hf_config, hf_state, family, head)
     return hf_config, hf_state
 
 
-def _build_meta_model(hf_config, spec: ArchSpec, head: Head):
-    model_class = getattr(transformers, spec.hf_class_name(head))
+def _build_meta_model(hf_config, family: ModuleType, head: Head):
+    model_class = getattr(transformers, hf_class_name(family, head))
     with torch.device("meta"):
         return model_class(hf_config)
 
@@ -137,9 +134,11 @@ def _tied_keys(model) -> set:
     return set(getattr(model, "_tied_weights_keys", None) or [])
 
 
-def _check_against_hf_class(hf_config, hf_state, spec: ArchSpec, head: Head) -> None:
+def _check_against_hf_class(
+    hf_config, hf_state, family: ModuleType, head: Head
+) -> None:
     """Every parameter the HF class has is filled, with the right shape, and nothing else."""
-    model = _build_meta_model(hf_config, spec, head)
+    model = _build_meta_model(hf_config, family, head)
     expected = {k: tuple(v.shape) for k, v in model.state_dict().items()}
     for key in _tied_keys(model):
         expected.pop(key, None)
@@ -149,7 +148,7 @@ def _check_against_hf_class(hf_config, hf_state, spec: ArchSpec, head: Head) -> 
     wrong = sorted(k for k in set(got) & set(expected) if got[k] != expected[k])
     if missing or extra or wrong:
         raise UnmappedWeightsError(
-            f"The converted weights don't fit {spec.hf_class_name(head)}: "
+            f"The converted weights don't fit {hf_class_name(family, head)}: "
             f"missing={missing} extra={extra} "
             f"wrong_shape={[(k, got[k], expected[k]) for k in wrong]}"
         )
@@ -160,12 +159,12 @@ def save_hf(
     hf_state: Dict[str, torch.Tensor],
     out_dir: str,
     dtype: torch.dtype,
-    spec: ArchSpec,
+    family: ModuleType,
     head: Head,
 ) -> None:
     """Write config.json and safetensors weights without materialising the model."""
     # save_pretrained records the dtype of the model's own (meta) parameters
-    model = _build_meta_model(hf_config, spec, head).to(dtype)
+    model = _build_meta_model(hf_config, family, head).to(dtype)
     state = {k: v.to(dtype).contiguous() for k, v in hf_state.items()}
     model.save_pretrained(out_dir, state_dict=state, safe_serialization=True)
 
@@ -178,10 +177,10 @@ def export_to_hf(
     dtype: Optional[torch.dtype] = None,
 ) -> Any:
     """Convert a NeoX checkpoint into an HF model directory. Returns the HF config."""
-    spec = get_spec(architecture)
+    family = get_family(architecture)
     head = head_for(cfg)
-    hf_config, hf_state = neox_to_hf_state_dict(checkpoint_dir, cfg, spec, head)
-    save_hf(hf_config, hf_state, out_dir, dtype or checkpoint_dtype(cfg), spec, head)
+    hf_config, hf_state = neox_to_hf_state_dict(checkpoint_dir, cfg, family, head)
+    save_hf(hf_config, hf_state, out_dir, dtype or checkpoint_dtype(cfg), family, head)
     return hf_config
 
 
@@ -224,7 +223,7 @@ def check_tp_size(cfg: NeoXConfig, tp: int) -> None:
 def hf_to_neox_modules(
     hf_config,
     hf_state: Dict[str, torch.Tensor],
-    spec: ArchSpec,
+    family: ModuleType,
     tp: int = 1,
     head: Head = Head.CAUSAL_LM,
     raw_config: Optional[Dict[str, Any]] = None,
@@ -235,22 +234,24 @@ def hf_to_neox_modules(
     raw_config is config.json as a dict; pass it when you have it, since the
     config object may already have overwritten fields (see hf_fields.py).
     """
-    spec.check_hf_config(
-        raw_config if raw_config is not None else hf_config.to_dict(), ignore_hf_fields
+    check_hf_config(
+        family,
+        raw_config if raw_config is not None else hf_config.to_dict(),
+        ignore_hf_fields,
     )
     if head == Head.SEQ_CLS and hf_config.num_labels != 1:
         raise UnsupportedConfigError(
             f"num_labels={hf_config.num_labels}: NeoX's reward head has one output."
         )
-    neox_args = spec.from_hf_config(hf_config)
+    neox_args = family.from_hf_config(hf_config)
     if head == Head.SEQ_CLS:
         # NeoX's reward head replaces the output layer, so it can't be tied
         neox_args.update(train_impl="rm", no_weight_tying=True)
     cfg = NeoXConfig(neox_args)
-    spec.check(cfg)  # the generated config must itself be exportable
+    family.validate_config(cfg)  # the generated config must itself be exportable
     check_tp_size(cfg, tp)
 
-    pmap = spec.param_map(cfg, head)
+    pmap = family.weight_map(cfg, head)
     embed_key = pmap.embedding[0].hf[0]
     embed_rows = hf_state[embed_key].shape[0]
     if hf_config.vocab_size != embed_rows:
@@ -294,11 +295,11 @@ def hf_to_neox_modules(
 
     tied = set()
     if hf_config.tie_word_embeddings:
-        tied = _tied_keys(_build_meta_model(hf_config, spec, head))
+        tied = _tied_keys(_build_meta_model(hf_config, family, head))
     leftover = sorted(set(hf_state) - used - tied)
     if leftover:
         raise UnmappedWeightsError(
-            f"The HF model has weights the {spec.name} import doesn't map: {leftover}"
+            f"The HF model has weights the {family.HF_CONFIG.model_type} import doesn't map: {leftover}"
         )
     return to_neox_types(neox_args), modules
 
@@ -335,18 +336,20 @@ def import_from_hf(
     """
     raw_config = transformers.PretrainedConfig.get_config_dict(model_name_or_path)[0]
     hf_config = transformers.AutoConfig.from_pretrained(model_name_or_path)
-    spec = get_spec(architecture) if architecture else spec_for_hf_config(hf_config)
-    spec.check_hf_config(raw_config, ignore_hf_fields)  # before loading any weights
+    family = (
+        get_family(architecture) if architecture else family_for_hf_config(hf_config)
+    )
+    check_hf_config(family, raw_config, ignore_hf_fields)  # before loading any weights
     head = (
         Head.SEQ_CLS
-        if spec.seq_cls_class and spec.seq_cls_class in (hf_config.architectures or [])
+        if family.SEQ_CLS and family.SEQ_CLS in (hf_config.architectures or [])
         else Head.CAUSAL_LM
     )
-    model_class = getattr(transformers, spec.hf_class_name(head))
+    model_class = getattr(transformers, hf_class_name(family, head))
     model = model_class.from_pretrained(model_name_or_path, torch_dtype=dtype or "auto")
     hf_state = model.state_dict()
     neox_args, modules = hf_to_neox_modules(
-        model.config, hf_state, spec, tp, head, raw_config, ignore_hf_fields
+        model.config, hf_state, family, tp, head, raw_config, ignore_hf_fields
     )
     del model, hf_state
 

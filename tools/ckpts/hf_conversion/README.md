@@ -1,18 +1,19 @@
 # NeoX ⇄ Hugging Face conversion
 
-Each model family has one spec for import and export. Six families share the
-Llama-style decoder layout. For a walkthrough, see [how a spec works](#how-a-spec-works)
+Each model family has one Python module for import and export. Six families share the
+Llama-style decoder layout. For a walkthrough, see [the Mistral walkthrough](#mistral-from-import-to-export)
 and [adding an architecture](#adding-an-architecture).
 
 ```
 hf_conversion/
   config.py       NeoX config reader, and the NeoX-side guard
   hf_fields.py    the HF-side guard: every config.json field accounted for
-  spec.py         Param / Shard / codecs, the ArchSpec interface, the registry
+  weights.py      parameter mappings, sharding rules and tensor codecs
   checkpoint.py   NeoX checkpoint read/write (sequential and pipeline layouts), TP merge/split
-  convert.py      export (NeoX -> HF) and import (HF -> NeoX) for any spec
+  convert.py      export (NeoX -> HF) and import (HF -> NeoX) for any family
   cli.py          command line (also: tools/ckpts/hf_convert.py)
-  archs/          one spec per model family, including any supported reward head
+  archs/          one module per model family, including any supported reward head
+    __init__.py    FAMILIES maps CLI names to modules and provides HF model-class lookup
     llama.py       LlamaForCausalLM
     mistral.py     MistralForCausalLM
     qwen2.py       Qwen2ForCausalLM
@@ -44,7 +45,7 @@ python tools/ckpts/hf_convert.py import --model meta-llama/Llama-3.2-1B \
 python tools/ckpts/hf_convert.py list
 ```
 
-Import picks the spec from `config.json`'s `architectures`. The checkpoint it
+Import picks the family module from `config.json`'s `architectures`. The checkpoint it
 writes holds weights only, so the generated config sets `finetune: true`.
 `make_vocab_size_divisible_by` is chosen so NeoX's padded vocab is exactly
 the HF embedding size.
@@ -106,26 +107,37 @@ inherits `HF_HOME` from the environment.
 The output holds one `.pt` file per sample per backend and topology.
 Converted checkpoints use temporary storage under `TMPDIR` for the sweep.
 
-## How a spec works
+## How a family module works
 
-A spec translates the config in both directions and supplies one weight map for
-both import and export. The converter handles file I/O, tensor parallelism and
-pipeline layouts. The family file describes the model as if it lived on one rank.
+The converter asks the module for a config and a weight map. On import it
+calls `from_hf_config`, on export it calls `to_hf_config`, and in either
+direction it calls `weight_map`. The module's `validate_config` checks that
+the NeoX settings fit the architecture. The converter handles checkpoint
+files and tensor-parallel ranks. In Python, `get_family(name)` returns the module
+for a CLI or HF model-class name, and `sorted(FAMILIES)` lists the CLI names.
 
 ### Mistral from import to export
 
-Follow an HF checkpoint with `sliding_window=8` through the three methods
-Mistral implements. [Mistral spec](archs/mistral.py)
+HF's window includes the current token. NeoX's window counts the earlier
+tokens, so an HF window of 8 becomes a NeoX width of 7. Both translations
+live in [mistral.py](archs/mistral.py).
 
-| Method | What happens |
-|---|---|
-| `from_hf_config` (import) | HF counts the current token in its window. NeoX counts how many earlier tokens it can attend to, so it gets `sliding_window_width=7`. The spec also selects RMSNorm and disables projection biases. |
-| `validate` | The shared checks require full-head RoPE and a gated MLP. Mistral also requires bias-free attention and MLP projections. A NeoX checkpoint with a QKV bias fails here. |
-| `to_hf_config` (export) | The spec gives the window its HF width of 8 again. An unset window stays unset in both directions. The shared decoder fills in the layer count, attention dimensions and gated MLP width. |
+```python
+from transformers import MistralConfig
+from tools.ckpts.hf_conversion import Head, NeoXConfig, get_family
 
-Mistral inherits its weight map from the shared decoder. For layer zero,
-prefix the HF keys below with `model.layers.0.`. The same rows apply to
-every transformer layer. [Shared weight map](archs/_rotary.py)
+mistral = get_family("mistral")
+source = MistralConfig(sliding_window=8)
+cfg = NeoXConfig(mistral.from_hf_config(source))
+assert cfg.get("sliding_window_width") == 7
+mistral.validate_config(cfg)
+restored = mistral.to_hf_config(cfg, source.vocab_size, Head.CAUSAL_LM)
+assert restored.sliding_window == 8
+```
+
+Mistral sets `weight_map = rotary.llama_weights` because its HF projections
+use the Llama layout. For layer zero, prefix the HF keys below with
+`model.layers.0.`. The same rows apply to each layer. [Shared weight map](archs/_rotary.py)
 
 | NeoX key | HF key or keys | How to read the mapping |
 |---|---|---|
@@ -143,38 +155,35 @@ See the implementation of [QKV packing and head selection](archs/_layout.py).
 
 ## Adding an architecture
 
-1. **Choose a starting point.** For a decoder with full-head RoPE, separate HF
-   Q/K/V projections and a gated MLP, start from the Mistral or Llama spec and
-   inherit `RotaryDecoderSpec`. For a different layout, inherit `ArchSpec` and
-   implement its `param_map` directly. GPTBigCode shows learned position
-   embeddings, fused QKV and a plain MLP. [Llama](archs/llama.py) · [GPTBigCode](archs/gpt_bigcode.py)
-2. **Register the family.** Create `archs/<family>.py`, decorate the class
-   with `@register` and import the module in `archs/__init__.py`.
-   Set `name` for CLI exports, `hf_model_type` for checking the raw config,
-   `hf_config_class` for building it and `causal_lm_class` for HF import
-   lookup. Set `seq_cls_class` if the HF family supports a scalar reward head.
-   [Registered architecture modules](archs/__init__.py)
-3. **Map the settings in both directions.** Write `from_hf_config` for import
-   and `to_hf_config` for export. On the shared decoder, extend
-   `super().from_hf_config(hf_config)` and pass the family-specific HF fields
-   to `self.decoder_config(cfg, vocab_size, head, ...)`. List the additional
-   fields in `hf_mapped_fields`. Put fields that leave weights and outputs
-   unaffected in `hf_inert_fields`, with a reason. Use `hf_aliases` when HF
-   derives one field from another. For a legacy field outside the installed HF
-   schema, `hf_legacy_defaults` can accept a specific value and JSON type.
-4. **Guard unsupported settings.** Extend `handled_args` for the guarded
-   NeoX settings you support. Call `super().validate(cfg)` when extending
-   shared validation, then check the family's constraints. On import, reject
-   unsupported HF values in `from_hf_config`. For example, Qwen2 rejects
-   per-layer sliding windows and overrides `attention_bias_params` because
-   its HF Q/K/V projections always have biases. [Qwen2](archs/qwen2.py)
-5. **Account for every tensor.** If the inherited map fits, reuse it. For a
-   custom map, return a `ParamMap` with `embedding`, `layer`, `final_norm` and
-   `head` groups. Put the vocabulary embedding first. Layer keys are relative
-   to `hf_layer_prefix`, with `{i}` standing for the layer index. Use `column`
+1. **Create `archs/<family>.py`.** Define `HF_CONFIG` as the Transformers
+   config class, `CAUSAL_LM` as its model class name, and `SEQ_CLS` as the
+   sequence-classification class name or `None`. Import the module in
+   `archs/__init__.py` and add one `"cli_name": module` entry to `FAMILIES`.
+   That entry enables CLI export and lookup by either supported HF head.
+   [Family lookup](archs/__init__.py)
+2. **Translate config fields in both directions.** Implement
+   `from_hf_config(hf_config)` and `to_hf_config(cfg, vocab_size, head)`.
+   For a Llama-style decoder, `rotary.neox_args` and `rotary.hf_args` supply
+   the common fields. Write family-specific choices beside those calls.
+   List the HF fields you translate in `HF_MAPPED_FIELDS` and explain any
+   fields that leave the forward pass unaffected in `HF_INERT_FIELDS`.
+   Optional `HF_ALIASES` and `HF_LEGACY_DEFAULTS` handle aliases and exact
+   legacy values respectively. [Llama](archs/llama.py) · [OLMo](archs/olmo.py)
+3. **Validate NeoX settings.** List the guarded settings in `HANDLED_ARGS`.
+   In `validate_config(cfg)`, call `rotary.check_config` for a Llama-style
+   decoder or `check_neox_config` for a custom layout. Then check any
+   family-specific limits. Check unsupported HF values in `from_hf_config`.
+   [Mistral](archs/mistral.py) · [GPTBigCode](archs/gpt_bigcode.py)
+4. **Set the weight map.** Use `weight_map = rotary.llama_weights` when the
+   layout fits. Qwen2 supplies its own attention biases to that same function.
+   For a different layout, write `weight_map(cfg, head)` and return a
+   `ParamMap` with `embedding`, `layer`, `final_norm` and `head` groups.
+   Put the vocabulary embedding first. Layer keys are relative to
+   `hf_layer_prefix`, where `{i}` stands for the layer index. Use `column`
    for a split on dimension 0, `row` for dimension 1, `replicated` for a full
-   copy on each rank and `row_bias` for a row-parallel bias. [Parameter definitions](spec.py)
-6. **Exercise the new family.** Add a tiny HF config to `MODELS` and a
+   copy per rank and `row_bias` for a row-parallel bias.
+   [Qwen2](archs/qwen2.py) · [Weight definitions](weights.py)
+5. **Exercise the new family.** Add a tiny HF config to `MODELS` and a
    non-default config to `RAW_SAMPLES`. Choose a KV head count divisible by
    two to exercise TP 2. Add any unsupported HF example to `BAD_HF_VALUES`.
    If the family has a directory under `configs/`, add it to `CONFIG_FAMILIES`.
@@ -193,7 +202,7 @@ versus NeoX inference check, use the [generation verifier](#comparing-generation
 ## Which configs export to which class
 
 `test_every_config_family_has_a_converter_decision` makes every folder in
-`configs/` either map to a spec or say why it has none, so a new config
+`configs/` either map to a converter or say why it has none, so a new config
 family fails CI until that's decided. An entry is a folder, or a single
 file when a folder's configs map to different classes (`granite_code`).
 
@@ -218,7 +227,7 @@ with attention layers only and no experts, that class computes exactly what
 `GraniteForCausalLM` does, so these export to `GraniteForCausalLM` and load
 with the pinned transformers.
 
-### No spec yet
+### Families awaiting a converter
 
 - **crystalcoder, pharia_1**: their HF checkpoints use remote code
   (`CrystalCoderLMHeadModel`, `PhariaForCausalLM`), not a transformers class.
@@ -284,9 +293,9 @@ biases, for example. These converters check both sides instead.
 **NeoX side (`config.py`).** Every field of `NeoXArgsModel` is assumed to
 change the forward pass, unless `config.py` lists it as not affecting the
 math, as depending on another arg, or as handled by the core for every
-architecture. Any remaining arg must be in the spec's `handled_args` or be
+architecture. Any remaining arg must be in the module's `HANDLED_ARGS` or be
 at its default. So **a new NeoX model arg blocks every export as soon as
-it's added**, until a spec handles it or `config.py` classifies it.
+it's added**, until a family module handles it or `config.py` classifies it.
 
 **HF side (`hf_fields.py`).** Import checks the raw `config.json`. It doesn't
 check the config object, because HF constructors can overwrite fields:
@@ -294,7 +303,7 @@ check the config object, because HF constructors can overwrite fields:
 `config.json`:
 - sets a field the installed HF config class doesn't define, for instance
   one written by a newer transformers (per-layer `layer_types` sliding
-  windows) or a conversion tool (SmolLM2's `rope_interleaved`). A spec can
+  windows) or a conversion tool (SmolLM2's `rope_interleaved`). A family can
   accept an exact legacy default, such as OLMo's integer `pretraining_tp=1`. After
   checking such a field doesn't change the model, accept it with
   `--ignore-hf-fields NAME ...`;
@@ -306,9 +315,9 @@ check the config object, because HF constructors can overwrite fields:
 - has a `vocab_size` that doesn't match its embedding, or more than one
   label on a reward head.
 
-**Weights.** Export fails if the checkpoint holds a weight the spec doesn't
-map, or if the HF class expects one the spec didn't fill. Import fails if
-the HF model has a weight the spec doesn't map.
+**Weights.** Export fails if the checkpoint holds a weight the module doesn't
+map, or if the HF class expects one the module didn't fill. Import fails if
+the HF model has a weight the module doesn't map.
 
 ## Status and plan
 

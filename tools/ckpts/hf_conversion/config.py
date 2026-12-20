@@ -18,13 +18,13 @@ The guard works by elimination. Every field of ``NeoXArgsModel`` is assumed to
 change the model's forward pass, unless this file lists it as one that doesn't
 (``NO_MATH_ARGS``), as one that only matters once another arg turns a feature
 on (``DEPENDENT_ARGS``), or as one the shared converter handles for every
-architecture (``CORE_ARGS``). An architecture spec must list each remaining arg
-it reads in ``handled_args``. Any arg that is neither handled nor at its NeoX
+architecture (``CORE_ARGS``). A family module must list each remaining arg
+it reads in ``HANDLED_ARGS``. Any arg that is neither handled nor at its NeoX
 default stops the conversion.
 
 So a new model arg added to ``NeoXArgsModel`` is guarded the day it lands:
 every exporter refuses checkpoints that use it until someone either teaches a
-spec to handle it or classifies it here.
+family module to handle it or classifies it here.
 """
 
 import dataclasses
@@ -158,7 +158,7 @@ NO_MATH_ARGS = frozenset(
 )
 
 # Args that only matter when another (guarded) arg turns a feature on. The
-# parent's check covers them, and a spec that supports the parent's value
+# parent's check covers them, and a family that supports the parent's value
 # reads the children it needs itself.
 DEPENDENT_ARGS = {
     "layernorm_epsilon": "norm",
@@ -204,14 +204,14 @@ CORE_ARGS = frozenset(
         "no_weight_tying",
         "attention_config",  # checked by check_attention_types()
         "init_method_std",
-        "head_dim",  # NeoXConfig.head_dim; specs reject it where the HF class can't hold it
+        "head_dim",  # NeoXConfig.head_dim; converters reject it where the HF class can't hold it
     }
 )
 
 # NeoX model args from open PRs that the converters already handle. Until its
 # PR merges, an arg here isn't in neox_args.py, so this gives it its default
 # and its place in the guard: "core" (handled for every architecture, like
-# CORE_ARGS), "guarded" (specs must handle it or leave it at its default), or
+# CORE_ARGS), "guarded" (converters must handle it or leave it at its default), or
 # "dependent" (only matters once `parent` leaves its default). Configs that
 # set these only run with the PR applied. Once a PR merges, its args' real
 # definitions take over, and a test asks for the entries to be removed.
@@ -291,7 +291,7 @@ class NeoXConfig:
     """Read-only view of a NeoX YAML config.
 
     Keys may use hyphens or underscores. An arg left out of the config reads
-    as its NeoXArgs default, so specs don't repeat defaults.
+    as its NeoXArgs default, so converters don't repeat defaults.
     """
 
     def __init__(self, values: Dict[str, Any]):
@@ -454,6 +454,18 @@ def check_attention_types(cfg: NeoXConfig, allowed=STANDARD_ATTENTION_TYPES) -> 
             f"attention_config uses {unsupported}; this converter supports only "
             f"{sorted(allowed)} attention."
         )
+
+
+def check_neox_config(cfg: NeoXConfig, handled_args, target: str) -> None:
+    """Reject unsupported NeoX features before reading the weights."""
+    unhandled = unhandled_args(cfg, handled_args)
+    if unhandled:
+        listed = ", ".join(f"{key}={value!r}" for key, value in unhandled.items())
+        raise UnsupportedConfigError(
+            f"The {target} export doesn't support these NeoX settings: {listed}. "
+            "Leave them at their defaults or extend the family module in hf_conversion/archs/."
+        )
+    check_attention_types(cfg)
 
 
 def require(cfg: NeoXConfig, key: str, allowed: Iterable[Any], target: str) -> Any:

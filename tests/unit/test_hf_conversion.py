@@ -21,17 +21,20 @@ import torch
 import transformers
 
 from tools.ckpts.hf_conversion import (
+    FAMILIES,
+    Head,
     NeoXConfig,
     UnmappedWeightsError,
     UnsupportedConfigError,
     export_to_hf,
-    get_spec,
+    get_family,
     import_from_hf,
 )
 from tools.ckpts.hf_conversion import checkpoint as ckpt
 from tools.ckpts.hf_conversion import config as config_module
-from tools.ckpts.hf_conversion import spec as spec_module
-from tools.ckpts.hf_conversion.spec import (
+from tools.ckpts.hf_conversion import hf_fields
+from tools.ckpts.hf_conversion.archs import family_for_hf_config, hf_class_name
+from tools.ckpts.hf_conversion.weights import (
     InterleavedQKV,
     Split,
     UnrepresentableWeightsError,
@@ -230,7 +233,7 @@ def roundtrip(tmp_path, hf_model, tp, layout):
     )
     cfg = NeoXConfig.from_yaml(str(neox_dir / "neox_config.yml"))
     out = tmp_path / "hf_out"
-    arch = get_spec(hf_model.config.architectures[0]).name
+    arch = hf_model.config.architectures[0]
     export_to_hf(str(neox_dir / "global_step0"), cfg, str(out), arch)
     return neox_args, out
 
@@ -357,7 +360,7 @@ def neox_llama_config(**overrides):
 
 
 def test_guard_accepts_a_plain_llama_config():
-    get_spec("llama").check(neox_llama_config())
+    get_family("llama").validate_config(neox_llama_config())
 
 
 @pytest.mark.parametrize(
@@ -373,7 +376,7 @@ def test_guard_accepts_a_plain_llama_config():
 )
 def test_guard_rejects_unhandled_features(override):
     with pytest.raises(UnsupportedConfigError, match=next(iter(override))):
-        get_spec("llama").check(neox_llama_config(**override))
+        get_family("llama").validate_config(neox_llama_config(**override))
 
 
 @pytest.mark.parametrize(
@@ -385,16 +388,16 @@ def test_guard_rejects_unhandled_features(override):
         {"attention_config": [[["mamba"], 2]]},
     ],
 )
-def test_spec_rejects_values_it_cannot_export(override):
+def test_family_rejects_values_it_cannot_export(override):
     with pytest.raises(UnsupportedConfigError):
-        get_spec("llama").check(neox_llama_config(**override))
+        get_family("llama").validate_config(neox_llama_config(**override))
 
 
 def test_bias_gelu_fusion_matters_only_for_gelu():
     # Ignored by gated activations...
-    get_spec("llama").check(neox_llama_config(bias_gelu_fusion=True))
+    get_family("llama").validate_config(neox_llama_config(bias_gelu_fusion=True))
     # ...but with plain gelu it is the tanh approximation, not the exact GELU
-    neox = get_spec("neox")
+    neox = get_family("neox")
     args = dict(
         norm="layernorm",
         use_bias_in_norms=True,
@@ -405,23 +408,23 @@ def test_bias_gelu_fusion_matters_only_for_gelu():
     )
     exact = neox_llama_config(**args)
     fused = neox_llama_config(**args, bias_gelu_fusion=True)
-    head = spec_module.Head.CAUSAL_LM
+    head = Head.CAUSAL_LM
     assert neox.to_hf_config(exact, 1024, head).hidden_act == "gelu"
     assert neox.to_hf_config(fused, 1024, head).hidden_act == "gelu_fast"
     with pytest.raises(UnsupportedConfigError, match="bias_gelu_fusion"):
-        get_spec("olmo").check(
+        get_family("olmo").validate_config(
             neox_llama_config(activation="gelu", bias_gelu_fusion=True)
         )
 
 
 @pytest.mark.parametrize("hf_act", ["gelu_fast", "gelu_pytorch_tanh", "gelu_new"])
 def test_tanh_gelus_import_as_fused_gelu(hf_act):
-    for spec_name, field in [
+    for family_name, field in [
         ("neox", "hidden_act"),
         ("gpt_bigcode", "activation_function"),
     ]:
-        spec = get_spec(spec_name)
-        args = spec.from_hf_config(spec.hf_config_class(**{field: hf_act}))
+        family = get_family(family_name)
+        args = family.from_hf_config(family.HF_CONFIG(**{field: hf_act}))
         assert args["activation"] == "gelu" and args["bias_gelu_fusion"] is True
 
 
@@ -431,9 +434,9 @@ def test_new_model_args_are_guarded_until_classified(monkeypatch):
         config_module, "GUARDED_ARGS", config_module.GUARDED_ARGS | {"logit_scale"}
     )
     monkeypatch.setitem(config_module.NEOX_DEFAULTS, "logit_scale", 1.0)
-    get_spec("llama").check(neox_llama_config(logit_scale=1.0))
+    get_family("llama").validate_config(neox_llama_config(logit_scale=1.0))
     with pytest.raises(UnsupportedConfigError, match="logit_scale"):
-        get_spec("llama").check(neox_llama_config(logit_scale=0.0625))
+        get_family("llama").validate_config(neox_llama_config(logit_scale=0.0625))
 
 
 def test_every_listed_arg_is_a_real_neox_arg():
@@ -444,8 +447,8 @@ def test_every_listed_arg_is_a_real_neox_arg():
         | config_module.CORE_ARGS
         | config_module.EXTRA_GUARDED_ARGS
     )
-    for spec_name in available_specs():
-        listed |= get_spec(spec_name).handled_args
+    for family in FAMILIES.values():
+        listed |= family.HANDLED_ARGS
     pending = set(config_module.PENDING_ARGS)
     known = set(config_module.REAL_NEOX_DEFAULTS)
     assert listed - pending <= known, listed - pending - known
@@ -475,7 +478,7 @@ def test_import_rejects_weights_it_does_not_map(tmp_path):
     state = dict(model.state_dict())
     state["model.layers.0.self_attn.q_norm.weight"] = torch.ones(8)
     with pytest.raises(UnmappedWeightsError, match="q_norm"):
-        hf_to_neox_modules(model.config, state, get_spec("llama"))
+        hf_to_neox_modules(model.config, state, get_family("llama"))
 
 
 def test_qkv_only_bias_exports_with_a_zero_output_bias(tmp_path):
@@ -518,7 +521,7 @@ def test_codecs_roundtrip():
 
 @pytest.mark.parametrize("tp", [1, 2, 4])
 def test_fused_column_shards_hold_a_slice_of_each_part(tp):
-    from tools.ckpts.hf_conversion.spec import column
+    from tools.ckpts.hf_conversion.weights import column
 
     p = column("qkv", ("q", "k", "v"), parts=(8, 4, 4))
     full = torch.arange(16.0)
@@ -530,7 +533,7 @@ def test_fused_column_shards_hold_a_slice_of_each_part(tp):
 
 
 def test_row_bias_is_summed_with_parallel_residual():
-    from tools.ckpts.hf_conversion.spec import row_bias
+    from tools.ckpts.hf_conversion.weights import row_bias
 
     p = row_bias("mlp.linear2.bias", "b")
     full = torch.randn(6)
@@ -657,10 +660,10 @@ def test_import_rejects_tp_that_splits_heads():
     with pytest.raises(
         UnsupportedConfigError, match=r"Valid tensor-parallel sizes: \[1, 3\]"
     ):
-        hf_to_neox_modules(model.config, model.state_dict(), get_spec("llama"), tp=2)
+        hf_to_neox_modules(model.config, model.state_dict(), get_family("llama"), tp=2)
 
 
-# Every model family in configs/ is either covered by a spec or explicitly not
+# Every model family in configs/ is either covered by a family or explicitly not
 
 
 # Folders, or single files when a folder mixes classes. Entries for configs
@@ -703,7 +706,7 @@ CONFIG_FAMILIES = {
     "granite": ["granite3", "granite3_1", "granite3_3", "granite4", "granite4_1"],
     "gpt_bigcode": ["granite_code/20B.yml", "granite_code/34B.yml"],
 }
-NO_SPEC = {
+NO_CONVERTER = {
     "crystalcoder": "HF checkpoints use remote code (CrystalCoderLMHeadModel)",
     "pharia_1": "HF checkpoints use remote code (PhariaForCausalLM)",
     "ministral_3": "Ministral3ForCausalLM needs transformers v5",
@@ -737,7 +740,7 @@ def config_files(entry):
 
 
 def test_every_config_family_has_a_converter_decision():
-    entries = {e for es in CONFIG_FAMILIES.values() for e in es} | set(NO_SPEC)
+    entries = {e for es in CONFIG_FAMILIES.values() for e in es} | set(NO_CONVERTER)
     missing = []
     for folder in model_config_dirs():
         if folder in entries:
@@ -745,27 +748,29 @@ def test_every_config_family_has_a_converter_decision():
         files = [os.path.relpath(f, CONFIG_ROOT) for f in config_files(folder)]
         missing += [f for f in files if f not in entries] or ([] if files else [folder])
     assert not missing, (
-        f"configs/{missing} need an entry in CONFIG_FAMILIES (with a spec in "
-        "tools/ckpts/hf_conversion/archs/) or in NO_SPEC (with the reason)"
+        f"configs/{missing} need an entry in CONFIG_FAMILIES (with a family in "
+        "tools/ckpts/hf_conversion/archs/) or in NO_CONVERTER (with the reason)"
     )
 
 
 @pytest.mark.parametrize(
-    "spec_name,entry",
-    [(spec, entry) for spec, entries in CONFIG_FAMILIES.items() for entry in entries],
+    "family_name,entry",
+    [
+        (family, entry)
+        for family, entries in CONFIG_FAMILIES.items()
+        for entry in entries
+    ],
 )
-def test_config_family_is_exportable(spec_name, entry):
+def test_config_family_is_exportable(family_name, entry):
     if not os.path.exists(os.path.join(CONFIG_ROOT, entry)):
         pytest.skip(f"configs/{entry} isn't in this checkout (yet)")
     files = config_files(entry)
     assert files
     for path in files:
         cfg = NeoXConfig.from_yaml(path)
-        spec = get_spec(spec_name)
-        spec.check(cfg)
-        hf_config = spec.to_hf_config(
-            cfg, vocab_size=1024, head=spec_module.Head.CAUSAL_LM
-        )
+        family = get_family(family_name)
+        family.validate_config(cfg)
+        hf_config = family.to_hf_config(cfg, vocab_size=1024, head=Head.CAUSAL_LM)
         assert hf_config.num_hidden_layers == cfg.num_layers, path
 
 
@@ -774,14 +779,14 @@ def test_qwen2_exports_missing_qkv_biases_as_zeros(tmp_path):
 
     model = make_hf_model("qwen2-gqa-tied")
     neox_args, modules = hf_to_neox_modules(
-        model.config, model.state_dict(), get_spec("qwen2")
+        model.config, model.state_dict(), get_family("qwen2")
     )
     for idx, ranks in modules.items():  # drop the q/k/v biases NeoX won't have
         ranks[0].pop("attention.query_key_value.bias", None)
     ckpt.write_checkpoint(str(tmp_path), modules, tp_size=1)
     neox_args["use_bias_in_attn_linear"] = "none"
     _, hf_state = neox_to_hf_state_dict(
-        str(tmp_path / "global_step0"), NeoXConfig(neox_args), get_spec("qwen2")
+        str(tmp_path / "global_step0"), NeoXConfig(neox_args), get_family("qwen2")
     )
     assert not hf_state["model.layers.0.self_attn.k_proj.bias"].any()
 
@@ -791,7 +796,7 @@ def test_qwen3_shared_qk_norm_exports_to_both_norms(tmp_path):
 
     model = make_hf_model("qwen3-gqa")
     neox_args, modules = hf_to_neox_modules(
-        model.config, model.state_dict(), get_spec("qwen3")
+        model.config, model.state_dict(), get_family("qwen3")
     )
     for idx, ranks in modules.items():  # NeoX stores a shared norm under both names
         if "attention.q_layernorm.scale" in ranks[0]:
@@ -801,7 +806,7 @@ def test_qwen3_shared_qk_norm_exports_to_both_norms(tmp_path):
     ckpt.write_checkpoint(str(tmp_path), modules, tp_size=1)
     neox_args["qk_norm_separate"] = False
     _, hf_state = neox_to_hf_state_dict(
-        str(tmp_path / "global_step0"), NeoXConfig(neox_args), get_spec("qwen3")
+        str(tmp_path / "global_step0"), NeoXConfig(neox_args), get_family("qwen3")
     )
     assert torch.equal(
         hf_state["model.layers.1.self_attn.q_norm.weight"],
@@ -814,7 +819,7 @@ def test_decoupled_head_dim_is_written_only_when_needed():
 
     model = make_hf_model("qwen3-decoupled-head-dim")
     neox_args, modules = hf_to_neox_modules(
-        model.config, model.state_dict(), get_spec("qwen3")
+        model.config, model.state_dict(), get_family("qwen3")
     )
     assert neox_args["head_dim"] == 16
     # [Q; K; V] widths: 4 heads and 2 KV heads of 16, in a 32-wide model
@@ -823,13 +828,13 @@ def test_decoupled_head_dim_is_written_only_when_needed():
 
     coupled = make_hf_model("qwen3-gqa")  # head_dim 8 = 32 / 4
     neox_args, _ = hf_to_neox_modules(
-        coupled.config, coupled.state_dict(), get_spec("qwen3")
+        coupled.config, coupled.state_dict(), get_family("qwen3")
     )
     assert "head_dim" not in neox_args  # keeps such configs valid without #1436
 
 
-@pytest.mark.parametrize("spec_name", ["neox", "qwen2", "olmo"])
-def test_classes_without_head_dim_reject_a_decoupled_one(spec_name):
+@pytest.mark.parametrize("family_name", ["neox", "qwen2", "olmo"])
+def test_classes_without_head_dim_reject_a_decoupled_one(family_name):
     cfg = dict(
         num_layers=2,
         hidden_size=32,
@@ -838,18 +843,18 @@ def test_classes_without_head_dim_reject_a_decoupled_one(spec_name):
         pos_emb="rotary",
         no_weight_tying=True,
     )
-    if spec_name == "neox":
+    if family_name == "neox":
         cfg.update(norm="layernorm", activation="gelu")
     else:
         cfg.update(
-            norm="non_parametric_layernorm" if spec_name == "olmo" else "rmsnorm",
+            norm="non_parametric_layernorm" if family_name == "olmo" else "rmsnorm",
             activation="swiglu",
             intermediate_size=3 * 44,
-            use_bias_in_attn_linear="qkv" if spec_name == "qwen2" else "none",
+            use_bias_in_attn_linear="qkv" if family_name == "qwen2" else "none",
             use_bias_in_mlp=False,
         )
     with pytest.raises(UnsupportedConfigError, match="head_dim=16"):
-        get_spec(spec_name).check(NeoXConfig(cfg))
+        get_family(family_name).validate_config(NeoXConfig(cfg))
 
 
 def test_olmo_pipeline_checkpoint_has_files_for_weightless_norms(tmp_path):
@@ -873,24 +878,43 @@ def test_olmo_pipeline_checkpoint_has_files_for_weightless_norms(tmp_path):
 
 # The HF-side guard: every config.json field is accounted for
 
-from tools.ckpts.hf_conversion import hf_fields  # noqa: E402
 
-from tools.ckpts.hf_conversion import available_specs  # noqa: E402
+@pytest.mark.parametrize("name,family", FAMILIES.items())
+def test_family_lookup(name, family):
+    assert get_family(name) is family
+    for head in Head:
+        if head == Head.SEQ_CLS and family.SEQ_CLS is None:
+            with pytest.raises(UnsupportedConfigError, match="sequence-classification"):
+                hf_class_name(family, head)
+            continue
+        model_class = hf_class_name(family, head)
+        assert get_family(model_class) is family
+        config = family.HF_CONFIG(architectures=["UnknownModel", model_class])
+        assert family_for_hf_config(config) is family
 
-SPEC_NAMES = available_specs()  # every registered spec, including new ones
+
+def test_unknown_architecture_has_no_fallback():
+    with pytest.raises(KeyError, match="UnknownModel"):
+        get_family("UnknownModel")
+    with pytest.raises(KeyError, match="UnknownModel"):
+        family_for_hf_config(transformers.LlamaConfig(architectures=["UnknownModel"]))
 
 
-@pytest.mark.parametrize("name", SPEC_NAMES)
+@pytest.mark.parametrize("name", FAMILIES)
 def test_every_hf_config_field_is_classified(name):
-    spec = get_spec(name)
-    cls = spec.hf_config_class.__name__
-    own = hf_fields.own_fields(spec.hf_config_class)
-    declared = spec.hf_mapped_fields | set(spec.hf_inert_fields) | set(spec.hf_aliases)
+    family = get_family(name)
+    cls = family.HF_CONFIG.__name__
+    own = hf_fields.own_fields(family.HF_CONFIG)
+    declared = (
+        family.HF_MAPPED_FIELDS
+        | set(family.HF_INERT_FIELDS)
+        | set(getattr(family, "HF_ALIASES", {}))
+    )
     unclassified = sorted(own - declared)
     assert not unclassified, (
         f"{cls} has fields {unclassified} that archs/{name}.py doesn't classify. Add "
-        "each to hf_mapped_fields (from_hf_config reads it, to_hf_config writes it) or "
-        "to hf_inert_fields (it can't change the weights or outputs; say why)."
+        "each to HF_MAPPED_FIELDS (from_hf_config reads it, to_hf_config writes it) or "
+        "to HF_INERT_FIELDS (it can't change the weights or outputs; say why)."
     )
     phantom = sorted(declared - own - hf_fields.GENERIC_MAPPED)
     assert not phantom, (
@@ -898,7 +922,7 @@ def test_every_hf_config_field_is_classified(name):
         f"{transformers.__version__}. Remove them, and their handling in to_hf_config "
         "and from_hf_config."
     )
-    both = sorted(spec.hf_mapped_fields & set(spec.hf_inert_fields))
+    both = sorted(family.HF_MAPPED_FIELDS & set(family.HF_INERT_FIELDS))
     assert not both, f"archs/{name}.py lists {both} as both mapped and inert"
 
 
@@ -914,7 +938,7 @@ class Tracking:
         return getattr(self._cfg, key)
 
 
-# One HF config per spec, with every mapped field away from its class default
+# One HF config per family, with every mapped field away from its class default
 # where NeoX can represent that.
 NON_DEFAULT = dict(
     vocab_size=96,
@@ -1024,40 +1048,38 @@ def sample_hf_config(name):
     return config_class(**config_kwargs(config_class, kwargs))
 
 
-@pytest.mark.parametrize("name", SPEC_NAMES)
+@pytest.mark.parametrize("name", FAMILIES)
 def test_import_reads_exactly_the_mapped_fields(name):
-    spec = get_spec(name)
+    family = get_family(name)
     tracked = Tracking(sample_hf_config(name))
-    spec.from_hf_config(tracked)
-    own = hf_fields.own_fields(spec.hf_config_class) | hf_fields.GENERIC_MAPPED
+    family.from_hf_config(tracked)
+    own = hf_fields.own_fields(family.HF_CONFIG) | hf_fields.GENERIC_MAPPED
     # vocab_size is checked against the embedding instead (hf_to_neox_modules)
-    expected = (spec.hf_mapped_fields | hf_fields.GENERIC_MAPPED) - {"vocab_size"}
+    expected = (family.HF_MAPPED_FIELDS | hf_fields.GENERIC_MAPPED) - {"vocab_size"}
     read = tracked.read & own
     assert not expected - read, (
-        f"archs/{name}.py lists {sorted(expected - read)} in hf_mapped_fields, but "
-        "from_hf_config never reads them: map them, or move them to hf_inert_fields."
+        f"archs/{name}.py lists {sorted(expected - read)} in HF_MAPPED_FIELDS, but "
+        "from_hf_config never reads them: map them, or move them to HF_INERT_FIELDS."
     )
     assert not read - expected, (
         f"archs/{name}.py's from_hf_config reads {sorted(read - expected)}, which "
-        "aren't in hf_mapped_fields: add them there."
+        "aren't in HF_MAPPED_FIELDS: add them there."
     )
 
 
-@pytest.mark.parametrize("name", SPEC_NAMES)
+@pytest.mark.parametrize("name", FAMILIES)
 def test_every_mapped_field_survives_a_config_round_trip(name):
-    spec = get_spec(name)
+    family = get_family(name)
     hf = sample_hf_config(name)
-    defaults = hf_fields.class_defaults(spec.hf_config_class)
-    mapped = spec.hf_mapped_fields | hf_fields.GENERIC_MAPPED
+    defaults = hf_fields.class_defaults(family.HF_CONFIG)
+    mapped = family.HF_MAPPED_FIELDS | hf_fields.GENERIC_MAPPED
     for field in mapped - ONLY_DEFAULT:
         assert getattr(hf, field) != defaults[field], (
             f"RAW_SAMPLES['{name}'] leaves {field} at its default, so this test can't "
             "tell whether it's mapped: set it to another value NeoX can represent."
         )
-    neox_args = config_module.to_neox_types(spec.from_hf_config(hf))
-    back = spec.to_hf_config(
-        NeoXConfig(neox_args), hf.vocab_size, spec_module.Head.CAUSAL_LM
-    )
+    neox_args = config_module.to_neox_types(family.from_hf_config(hf))
+    back = family.to_hf_config(NeoXConfig(neox_args), hf.vocab_size, Head.CAUSAL_LM)
     for field in mapped:
         assert getattr(back, field) == getattr(hf, field), (
             f"{field} changes from {getattr(hf, field)!r} to {getattr(back, field)!r} "
@@ -1072,40 +1094,42 @@ def raw_of(name, **changes):
 
 
 def test_import_rejects_fields_the_hf_class_does_not_define():
-    spec = get_spec("qwen2")
+    family = get_family("qwen2")
     # e.g. per-layer sliding windows, written by a newer transformers
     raw = raw_of("qwen2", layer_types=["sliding_attention", "full_attention"])
     with pytest.raises(UnsupportedConfigError, match="--ignore-hf-fields layer_types"):
-        spec.check_hf_config(raw)
-    spec.check_hf_config(raw, ignore=["layer_types"])
+        hf_fields.check_hf_config(family, raw)
+    hf_fields.check_hf_config(family, raw, ignore=["layer_types"])
 
 
 def test_qwen2_import_accepts_disabled_multimodal_rope():
-    spec = get_spec("qwen2")
-    spec.check_hf_config(raw_of("qwen2", use_mrope=False))
+    family = get_family("qwen2")
+    hf_fields.check_hf_config(family, raw_of("qwen2", use_mrope=False))
     for unsupported in (True, 0):
         raw = raw_of("qwen2", use_mrope=unsupported)
         with pytest.raises(UnsupportedConfigError, match="use_mrope"):
-            spec.check_hf_config(raw)
-        spec.check_hf_config(raw, ignore=["use_mrope"])
+            hf_fields.check_hf_config(family, raw)
+        hf_fields.check_hf_config(family, raw, ignore=["use_mrope"])
 
 
 def test_olmo_import_accepts_legacy_single_partition():
-    spec = get_spec("olmo")
-    spec.check_hf_config(raw_of("olmo", pretraining_tp=1))
+    family = get_family("olmo")
+    hf_fields.check_hf_config(family, raw_of("olmo", pretraining_tp=1))
     for unsupported in (2, True, 1.0):
         with pytest.raises(UnsupportedConfigError, match="pretraining_tp"):
-            spec.check_hf_config(raw_of("olmo", pretraining_tp=unsupported))
+            hf_fields.check_hf_config(
+                family, raw_of("olmo", pretraining_tp=unsupported)
+            )
 
 
 def test_import_rejects_an_alias_that_disagrees():
-    spec = get_spec("neox")
+    family = get_family("neox")
     # a newer GPTNeoXConfig saves rope_theta; 4.51.3 would overwrite it with 10000
     raw = raw_of("neox", rope_theta=500000)
     del raw["rotary_emb_base"]
     with pytest.raises(UnsupportedConfigError, match="rope_theta"):
-        spec.check_hf_config(raw)
-    spec.check_hf_config(raw_of("neox", rope_theta=20000))  # agrees: fine
+        hf_fields.check_hf_config(family, raw)
+    hf_fields.check_hf_config(family, raw_of("neox", rope_theta=20000))  # agrees: fine
 
 
 @pytest.mark.parametrize(
@@ -1118,15 +1142,15 @@ def test_import_rejects_an_alias_that_disagrees():
 )
 def test_import_rejects_structural_generic_fields(change):
     with pytest.raises(UnsupportedConfigError, match=next(iter(change))):
-        get_spec("llama").check_hf_config(raw_of("llama", **change))
+        hf_fields.check_hf_config(get_family("llama"), raw_of("llama", **change))
 
 
 def test_import_rejects_another_model_type():
     with pytest.raises(UnsupportedConfigError, match="model_type 'mistral'"):
-        get_spec("llama").check_hf_config(raw_of("mistral"))
+        hf_fields.check_hf_config(get_family("llama"), raw_of("mistral"))
 
 
-# An HF value each spec must refuse on import (optional for a new spec)
+# An HF value each family must refuse on import (optional for a new family)
 BAD_HF_VALUES = {
     "neox": dict(hidden_act="quick_gelu"),
     "llama": dict(rope_scaling={"rope_type": "dynamic", "factor": 2.0}),
@@ -1145,12 +1169,12 @@ def test_import_rejects_hf_values_neox_cannot_represent(name):
 
     bad = BAD_HF_VALUES[name]
     model = make_hf_model(
-        next(m for m, (c, _) in MODELS.items() if c is get_spec(name).hf_config_class)
+        next(m for m, (c, _) in MODELS.items() if c is get_family(name).HF_CONFIG)
     )
     for key, value in bad.items():
         setattr(model.config, key, value)
     with pytest.raises(UnsupportedConfigError):
-        hf_to_neox_modules(model.config, model.state_dict(), get_spec(name))
+        hf_to_neox_modules(model.config, model.state_dict(), get_family(name))
 
 
 def test_import_rejects_vocab_size_that_disagrees_with_the_embedding():
@@ -1159,7 +1183,7 @@ def test_import_rejects_vocab_size_that_disagrees_with_the_embedding():
     model = make_hf_model("llama-mha")
     model.config.vocab_size = 70
     with pytest.raises(UnsupportedConfigError, match="vocab_size=70"):
-        hf_to_neox_modules(model.config, model.state_dict(), get_spec("llama"))
+        hf_to_neox_modules(model.config, model.state_dict(), get_family("llama"))
 
 
 def test_import_from_disk_checks_the_raw_config_json(tmp_path):
@@ -1191,20 +1215,18 @@ def test_import_rejects_kv_heads_that_do_not_divide_the_heads():
     # Qwen3Config defaults to 8 KV heads, which 4 query heads can't use
     model = make_hf_model("qwen3-gqa", num_key_value_heads=8)
     with pytest.raises(UnsupportedConfigError, match="8 KV heads for 4"):
-        hf_to_neox_modules(model.config, model.state_dict(), get_spec("qwen3"))
+        hf_to_neox_modules(model.config, model.state_dict(), get_family("qwen3"))
 
 
-@pytest.mark.parametrize("name", SPEC_NAMES)
-def test_every_spec_has_test_models_and_a_config_sample(name):
-    # Registering a spec is enough to run it through every test that takes
-    # SPEC_NAMES; these entries give those tests something to convert.
-    spec = get_spec(name)
-    models = [m for m, (cls, _) in MODELS.items() if cls is spec.hf_config_class]
+@pytest.mark.parametrize("name", FAMILIES)
+def test_every_family_has_test_models_and_a_config_sample(name):
+    family = get_family(name)
+    models = [m for m, (cls, _) in MODELS.items() if cls is family.HF_CONFIG]
     assert models, (
-        f"Add a tiny {spec.hf_config_class.__name__} to MODELS in this file, so the "
-        "round-trip tests (HF -> NeoX -> HF, TP 1 and 2, both layouts) cover the spec."
+        f"Add a tiny {family.HF_CONFIG.__name__} to MODELS in this file, so the "
+        "round-trip tests (HF -> NeoX -> HF, TP 1 and 2, both layouts) cover the family."
     )
     assert name in RAW_SAMPLES, (
-        f"Add '{name}' to RAW_SAMPLES in this file: a {spec.hf_config_class.__name__} "
-        "with every field in hf_mapped_fields set away from its default."
+        f"Add '{name}' to RAW_SAMPLES in this file: a {family.HF_CONFIG.__name__} "
+        "with every field in HF_MAPPED_FIELDS set away from its default."
     )

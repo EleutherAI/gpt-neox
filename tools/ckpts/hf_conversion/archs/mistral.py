@@ -17,52 +17,51 @@
 from transformers import MistralConfig
 
 from ..config import NeoXConfig, require
-from ..spec import Head, register
+from ..weights import Head
+from . import _rotary as rotary
 from ._common import head_dim_neox_args
-from ._rotary import RotaryDecoderSpec
+
+HF_CONFIG = MistralConfig
+CAUSAL_LM = "MistralForCausalLM"
+SEQ_CLS = "MistralForSequenceClassification"
+
+HANDLED_ARGS = rotary.HANDLED_ARGS | {"sliding_window_width"}
+HF_MAPPED_FIELDS = rotary.HF_MAPPED_FIELDS | {
+    "head_dim",
+    "rms_norm_eps",
+    "sliding_window",
+}
+HF_INERT_FIELDS = {"use_cache": "a generation switch"}
 
 
-@register
-class MistralSpec(RotaryDecoderSpec):
-    name = "mistral"
-    hf_model_type = "mistral"
-    hf_config_class = MistralConfig
-    causal_lm_class = "MistralForCausalLM"
-    seq_cls_class = "MistralForSequenceClassification"
+def validate_config(cfg: NeoXConfig) -> None:
+    rotary.check_config(cfg, HANDLED_ARGS, CAUSAL_LM)
+    require(cfg, "use_bias_in_attn_linear", ["none"], CAUSAL_LM)
+    require(cfg, "use_bias_in_mlp", [False], CAUSAL_LM)
 
-    handled_args = RotaryDecoderSpec.handled_args | {"sliding_window_width"}
-    hf_mapped_fields = RotaryDecoderSpec.hf_mapped_fields | {
-        "head_dim",
-        "rms_norm_eps",
-        "sliding_window",
+
+def to_hf_config(cfg: NeoXConfig, vocab_size: int, head: Head):
+    # HF includes the current token in the window size.
+    width = cfg.get("sliding_window_width")
+    return MistralConfig(
+        **rotary.hf_args(cfg, vocab_size, head),
+        head_dim=cfg.head_dim,
+        rms_norm_eps=cfg.get("rms_norm_epsilon"),
+        sliding_window=width + 1 if width is not None else None,
+    )
+
+
+def from_hf_config(hf_config) -> dict:
+    window = hf_config.sliding_window
+    return {
+        **rotary.neox_args(hf_config),
+        **head_dim_neox_args(hf_config),
+        "norm": "rmsnorm",
+        "rms_norm_epsilon": hf_config.rms_norm_eps,
+        "use_bias_in_attn_linear": "none",
+        "use_bias_in_mlp": False,
+        "sliding_window_width": window - 1 if window is not None else None,
     }
 
-    def validate(self, cfg: NeoXConfig) -> None:
-        super().validate(cfg)
-        target = self.causal_lm_class
-        require(cfg, "use_bias_in_attn_linear", ["none"], target)
-        require(cfg, "use_bias_in_mlp", [False], target)
 
-    def to_hf_config(self, cfg: NeoXConfig, vocab_size: int, head: Head):
-        # HF includes the current token in the window size.
-        width = cfg.get("sliding_window_width")
-        return self.decoder_config(
-            cfg,
-            vocab_size,
-            head,
-            head_dim=cfg.head_dim,
-            rms_norm_eps=cfg.get("rms_norm_epsilon"),
-            sliding_window=width + 1 if width is not None else None,
-        )
-
-    def from_hf_config(self, hf_config) -> dict:
-        window = hf_config.sliding_window
-        return {
-            **super().from_hf_config(hf_config),
-            **head_dim_neox_args(hf_config),
-            "norm": "rmsnorm",
-            "rms_norm_epsilon": hf_config.rms_norm_eps,
-            "use_bias_in_attn_linear": "none",
-            "use_bias_in_mlp": False,
-            "sliding_window_width": window - 1 if window is not None else None,
-        }
+weight_map = rotary.llama_weights

@@ -30,7 +30,7 @@ from typing import Dict, List
 
 import torch
 
-from .spec import Param, Shard
+from .weights import Param, Shard
 
 Module = List[Dict[str, torch.Tensor]]  # one state dict per TP rank
 
@@ -56,7 +56,9 @@ IGNORABLE_KEY_RE = re.compile(r"(_extra_state$|rotary_emb\.inv_freq$)")
 def _load(path: str):
     try:
         return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
-    except RuntimeError:  # files written with the legacy (non-zip) format can't be mmapped
+    except (
+        RuntimeError
+    ):  # files written with the legacy (non-zip) format can't be mmapped
         return torch.load(path, map_location="cpu", weights_only=False)
 
 

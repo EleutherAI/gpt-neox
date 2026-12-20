@@ -32,9 +32,9 @@ import os
 import sys
 import warnings
 
+from .archs import FAMILIES
 from .config import NeoXConfig
 from .convert import DTYPES, checkpoint_dtype, export_to_hf, import_from_hf
-from .spec import available_specs
 
 
 def _special_token_ids(cfg: NeoXConfig):
@@ -174,7 +174,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="sequential for pipe_parallel_size 0, pipeline for >= 1",
     )
     imp.add_argument(
-        "--architecture", default=None, help="Override the spec chosen from config.json"
+        "--architecture",
+        default=None,
+        help="Override the family chosen from config.json",
     )
     imp.add_argument("--precision", default="auto", choices=["auto", *DTYPES])
     imp.add_argument("--no_save_tokenizer", action="store_true")
@@ -189,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     imp.set_defaults(func=cmd_import)
 
     lst = sub.add_parser("list", help="List supported architectures")
-    lst.set_defaults(func=lambda _: print("\n".join(available_specs())))
+    lst.set_defaults(func=lambda _: print("\n".join(sorted(FAMILIES))))
     return parser
 
 

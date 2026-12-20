@@ -56,22 +56,22 @@ def own_fields(config_class) -> frozenset:
     return frozenset(class_defaults(config_class)) - GENERIC_FIELDS
 
 
-def check_hf_config(spec, raw: Dict[str, Any], ignore: Iterable[str] = ()) -> None:
+def check_hf_config(family, raw: Dict[str, Any], ignore: Iterable[str] = ()) -> None:
     """Raise UnsupportedConfigError unless every field in `raw` is accounted for."""
-    config_class = spec.hf_config_class
+    config_class = family.HF_CONFIG
     defaults = class_defaults(config_class)
     ignore = set(ignore)
     target = f"{config_class.__name__} (transformers {transformers.__version__})"
 
     model_type = raw.get("model_type")
-    if model_type and model_type != spec.hf_model_type:
+    if model_type and model_type != config_class.model_type:
         raise UnsupportedConfigError(
-            f"config.json has model_type {model_type!r}, but the {spec.name} spec "
-            f"converts {spec.hf_model_type!r} models."
+            f"config.json has model_type {model_type!r}, but {config_class.__name__} "
+            f"converts {config_class.model_type!r} models."
         )
 
     unknown = set(raw) - set(defaults) - GENERIC_EXTRA_KWARGS - ignore
-    for key, default in spec.hf_legacy_defaults.items():
+    for key, default in getattr(family, "HF_LEGACY_DEFAULTS", {}).items():
         # JSON booleans and integers compare equal in Python (False == 0).
         if key in unknown and type(raw[key]) is type(default) and raw[key] == default:
             unknown.remove(key)
@@ -84,16 +84,17 @@ def check_hf_config(spec, raw: Dict[str, Any], ignore: Iterable[str] = ()) -> No
             "checked that they don't, pass --ignore-hf-fields " + " ".join(fields)
         )
 
+    aliases = getattr(family, "HF_ALIASES", {})
     unclassified = sorted(
         own_fields(config_class)
-        - spec.hf_mapped_fields
-        - set(spec.hf_inert_fields)
-        - set(spec.hf_aliases)
+        - family.HF_MAPPED_FIELDS
+        - set(family.HF_INERT_FIELDS)
+        - set(aliases)
     )
     if unclassified:
         raise UnsupportedConfigError(
-            f"archs/{spec.name}.py doesn't classify {target}'s fields {unclassified}. "
-            "Add each to hf_mapped_fields or hf_inert_fields."
+            f"archs/{config_class.model_type}.py doesn't classify {target}'s fields {unclassified}. "
+            "Add each to HF_MAPPED_FIELDS or HF_INERT_FIELDS."
         )
 
     for key, default in GENERIC_REQUIRED_DEFAULTS.items():
@@ -103,7 +104,7 @@ def check_hf_config(spec, raw: Dict[str, Any], ignore: Iterable[str] = ()) -> No
                 f"({key}={default!r}) can be converted."
             )
 
-    for alias, field in spec.hf_aliases.items():
+    for alias, field in aliases.items():
         if alias in raw and alias not in ignore:
             effective = raw.get(field, defaults.get(field))
             if raw[alias] != effective:

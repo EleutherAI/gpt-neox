@@ -17,7 +17,7 @@
 from typing import List
 
 from ..config import NeoXConfig
-from ..spec import (
+from ..weights import (
     Head,
     InterleavedQKV,
     Param,

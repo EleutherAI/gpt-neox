@@ -12,11 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config conversions for activations, RoPE and attention head widths."""
+"""Common config fields and conversions for attention, activations and RoPE."""
 
 from typing import Any, Dict, Optional
 
 from ..config import NeoXConfig, UnsupportedConfigError
+
+COMMON_HF_FIELDS = frozenset(
+    {
+        "vocab_size",  # checked against the embedding on import
+        "hidden_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "max_position_embeddings",
+        "initializer_range",
+        "attention_dropout",
+    }
+)
 
 PLAIN_ACTIVATIONS = {"gelu": "gelu", "relu": "relu", "silu": "silu"}
 
@@ -27,6 +39,34 @@ TANH_GELUS = ("gelu_fast", "gelu_pytorch_tanh", "gelu_new")
 
 # RoPE scaling types NeoX implements (megatron/model/positional_embeddings.py)
 NEOX_ROPE_TYPES = ("linear", "llama3")
+
+
+def common_hf_args(cfg: NeoXConfig, vocab_size: int) -> Dict[str, Any]:
+    return {
+        "vocab_size": vocab_size,
+        "hidden_size": cfg.hidden_size,
+        "num_hidden_layers": cfg.num_layers,
+        "num_attention_heads": cfg.num_heads,
+        "max_position_embeddings": cfg.get("max_position_embeddings")
+        or cfg.get("seq_length"),
+        "initializer_range": cfg.get("init_method_std"),
+        "tie_word_embeddings": not cfg.get("no_weight_tying"),
+        "attention_dropout": cfg.get("attention_dropout"),
+        "use_cache": True,
+    }
+
+
+def common_neox_args(hf_config) -> Dict[str, Any]:
+    return {
+        "num_layers": hf_config.num_hidden_layers,
+        "hidden_size": hf_config.hidden_size,
+        "num_attention_heads": hf_config.num_attention_heads,
+        "seq_length": hf_config.max_position_embeddings,
+        "max_position_embeddings": hf_config.max_position_embeddings,
+        "no_weight_tying": not hf_config.tie_word_embeddings,
+        "init_method_std": hf_config.initializer_range,
+        "attention_dropout": hf_config.attention_dropout,
+    }
 
 
 def invert(mapping: Dict[str, str], value: str, what: str) -> str:

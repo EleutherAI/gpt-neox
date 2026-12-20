@@ -24,7 +24,7 @@ options:
 ## HuggingFace Scripts
 
 ### `hf_convert.py` (new)
-Import and export for any HF family with a spec in `hf_conversion/archs/` (currently GPT-NeoX, Llama, Mistral, Qwen2, Qwen3, OLMo, Granite and GPT-BigCode), at any tensor-parallel size and in either checkpoint layout. See [`hf_conversion/README.md`](hf_conversion/README.md). The scripts below still work.
+Import and export for any HF family with a conversion module in `hf_conversion/archs/` (currently GPT-NeoX, Llama, Mistral, Qwen2, Qwen3, OLMo, Granite and GPT-BigCode), at any tensor-parallel size and in either checkpoint layout. See [`hf_conversion/README.md`](hf_conversion/README.md). The scripts below still work.
 ```
 python tools/ckpts/hf_convert.py export --architecture llama --config my_model.yml --input_dir ckpts/global_step1000 --output_dir hf_model
 python tools/ckpts/hf_convert.py import --model meta-llama/Llama-3.2-1B --output_dir ckpts/llama32_1b --tp 2
