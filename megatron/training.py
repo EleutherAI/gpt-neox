@@ -60,6 +60,7 @@ from megatron.data.packed_sequence import (
     normalize_packed_sequence_batch,
 )
 from megatron.initialize import initialize_megatron
+from megatron.profiling import TrainingProfiler
 from megatron.learning_rates import AnnealingLR
 from megatron.logging import tb_wandb_log, training_log
 from megatron.utils import (
@@ -71,9 +72,6 @@ from megatron.utils import (
 from megatron.model.weight_server import start_server
 from megatron.model.gpt2_model import add_z_loss, cross_entropy
 from megatron.mpu import vocab_parallel_cross_entropy
-
-from pickle import dump
-import os
 
 
 def _first_float_tensor(output):
@@ -204,6 +202,11 @@ def pretrain(neox_args):
         coord_check(neox_args, timers, train_data_iterator)
         return
 
+    with TrainingProfiler(neox_args) as profiler:
+        _train_and_evaluate(neox_args, timers, data_loaders, profiler)
+
+
+def _train_and_evaluate(neox_args, timers, data_loaders, profiler):
     # Model, optimizer, and learning rate.
     timers("model and optimizer").start()
     model, optimizer, lr_scheduler, reference_model = setup_model_and_optimizer(
@@ -265,6 +268,7 @@ def pretrain(neox_args):
             train_data_iterator=train_data_iterator,
             valid_data_iterator=valid_data_iterator,
             valid_eval_weights=data_loaders.get("eval_weights", {}).get("valid", {}),
+            profiler=profiler,
         )
 
     if neox_args.do_valid:
@@ -556,6 +560,7 @@ def forward_step(
     return_logits=False,
     is_train=False,
     reference_model=None,
+    profile_range=nullcontext,
 ):
     """Forward step."""
     if neox_args.is_pipe_parallel:
@@ -565,12 +570,11 @@ def forward_step(
         return eval_batch_result, {}
 
     # Get the batch.
-    if neox_args.memory_profiling and neox_args.iteration:
-        torch.cuda.nvtx.range_push(f"Get batch")
     if timers is not None:
         timers("batch generator").start()
-    if neox_args.train_impl == "normal":
+    with profile_range("Get batch"):
         batch = get_batch(neox_args=neox_args, data_iterator=data_iterator)
+    if neox_args.train_impl == "normal":
         if isinstance(batch, PackedSequenceBatch):
             model_inputs = batch.model_inputs()
             labels, loss_mask = batch.loss_inputs()
@@ -586,7 +590,7 @@ def forward_step(
             position_ids,
             rewards,
             ref_logp,
-        ) = get_batch(neox_args=neox_args, data_iterator=data_iterator)
+        ) = batch
     elif neox_args.train_impl == "reinforce":
         (
             tokens,
@@ -596,19 +600,12 @@ def forward_step(
             position_ids,
             rewards,
             raw_rewards,
-        ) = get_batch(neox_args=neox_args, data_iterator=data_iterator)
+        ) = batch
     if neox_args.train_impl in ["dpo", "rm"]:
-        tokens, labels, loss_mask, attention_mask, position_ids, ref_logp = get_batch(
-            neox_args=neox_args, data_iterator=data_iterator
-        )
+        tokens, labels, loss_mask, attention_mask, position_ids, ref_logp = batch
 
     if timers is not None:
         timers("batch generator").stop()
-    if neox_args.memory_profiling:
-        torch.cuda.nvtx.range_pop()
-
-    if neox_args.memory_profiling:
-        torch.cuda.nvtx.range_push(f"Forward pass")
     metrics = {}
     if neox_args.train_impl == "normal":
         outputs = model(model_inputs, neox_args=neox_args)
@@ -888,8 +885,6 @@ def forward_step(
             loss = -(rewards * per_token_logp)
             loss = (loss * loss_mask).sum(-1) / loss_mask_sum
             loss = loss.mean()
-    if neox_args.memory_profiling:
-        torch.cuda.nvtx.range_pop()
     if return_logits:
         return loss, outputs, metrics
     return loss, metrics
@@ -1134,15 +1129,6 @@ def get_learning_rate_scheduler(optimizer, neox_args):
 
 
 def setup_model_and_optimizer(neox_args, use_cache=False, iteration=None):
-    """Setup memory profiler"""
-    if neox_args.memory_profiling:
-        torch.cuda.memory._record_memory_history(
-            True,
-            # keep a maximum 100,000 alloc/free events from before the snapshot
-            trace_alloc_max_entries=100000,
-            trace_alloc_record_context=True,
-        )
-
     """Setup model and optimizer."""
     needs_reference_model = (
         (
@@ -1282,6 +1268,7 @@ def train_step(
     optimizer,
     lr_scheduler,
     reference_model=None,
+    profile_range=nullcontext,
 ):
     """Single training step."""
     # Pipeline parallelism schedules forward/backward/step
@@ -1290,80 +1277,45 @@ def train_step(
             neox_args=neox_args, timers=timers, model=model, data_iterator=data_iterator
         )
         reduce_metrics = reduced_loss
-        if (
-            neox_args.memory_profiling
-            and neox_args.iteration >= neox_args.profile_step_start
-            and neox_args.iteration <= neox_args.profile_step_stop
-            and torch.distributed.get_rank() == 0
-        ):
-            save_snapshot(neox_args)
     else:
         losses = []
         metric_dicts = defaultdict(list)
         for _ in range(neox_args.gradient_accumulation_steps):
             # Forward model for one step.
             timers("forward").start()
-            loss, metric_dict = forward_step(
-                neox_args=neox_args,
-                timers=timers,
-                data_iterator=data_iterator,
-                model=model,
-                is_train=True,
-                reference_model=reference_model,
-            )
+            with profile_range("Forward pass"):
+                loss, metric_dict = forward_step(
+                    neox_args=neox_args,
+                    timers=timers,
+                    data_iterator=data_iterator,
+                    model=model,
+                    is_train=True,
+                    profile_range=profile_range,
+                    reference_model=reference_model,
+                )
             timers("forward").stop()
             losses.append(loss)
             for key in metric_dict.keys():
                 metric_dicts[key].append(metric_dict[key])
             # Calculate gradients, reduce across processes, and clip.
-            if (
-                neox_args.profile
-                and neox_args.iteration >= neox_args.profile_step_start
-                and neox_args.iteration <= neox_args.profile_step_stop
-            ):
-                torch.cuda.nvtx.range_push(f"Backward pass")
-            timers("backward").start()
-            backward_step(
-                neox_args=neox_args,
-                timers=timers,
-                optimizer=optimizer,
-                model=model,
-                loss=loss,
-            )
-            timers("backward").stop()
-            if (
-                neox_args.profile
-                and neox_args.iteration >= neox_args.profile_step_start
-                and neox_args.iteration <= neox_args.profile_step_stop
-            ):
-                torch.cuda.nvtx.range_pop()
+            with profile_range("Backward pass"):
+                timers("backward").start()
+                backward_step(
+                    neox_args=neox_args,
+                    timers=timers,
+                    optimizer=optimizer,
+                    model=model,
+                    loss=loss,
+                )
+                timers("backward").stop()
             # Update parameters.
-            if (
-                neox_args.profile
-                and neox_args.iteration >= neox_args.profile_step_start
-                and neox_args.iteration <= neox_args.profile_step_stop
-            ):
-                torch.cuda.nvtx.range_push(f"Optimizer step")
-
-            timers("optimizer").start()
-            if neox_args.deepspeed:
-                model.step()
-            else:
-                raise ValueError("Must be using deepspeed to run neox")
-            timers("optimizer").stop()
-            if (
-                neox_args.profile
-                and neox_args.iteration >= neox_args.profile_step_start
-                and neox_args.iteration <= neox_args.profile_step_stop
-            ):
-                torch.cuda.nvtx.range_pop()
-            if (
-                neox_args.profile
-                and neox_args.iteration >= neox_args.profile_step_start
-                and neox_args.iteration <= neox_args.profile_step_stop
-                and torch.distributed.get_rank() == 0
-            ):
-                save_snapshot(neox_args)
+            with profile_range("Optimizer step"):
+                timers("optimizer").start()
+                if neox_args.deepspeed:
+                    model.step()
+                else:
+                    raise ValueError("Must be using deepspeed to run neox")
+                timers("optimizer").stop()
         # reduces metrics across machines for logging
         reduce_metrics = {
             key: reduce_losses(metric_dicts[key]).mean() for key in metric_dicts.keys()
@@ -1435,6 +1387,7 @@ def train(
     train_data_iterator,
     valid_data_iterator,
     valid_eval_weights=None,
+    profiler=None,
 ):
     """Train the model function."""
 
@@ -1489,94 +1442,73 @@ def train(
     if neox_args.do_valid and iteration == 0 and is_eval_iter(neox_args, iteration):
         evaluate_valid(iteration)
 
-    if neox_args.profile:
-        schedule = torch.profiler.schedule(
-            wait=neox_args.profile_step_start,
-            warmup=1,
-            active=neox_args.profile_step_stop - neox_args.profile_step_start,
-        )
-        prof = torch.profiler.profile(
-            schedule=schedule,
-            on_trace_ready=torch.profiler.tensorboard_trace_handler(
-                neox_args.tensorboard_dir
-            ),
-            record_shapes=True,
-            profile_memory=True,
-            with_flops=True,
-            with_modules=True,
-            with_stack=True,
-        )
-        prof.start()
-    while iteration < neox_args.train_iters:
-        if neox_args.profile:
-            prof.step()
-        if neox_args.profile and iteration == neox_args.profile_step_start:
-            torch.cuda.cudart().cudaProfilerStart()
-        loss_dict, skipped_iter = train_step(
-            neox_args=neox_args,
-            timers=timers,
-            data_iterator=train_data_iterator,
-            model=model,
-            optimizer=optimizer,
-            lr_scheduler=lr_scheduler,
-            reference_model=reference_model,
-        )
-        if neox_args.profile and iteration == neox_args.profile_step_stop:
-            torch.cuda.cudart().cudaProfilerStop()
-            prof.stop()
-        iteration += 1
-        neox_args.iteration = iteration
-        if neox_args.precision == "fp16":
-            overflow_monitor.check(skipped_iter)  # check for repeated overflow
-        if neox_args.log_gradient_noise_scale:  # log noise scale if applicable
-            noise_scale_logger.update()
+    capture = TrainingProfiler(neox_args) if profiler is None else nullcontext(profiler)
+    with capture as profiler:
+        while iteration < neox_args.train_iters:
+            with profiler.step(iteration) as profile_range:
+                loss_dict, skipped_iter = train_step(
+                    neox_args=neox_args,
+                    timers=timers,
+                    profile_range=profile_range,
+                    data_iterator=train_data_iterator,
+                    model=model,
+                    optimizer=optimizer,
+                    lr_scheduler=lr_scheduler,
+                    reference_model=reference_model,
+                )
+            iteration += 1
+            neox_args.iteration = iteration
+            if neox_args.precision == "fp16":
+                overflow_monitor.check(skipped_iter)  # check for repeated overflow
+            if neox_args.log_gradient_noise_scale:  # log noise scale if applicable
+                noise_scale_logger.update()
 
-        # get learning rate (if present) - if doing soft prompt tuning + pipe parallel, you
-        # may have no tunable parameters on a specific rank
-        if optimizer.param_groups:
-            lr = optimizer.param_groups[0].get("lr", 0)
-        else:
-            lr = 0
+            # get learning rate (if present) - if doing soft prompt tuning + pipe parallel, you
+            # may have no tunable parameters on a specific rank
+            if optimizer.param_groups:
+                lr = optimizer.param_groups[0].get("lr", 0)
+            else:
+                lr = 0
 
-        # Logging.
-        report_memory_flag = training_log(
-            neox_args=neox_args,
-            timers=timers,
-            loss_dict=loss_dict,
-            total_loss_dict=total_loss_dict,
-            learning_rate=lr,
-            iteration=iteration,
-            loss_scale=optimizer.cur_scale if neox_args.precision == "fp16" else None,
-            report_memory_flag=report_memory_flag,
-            skipped_iter=skipped_iter,
-            model=model,
-            optimizer=optimizer,
-            noise_scale_logger=noise_scale_logger,
-        )
-
-        # Checkpointing
-        if neox_args.save and is_save_iter(neox_args, iteration):
-            save_checkpoint(
+            # Logging.
+            report_memory_flag = training_log(
                 neox_args=neox_args,
+                timers=timers,
+                loss_dict=loss_dict,
+                total_loss_dict=total_loss_dict,
+                learning_rate=lr,
                 iteration=iteration,
+                loss_scale=optimizer.cur_scale if neox_args.precision == "fp16" else None,
+                report_memory_flag=report_memory_flag,
+                skipped_iter=skipped_iter,
                 model=model,
                 optimizer=optimizer,
-                lr_scheduler=lr_scheduler,
+                noise_scale_logger=noise_scale_logger,
             )
-        # Evaluation
-        if neox_args.do_valid and is_eval_iter(neox_args, iteration):
-            evaluate_valid(iteration)
 
-        if neox_args.exit_interval and iteration % neox_args.exit_interval == 0:
-            torch.distributed.barrier()
-            time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            rank = torch.distributed.get_rank()
-            print_rank_0(
-                "rank: {} | time: {} | exiting the program at iteration {}".format(
-                    rank, time_str, iteration
+            # Checkpointing
+            if neox_args.save and is_save_iter(neox_args, iteration):
+                save_checkpoint(
+                    neox_args=neox_args,
+                    iteration=iteration,
+                    model=model,
+                    optimizer=optimizer,
+                    lr_scheduler=lr_scheduler,
                 )
-            )
-            sys.exit()
+            # Evaluation
+            if neox_args.do_valid and is_eval_iter(neox_args, iteration):
+                evaluate_valid(iteration)
+
+            if neox_args.exit_interval and iteration % neox_args.exit_interval == 0:
+                torch.distributed.barrier()
+                time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                rank = torch.distributed.get_rank()
+                print_rank_0(
+                    "rank: {} | time: {} | exiting the program at iteration {}".format(
+                        rank, time_str, iteration
+                    )
+                )
+                sys.exit()
 
     return iteration
 
@@ -1822,15 +1754,3 @@ def evaluate_and_print_results(
         iteration=iteration,
         chart_name=chart_name,
     )
-
-
-def save_snapshot(neox_args):
-    assert (
-        neox_args.memory_profiling_path is not None
-    ), "Must pass memory_profiling_path config arg to use profiling"
-    snapshot = torch.cuda.memory._snapshot()
-    snapshot_path = os.path.join(neox_args.memory_profiling_path)
-    if not os.path.exists(snapshot_path):
-        os.makedirs(snapshot_path)
-    with open(os.path.join(snapshot_path, "mem_snapshot.pickle"), "wb") as f:
-        dump(snapshot, f)

@@ -1661,6 +1661,12 @@ class NeoXArgs(*BASE_CLASSES):
         if not self.deepspeed:
             return False
 
+        if self.profile or self.memory_profiling:
+            if not 0 <= self.profile_step_start <= self.profile_step_stop:
+                raise ValueError("Expected 0 <= profile_step_start <= profile_step_stop")
+        if self.memory_profiling and not self.memory_profiling_path:
+            raise ValueError("memory_profiling requires memory_profiling_path")
+
         for name, valid in (
             ("temperature", self.temperature >= 0),
             ("top_k", self.top_k >= 0),
