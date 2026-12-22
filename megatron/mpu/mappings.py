@@ -251,9 +251,9 @@ def _gather_along_seq_dim(input_, seq_dim):
         )
     else:
         input_ = input_.contiguous()
-        rank = get_model_parallel_rank()
+        # all_gather writes every slot, including the local one. Keep the input
+        # untouched in case the preceding layer saved it for backward.
         tensor_list = [torch.empty_like(input_) for _ in range(world_size)]
-        tensor_list[rank] = input_
         torch.distributed.all_gather(
             tensor_list, input_, group=get_model_parallel_group()
         )
