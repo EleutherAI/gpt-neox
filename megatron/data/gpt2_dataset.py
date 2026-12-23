@@ -343,26 +343,35 @@ def _build_index_mappings(
                 np_rng.shuffle(temp_shuffle_idx)
                 running_length = 0
                 curr_shuffle_idx = 0
+                # Documents skipped in a row; a full pass of skips means none can be used.
+                num_skipped = 0
                 while len(sample_idx) < num_samples:
-                    if not allow_chopped:
-                        # +1 since we shift left/right by 1
-                        if sizes[temp_shuffle_idx[curr_shuffle_idx]] > seq_length + 1:
-                            curr_shuffle_idx += 1
-                            continue
+                    doc = temp_shuffle_idx[curr_shuffle_idx]
+                    # Advance (and reshuffle at the end of a pass) before the skip
+                    # checks, so skipping the last document of a pass also wraps.
+                    curr_shuffle_idx += 1
+                    if curr_shuffle_idx == len(documents):
+                        curr_shuffle_idx = 0
+                        np_rng.shuffle(temp_shuffle_idx)
+                    # +1 since we shift left/right by 1
+                    skip = not allow_chopped and sizes[doc] > seq_length + 1
                     # First, check if we need to skip this item...
-                    if label_dataset is not None:
-                        if np.all(
-                            label_dataset.get(temp_shuffle_idx[curr_shuffle_idx])[
-                                : seq_length + 1
-                            ]
-                            == -100
-                        ):
-                            curr_shuffle_idx += 1
-                            continue
-                    doc_length = sizes[temp_shuffle_idx[curr_shuffle_idx]]
+                    if not skip and label_dataset is not None:
+                        skip = np.all(label_dataset.get(doc)[: seq_length + 1] == -100)
+                    if skip:
+                        num_skipped += 1
+                        if num_skipped >= len(documents):
+                            raise ValueError(
+                                f"No usable documents for the {name} dataset: every "
+                                "document is longer than seq_length + 1 with "
+                                "allow_chopped=False, or has only masked labels."
+                            )
+                        continue
+                    num_skipped = 0
+                    doc_length = sizes[doc]
                     if running_length == 0:
                         sample_idx.append(np.array([len(doc_idx), 0]))
-                        doc_idx.append(temp_shuffle_idx[curr_shuffle_idx])
+                        doc_idx.append(doc)
                         running_length += doc_length
                     else:
                         if running_length + doc_length > (seq_length + 1):
@@ -370,11 +379,7 @@ def _build_index_mappings(
                             sample_idx.append(np.array([len(doc_idx), 0]))
                         else:
                             running_length += doc_length
-                        doc_idx.append(temp_shuffle_idx[curr_shuffle_idx])
-                    curr_shuffle_idx += 1
-                    if curr_shuffle_idx == len(documents):
-                        curr_shuffle_idx = 0
-                        np_rng.shuffle(temp_shuffle_idx)
+                        doc_idx.append(doc)
                 sample_idx.append(np.array([len(doc_idx), 0]))
                 np.save(doc_idx_filename, doc_idx, allow_pickle=True)
                 np.save(sample_idx_filename, sample_idx, allow_pickle=True)
