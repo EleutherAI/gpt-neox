@@ -1,0 +1,44 @@
+# Based on https://huggingface.co/HuggingFaceTB/SmolLM2-135M/blob/main/config.json
+# and https://github.com/huggingface/smollm/blob/main/text/pretraining/smollm2/config_smollm2_135M.yaml
+#
+# Same shape as SmolLM-135M.
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (3)
+  "model_parallel_size": 1,
+  # The SmolLM tokenizer has 49,152 tokens, so no extra padding is needed and
+  # the embedding matches HF for model_parallel_size 1 and 3.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings
+  "num_layers": 30,
+  "hidden_size": 576,
+  "intermediate_size": 4608, # 1536*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 9, # head_dim 64
+  "num_kv_heads": 3,
+  "seq_length": 2048,
+  "max_position_embeddings": 2048,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 10000,
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 30]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/SmolLM2-135M/tokenizer.json",
+
+  "init_method_std": 0.041666666666666664 # 1/sqrt(hidden_size), as in training
+}

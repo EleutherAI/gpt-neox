@@ -173,22 +173,24 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "layernorm",
         "rmsnorm",
         "non_parametric_layernorm",
+        "non_parametric_rmsnorm",
         "scalenorm",
         "te_rmsnorm",
         "te_layernorm",
     ] = "layernorm"
     """
-    Normalization layer to use. Choose from "layernorm", "rmsnorm", "non_parametric_layernorm", "scalenorm", "te_rmsnorm", "te_layernorm".
+    Normalization layer to use. Choose from "layernorm", "rmsnorm", "non_parametric_layernorm", "non_parametric_rmsnorm", "scalenorm", "te_rmsnorm", "te_layernorm".
+    The non-parametric variants have no learned weight or bias.
     """
 
     layernorm_fusion: bool = False
     """
-    Use the fused layer norm kernel when `norm` or `qk_norm` is `layernorm`.
+    Use the fused layer norm kernel when `norm`, `qk_norm` or `v_norm` is `layernorm`.
     """
 
     rmsnorm_fusion: bool = False
     """
-    Use the fused RMS norm kernel when `norm` or `qk_norm` is `rmsnorm`.
+    Use the fused RMS norm kernel when `norm`, `qk_norm` or `v_norm` is `rmsnorm`.
     """
 
     use_qk_norm: bool = False
@@ -200,6 +202,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "layernorm",
         "rmsnorm",
         "non_parametric_layernorm",
+        "non_parametric_rmsnorm",
         "scalenorm",
         "te_rmsnorm",
         "te_layernorm",
@@ -245,6 +248,51 @@ class NeoXArgsModel(NeoXArgsTemplate):
     when `use_qk_norm` is set. When False, query and key share a single norm.
     GQA/MQA with "across_heads" QK normalization requires this to be True because
     the query and key norm parameter shapes differ; otherwise an error is raised.
+    """
+
+    use_v_norm: bool = False
+    """
+    Normalize the attention values right after the V projection, the way
+    `use_qk_norm` normalizes queries and keys (e.g. Gemma 4). V is normalized
+    before it is written to the KV cache. Not supported with `te_mha` /
+    `te_fp8_mha`.
+    """
+
+    v_norm: Literal[
+        "layernorm",
+        "rmsnorm",
+        "non_parametric_layernorm",
+        "non_parametric_rmsnorm",
+        "scalenorm",
+        "te_rmsnorm",
+        "te_layernorm",
+    ] = None
+    """
+    Normalization to use for V. When unset, this inherits `norm`, as `qk_norm`
+    does. It does not have to match the Q/K normalization; Gemma 4, for example,
+    uses "non_parametric_rmsnorm" for V alongside a learned RMSNorm for Q/K.
+    Requires `use_v_norm`.
+    """
+
+    v_norm_type: Literal["per_head", "across_heads"] = "per_head"
+    """
+    How to apply V Normalization when `use_v_norm` is set. Choose from:
+        - "per_head": normalize each head independently over the head dimension,
+          i.e. over [*, H], with one set of norm weights shared by all heads.
+        - "across_heads": normalize over all of this rank's KV heads jointly,
+          i.e. over [*, N_kv * H]. Under tensor parallelism this is rank-local
+          by default; enable `v_norm_across_tp` to compute the normalization
+          statistics over the full TP-sharded V projection.
+    """
+
+    v_norm_across_tp: bool = False
+    """
+    Compute full-projection V normalization statistics across tensor-parallel
+    ranks when `v_norm_type` is "across_heads", like `qk_norm_across_tp` does
+    for Q and K. Requires `use_v_norm`. Fused and Transformer Engine V norms are
+    not supported with this flag because their kernels compute statistics
+    internally; select a native `v_norm`, disable norm fusion, or leave this
+    flag disabled.
     """
 
     layernorm_epsilon: float = 1.0e-5
@@ -336,14 +384,23 @@ class NeoXArgsModel(NeoXArgsTemplate):
         "swiglu",
         "bilinear",
         "glu",
+        "gegelu",
+        "squared_relu",
     ] = "gelu"
     """
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu"]
+    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
+
+    "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
     """
 
     use_flashattn_swiglu: bool = False
     """
     Use flash attention's version of swiglu
+    """
+
+    gegelu_limit: float = None
+    """
+    Clamping bound for activation="gegelu" (Phi-3-small uses 20). The gate half is clamped to at most gegelu_limit and the linear half to [-gegelu_limit, gegelu_limit]; infinite values are left unclamped. None (the default) disables clamping. Must be positive, and can only be set with activation="gegelu".
     """
 
     scaled_upper_triang_masked_softmax_fusion: bool = False
@@ -379,6 +436,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
     fp16_lm_cross_entropy: bool = False
     """
     Move the cross entropy unreduced loss calculation for lm head to fp16.
+    With a nonzero z_loss, training computes it in fp32.
     """
 
     cross_entropy_fusion: bool = False
@@ -445,6 +503,12 @@ class NeoXArgsModel(NeoXArgsTemplate):
     rotary_pct: float = 1.0
     """
     pct of hidden dims to apply rotary positional embedding to
+    """
+
+    rotary_proportional: bool = False
+    """
+    With partial RoPE (0 < rotary_pct < 1), space the rotary frequencies as for a full head
+    instead of the rotated width, so the rotated dimensions keep the full head's highest frequencies.
     """
 
     rotary_emb_base: int = 10000
@@ -531,6 +595,19 @@ class NeoXArgsModel(NeoXArgsTemplate):
       x = x + attn(y) + mlp(y)
     """
 
+    residual_stream_multiplier: float = 1.0
+    """
+    Multiply the residual stream by this value at each residual add in transformer layers:
+      x = residual_stream_multiplier * x + residual_branch_multiplier * branch(x)
+    """
+
+    residual_branch_multiplier: float = 1.0
+    """
+    Multiply the attention and MLP outputs, including their biases, by this value before each
+    residual add in transformer layers (see residual_stream_multiplier). Under completep it also
+    multiplies the depth multiplier. Granite's HF residual_multiplier maps to this.
+    """
+
     use_bias_in_norms: bool = True
     """
     If false, norms (e.g. LayerNorm) will not have bias terms
@@ -546,6 +623,11 @@ class NeoXArgsModel(NeoXArgsTemplate):
     use_bias_in_mlp: bool = True
     """
     If false, mlps will not have bias terms
+    """
+    use_bias_in_output_layer: bool = False
+    """
+    Add a bias to the output layer (LM head), as in Phi-2 and GPT-J. Requires no_weight_tying=True.
+    Under mup and completep the bias is not scaled with width.
     """
 
     soft_prompt_tuning: dict = None
@@ -631,7 +713,8 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     te_layernorm_mlp: bool = False
     """
-    Use TransformerEngine for LayerNormMLP layer.
+    Use TransformerEngine's LayerNormMLP for dense MLP layers. MoE layers keep a separate
+    post-attention norm.
     """
 
     te_mha: bool = False
@@ -976,11 +1059,6 @@ class NeoXArgsOther(NeoXArgsTemplate):
     If set to True, initialize_megatron() skips DDP initialization and returns function to complete it instead. Also turns on use-cpu-initialization flag. This is for external DDP manager.
     """
 
-    short_seq_prob: float = 0.1
-    """
-    Probability of producing a short sequence.
-    """
-
     eod_mask_loss: bool = False
     """
     Mask loss for the end of document tokens.
@@ -1321,7 +1399,9 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     z_loss: float = 0.0
     """
-    Z-loss parameter, only implemented for RM training currently.
+    Z-loss coefficient for language-model and reward-model training; 0.0 disables it. Evaluation
+    reports the loss without Z-loss. With a nonzero coefficient, training logs train/lm_loss without
+    Z-loss, train/z_loss (the raw penalty) and train/lm_loss_with_z_loss.
     https://arxiv.org/pdf/2204.02311
     https://arxiv.org/pdf/2309.10305
     """
@@ -1422,7 +1502,9 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     no_save_optim: bool = False
     """
-    Do not save current optimizer.
+    Do not save optimizer or lr scheduler states in checkpoints. With fp16 or bf16 this also leaves out the fp32 master weights.
+    Not supported with ZeRO-3 or ZeRO NVMe optimizer offload.
+    Load these checkpoints with `no_load_optim: true` for inference, or with `finetune: true` to train from their weights.
     """
 
     no_save_rng: bool = False
@@ -1432,7 +1514,8 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     no_load_optim: bool = False
     """
-    Do not load optimizer when loading checkpoint.
+    Do not load optimizer or lr scheduler states, for inference. NeoX then builds a dummy SGD optimizer
+    with learning rate 0, so use `finetune: true` instead to train from checkpoint weights.
     """
 
     no_load_rng: bool = False
@@ -1442,7 +1525,8 @@ class NeoXArgsTraining(NeoXArgsTemplate):
 
     finetune: bool = False
     """
-    Load model for finetuning. Do not load optimizer or rng state from checkpoint and set iteration to 0. Assumed when loading a release checkpoint.
+    Load checkpoint weights and start training at iteration 0. Optimizer, learning-rate scheduler,
+    and RNG states start fresh.
     """
 
     batch_size: int = None
@@ -1518,6 +1602,11 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Dropout probability for hidden state transformer.
     """
 
+    embedding_dropout: float = None
+    """
+    Dropout probability for the input embeddings. Defaults to hidden_dropout.
+    """
+
     weight_decay: float = 0.1
     """
     Weight decay coefficient for L2 regularization.
@@ -1550,8 +1639,8 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Parameters marked `_no_weight_decay` in code, such as Mamba's `A_log` and `D`,
     are always exempt.
 
-    Changing the list changes the optimizer's parameter groups, so a run that resumes
-    from a checkpoint saved with a different list needs `no_load_optim: true`.
+    Changing the list can change the optimizer's parameter groups. To train from a checkpoint
+    with different groups, set `finetune: true`.
     """
 
     checkpoint_activations: bool = False
@@ -1758,7 +1847,15 @@ class NeoXArgsMoE(NeoXArgsTemplate):
 
     moe_expert_interval: int = 1
     """
-    Have one MoE layer every expert_interval layers
+    Have one MoE layer every expert_interval layers. Ignored when moe_layer_indices is set.
+    """
+
+    moe_layer_indices: list = None
+    """
+    Zero-based global decoder layer indices (0 to num_layers - 1) that use an MoE block instead of a dense MLP,
+    e.g. [1, 3, 5]. Overrides moe_expert_interval when set. If None, moe_expert_interval decides which layers use MoE.
+    Each index must be unique and point to a transformer layer (not a gmlp, amlp, rwkv or mamba layer).
+    Ignored when moe_num_experts is 1.
     """
 
     moe_top_k: int = 1
@@ -1772,11 +1869,6 @@ class NeoXArgsMoE(NeoXArgsTemplate):
     TopK is only intended for inference/eval: it does not apply a load balancing loss,
     so configuring it with moe_num_experts > 1 logs a warning that training with it
     will silently produce a poorly balanced MoE model.
-    """
-
-    moe_lbl_in_fp32: bool = False
-    """
-    Whether to compute the load balancing loss in fp32.
     """
 
     moe_jitter_eps: float = None

@@ -46,7 +46,9 @@ def depth_alpha(neox_args):
 
 
 def residual_multiplier(neox_args):
-    return depth_mult(neox_args) ** -depth_alpha(neox_args)
+    return neox_args.residual_branch_multiplier * depth_mult(neox_args) ** -depth_alpha(
+        neox_args
+    )
 
 
 def output_multiplier(neox_args):

@@ -1,0 +1,83 @@
+# Based on https://huggingface.co/Aleph-Alpha/Pharia-1-LLM-7B-control-hf/blob/main/config.json
+#
+# Stage 1 of Pharia-1-LLM-7B pretraining (about 4.7T tokens); 7B-stage2.yml
+# continues from its final checkpoint. Training settings follow Aleph Alpha's
+# Pharia-1-LLM blog post
+# (https://aleph-alpha.com/introducing-pharia-1-llm-transparent-and-compliant/),
+# the iteration counts in the model card, and the Scaling codebase Pharia was
+# trained with (https://github.com/Aleph-Alpha-Research/scaling).
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (4)
+  "model_parallel_size": 1,
+  # The Pharia tokenizer has 128,000 tokens (a multiple of 1,024), so no extra
+  # padding is needed and the embedding matches HF for any valid
+  # model_parallel_size.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings
+  "num_layers": 27,
+  "hidden_size": 4608,
+  "intermediate_size": 18432,
+  "num_attention_heads": 36, # head_dim 128
+  "num_kv_heads": 4,
+  "seq_length": 8192,
+  "max_position_embeddings": 8192,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 1000000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 27]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": true,
+  "use_bias_in_attn_linear": true,
+  "use_bias_in_mlp": true,
+  # Unfused GELU is exact, matching HF Pharia
+  "activation": "gelu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/pharia-1-llm/tokenizer.json",
+
+  # Scaling's standard (non-MuP) init: normal with std = sqrt(2 / (5 * hidden_size))
+  # for every weight, including the embeddings and the output layer
+  "init_method": "small_init",
+  "output_layer_init_method": "small_init",
+
+  # Stage 1 of pretraining: linear warmup over 2,000 steps to 3e-4, then cosine
+  # decay to 0 over the rest of the 582,000 steps. Betas, eps and gradient
+  # clipping aren't published; these are Scaling's defaults.
+  "optimizer": {
+    "type": "Adam",
+    "params": {
+      "lr": 0.0003,
+      "betas": [0.9, 0.95],
+      "eps": 1.0e-8
+    }
+  },
+  "min_lr": 0.0,
+  "weight_decay": 0.1,
+  "gradient_clipping": 1.0,
+
+  # Pharia also warmed the sequence length up from 512 to 2,048 to 8,192 over
+  # the first few thousand steps and cut the LR ad hoc around step 350,000.
+  # Neither schedule was published, so both are left out here.
+  "train_iters": 582000,
+  "lr_decay_iters": 582000,
+  "lr_decay_style": "cosine",
+  "warmup": 0.003436426116838488, # 2,000 steps
+
+  # 1,024 sequences of 8,192 tokens (about 8.4M tokens) per step, split across
+  # data-parallel GPUs. Raise gradient_accumulation_steps to shrink the
+  # per-GPU micro batch.
+  "train_batch_size": 1024,
+
+  "precision": "bfloat16"
+}
