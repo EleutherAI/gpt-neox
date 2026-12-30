@@ -938,9 +938,8 @@ def shift_and_wrap_data_loaders(neox_args, data_loaders, loop=True):
         )
 
     def loop_iterator(data_loader):
-        # Re-iterate the loader on every pass. itertools.cycle would keep a copy of
-        # every batch of the first pass in memory, and would replay only the
-        # batches after the resume point instead of restarting the dataset.
+        # itertools.cycle would keep every batch of the first pass in memory, and
+        # would replay only the batches after the resume point.
         while True:
             for x in data_loader:
                 yield x
