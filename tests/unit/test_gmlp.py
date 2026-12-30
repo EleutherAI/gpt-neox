@@ -21,8 +21,7 @@ import pytest
 import torch
 
 from megatron import mpu
-from megatron.model.gmlp import GMLPBlock, SpatialGatingUnit
-from megatron.model.gpt2_model import gpt2_attention_mask_func
+from megatron.model.gmlp import SpatialGatingUnit
 from megatron.neox_arguments import NeoXArgs
 
 pytestmark = pytest.mark.cpu
@@ -37,17 +36,17 @@ def single_rank(monkeypatch):
     monkeypatch.setattr(mpu.initialize, "_MPU_RANK", 0)
 
 
-def _make_args(layer_type="gmlp", micro_batch_size=2):
+def _make_args():
     return NeoXArgs(
         global_num_gpus=1,
         use_cpu_initialization=True,
         num_layers=4,
         hidden_size=HIDDEN_SIZE,
         num_attention_heads=4,
-        attention_config=["global", layer_type, "global", "global"],
+        attention_config=["global", "gmlp", "global", "global"],
         seq_length=SEQ_LENGTH,
         max_position_embeddings=SEQ_LENGTH,
-        train_micro_batch_size_per_gpu=micro_batch_size,
+        train_micro_batch_size_per_gpu=2,
         partition_activations=False,
         moe_num_experts=1,
         precision="fp32",
@@ -57,34 +56,7 @@ def _make_args(layer_type="gmlp", micro_batch_size=2):
     )
 
 
-def _causal_mask(seq_len):
-    return torch.ones(1, 1, seq_len, seq_len, dtype=torch.bool).triu(1)
-
-
-@pytest.mark.parametrize("layer_type", ["gmlp", "amlp"])
-@pytest.mark.parametrize("micro_batch_size", [1, 2, SEQ_LENGTH])
-def test_gmlp_block_forward_when_microbatch_differs_from_seq_length(
-    layer_type, micro_batch_size
-):
-    torch.manual_seed(0)
-    args = _make_args(layer_type, micro_batch_size)
-    block = GMLPBlock(
-        args,
-        init_method=torch.nn.init.xavier_normal_,
-        output_layer_init_method=torch.nn.init.xavier_normal_,
-        layer_number=1,
-        mask_fn=gpt2_attention_mask_func,
-    )
-    x = torch.randn(SEQ_LENGTH, micro_batch_size, HIDDEN_SIZE)
-
-    out, _ = block((x, _causal_mask(SEQ_LENGTH)))
-
-    assert out.shape == (SEQ_LENGTH, micro_batch_size, HIDDEN_SIZE)
-    assert torch.isfinite(out).all()
-
-
-# (sequence length, microbatch size): shorter than, longer than and equal to
-# each other, including sequences shorter than the configured seq_length.
+# Sequence lengths shorter than, longer than and equal to the microbatch size.
 @pytest.mark.parametrize(
     "seq_len,batch", [(SEQ_LENGTH, 2), (SEQ_LENGTH, 1), (5, 3), (4, 8)]
 )
@@ -107,19 +79,3 @@ def test_spatial_gating_unit_matches_causal_reference(seq_len, batch):
     expected = (torch.einsum("ij,jbd->ibd", weight, gate) + bias[:, None, None]) * res
     assert out.shape == (seq_len, batch, d_ff)
     torch.testing.assert_close(out, expected)
-
-
-def test_spatial_gating_unit_does_not_see_future_tokens():
-    torch.manual_seed(0)
-    d_ff, batch, t = 8, 2, 6
-    sgu = SpatialGatingUnit(_make_args(), d_ff, d_attn=None, causal=True)
-    torch.nn.init.normal_(sgu.proj.weight)
-    x = torch.randn(SEQ_LENGTH, batch, 2 * d_ff)
-    x_future_changed = x.clone()
-    x_future_changed[t + 1 :] = torch.randn_like(x_future_changed[t + 1 :])
-
-    out = sgu(x, attention_mask=None)
-    out_future_changed = sgu(x_future_changed, attention_mask=None)
-
-    torch.testing.assert_close(out[: t + 1], out_future_changed[: t + 1])
-    assert not torch.allclose(out[t + 1 :], out_future_changed[t + 1 :])

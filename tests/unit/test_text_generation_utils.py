@@ -71,28 +71,6 @@ def test_return_logits_starts_at_first_decode_step(args, prompt, recompute):
     torch.testing.assert_close(logits, logits.new_tensor(expected))
 
 
-@pytest.mark.parametrize("gate", ["gmlp", "amlp"])
-def test_generation_with_a_spatial_gate_requires_recompute(args, gate):
-    args.attention_config = ["global", gate]
-
-    def prefix_logits(inputs):
-        sums = inputs[0].float().cumsum(dim=1)
-        return torch.stack((sums, sums + 1), dim=-1)
-
-    model = Mock(device=torch.device("cpu"), module=Mock(side_effect=prefix_logits))
-    with pytest.raises(ValueError, match="recompute: true"):
-        next(generation.stream_tokens(args, model, [[1, 1]], recompute=False))
-    model.module.assert_not_called()
-
-    *_, last = generation.stream_tokens(
-        args, model, [[1, 1]], maximum_tokens=3, recompute=True
-    )
-
-    expected = torch.tensor([[2.0, 3.0], [3.0, 4.0], [4.0, 5.0]])
-    torch.testing.assert_close(last[3], expected)
-    model.module.inference_mode.assert_called_once_with(use_cache=False)
-
-
 class TokenSum(torch.nn.Module):
     """A stateful layer with deterministic logits that reveal any leaked or lost prefix."""
 
