@@ -339,8 +339,7 @@ def _build_index_mappings(
                 sample_idx = []
                 doc_idx = []
                 # Iterate over files until we have enough samples.
-                # Shuffle this split's own document ids (e.g. the valid/test
-                # range of a train/valid/test split), not positions 0..n-1.
+                # Shuffle this split's document IDs, not positions 0..n-1.
                 temp_shuffle_idx = np.array(documents, copy=True)
                 np_rng.shuffle(temp_shuffle_idx)
                 running_length = 0
