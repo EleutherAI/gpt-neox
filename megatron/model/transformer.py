@@ -30,10 +30,6 @@ import packaging.version
 from importlib.metadata import version
 
 from .norms import get_norm
-from megatron.neox_arguments.arguments import (
-    _SANDWICH_NORM_PLACEMENTS,
-    _validate_norm_placement_args,
-)
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
@@ -1387,9 +1383,8 @@ class ParallelTransformerLayer(nn.Module):
         super().__init__()
         self.layer_number = layer_number
         self.neox_args = neox_args
-        _validate_norm_placement_args(neox_args)
         self.norm_placement = neox_args.norm_placement
-        self.sandwich_norm = self.norm_placement in _SANDWICH_NORM_PLACEMENTS
+        self.sandwich_norm = self.norm_placement.startswith("sandwich")
 
         norm, eps = get_norm(neox_args)
 
@@ -1512,15 +1507,6 @@ class ParallelTransformerLayer(nn.Module):
                 output_layer_init_method=output_layer_init_method,
             )
 
-        # Native row-parallel biases are replicated but are added to sequence-
-        # sharded outputs in these paths, so sum their gradients across TP ranks.
-        if self.norm_placement != "pre_norm" and neox_args.sequence_parallel:
-            for module in self.modules():
-                if isinstance(module, mpu.RowParallelLinear) and module.bias is not None:
-                    module.bias.register_hook(
-                        reduce_weight_grads_from_model_parallel_region
-                    )
-
         self.layer_past = None  # used to cache k/v pairs in inference
 
     def _get_bias_dropout(self):
@@ -1596,7 +1582,9 @@ class ParallelTransformerLayer(nn.Module):
         )
         if not self.gpt_j_residual:
             mlp_input = (
-                self.post_attention_layernorm(residual) if self.sandwich_norm else residual
+                self.post_attention_layernorm(residual)
+                if self.sandwich_norm
+                else residual
             )
             residual = _scale_stream(residual, self.residual_stream_multiplier)
 

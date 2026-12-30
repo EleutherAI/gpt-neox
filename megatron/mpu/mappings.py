@@ -204,7 +204,9 @@ def _reduce_scatter_along_seq_dim(input_, seq_dim):
     if seq_dim == 0:
         # reduce_scatter_tensor is faster but only works correctly on dimension 0
         dim_size[seq_dim] = dim_size[seq_dim] // world_size
-        output = torch.empty(dim_size, dtype=input_.dtype, device=input_.device)
+        output = torch.empty(
+            dim_size, dtype=input_.dtype, device=torch.cuda.current_device()
+        )
         torch.distributed.reduce_scatter_tensor(
             output, input_.contiguous(), group=get_model_parallel_group()
         )
@@ -241,7 +243,9 @@ def _gather_along_seq_dim(input_, seq_dim):
 
     if seq_dim == 0:
         # reduce_gather_tensor is faster but only works correctly on dimension 0
-        output = torch.empty(dim_size, dtype=input_.dtype, device=input_.device)
+        output = torch.empty(
+            dim_size, dtype=input_.dtype, device=torch.cuda.current_device()
+        )
         torch.distributed.all_gather_into_tensor(
             output, input_.contiguous(), group=get_model_parallel_group()
         )
