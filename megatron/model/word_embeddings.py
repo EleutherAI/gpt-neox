@@ -57,17 +57,6 @@ class Embedding(torch.nn.Module):
         )  # if we are using sequence parallelism, then we'll want to scatter our inputs across the seqlen dim across TP ranks
 
         self.embedding_multiplier = neox_args.embedding_multiplier
-        self.embedding_multiplier_dtype_rounding = (
-            neox_args.embedding_multiplier_dtype_rounding
-        )
-        self._rounded_embedding_multipliers = (
-            {
-                dtype: torch.tensor(self.embedding_multiplier, dtype=dtype).item()
-                for dtype in (torch.float16, torch.bfloat16)
-            }
-            if self.embedding_multiplier_dtype_rounding
-            else {}
-        )
         self.mup_embedding_mult = (
             neox_args.mup_embedding_mult if neox_args.parameterization != "sp" else 1.0
         )
@@ -164,10 +153,7 @@ class Embedding(torch.nn.Module):
         # Embeddings.
         words_embeddings = self.word_embeddings(input_ids)
         if self.embedding_multiplier != 1.0:
-            mult = self._rounded_embedding_multipliers.get(
-                words_embeddings.dtype, self.embedding_multiplier
-            )
-            words_embeddings = words_embeddings * mult
+            words_embeddings = words_embeddings * self.embedding_multiplier
         if self.use_pos_emb and self.embedding_type in ["learned", "sinusoidal"]:
             if self.opt_pos_emb_offset:
                 # The caller supplies absolute positions, including cached decode steps.

@@ -18,7 +18,6 @@ from pathlib import Path
 import yaml
 import json
 import logging
-import math
 import copy
 import torch
 import argparse
@@ -1729,9 +1728,8 @@ class NeoXArgs(*BASE_CLASSES):
             "residual_stream_multiplier",
             "residual_branch_multiplier",
         ):
-            value = getattr(self, name)
-            if not (math.isfinite(value) and value > 0):
-                raise ValueError(f"{name} must be finite and greater than zero")
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be greater than zero")
 
         # Checks.
         if self.hidden_size % self.num_attention_heads != 0 and not (
