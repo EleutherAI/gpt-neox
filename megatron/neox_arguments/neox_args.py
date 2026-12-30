@@ -461,11 +461,9 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     attention_softmax_scale: float = None
     """
-    Factor that multiplies Q * K^T before the attention softmax, in place of the default
-    1 / sqrt(head_dim). Must be greater than zero. Gemma 2 and Gemma 3 use
-    query_pre_attn_scalar ** -0.5 (1/12 for Gemma 2 27B), and Gemma 4 uses 1.0. Applies to
-    global, flash and Transformer Engine attention, but not to the tiny attention in gMLP and
-    aMLP layers. Not supported with mup or completep, which set their own 1 / head_dim scale.
+    Multiply Q * K^T by this value in place of 1 / sqrt(head_dim). Gemma 2 and 3 use
+    query_pre_attn_scalar ** -0.5, and Gemma 4 uses 1.0. Supported with global and flash
+    attention, but not with mup, completep or Transformer Engine attention.
     """
 
     use_cpu_initialization: bool = False
