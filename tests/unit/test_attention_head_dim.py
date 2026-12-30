@@ -85,7 +85,9 @@ def test_flash_attention_matches_global(monkeypatch, num_kv_heads):
     torch.manual_seed(0)
     kwargs = dict(device="cuda", num_kv_heads=num_kv_heads, precision="bfloat16")
     reference = _attention(monkeypatch, **kwargs).bfloat16()
-    flash = _attention(monkeypatch, attention_config=["flash"], **kwargs).bfloat16()
+    flash = _attention(
+        monkeypatch, attention_config=[[["flash"], "all"]], **kwargs
+    ).bfloat16()
     flash.load_state_dict(reference.state_dict())
     reference.use_cache = flash.use_cache = False
     x = torch.randn(6, 2, 12, device="cuda", dtype=torch.bfloat16)
