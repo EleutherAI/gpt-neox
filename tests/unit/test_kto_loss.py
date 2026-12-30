@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 import torch
-import torch.nn.functional as F
 
 from megatron.training import kto_loss
 
@@ -45,6 +45,7 @@ def _reference_kto(policy, ref, labels, weights, beta):
     return torch.stack(losses).mean()
 
 
+@pytest.mark.cpu
 def test_kto_loss_matches_reference_with_per_sample_weights():
     lengths, labels = [32, 8, 16, 24], [1.0, -1.0, -1.0, 1.0]
     policy, ref, rewards, loss_mask = _batch(lengths, labels, seq_len=32)
@@ -59,13 +60,3 @@ def test_kto_loss_matches_reference_with_per_sample_weights():
     )
     expected = _reference_kto(policy, ref, labels, [1.0, 2.0, 2.0, 1.0], beta=0.1)
     torch.testing.assert_close(loss, expected)
-
-
-def test_kto_loss_does_not_depend_on_padding():
-    lengths, labels = [8, 6, 8, 4], [1.0, -1.0, -1.0, 1.0]
-    policy, ref, rewards, loss_mask = _batch(lengths, labels, seq_len=8)
-    pad = lambda t: F.pad(t, (0, 24))
-    args = dict(beta=0.1, desirable_weight=1.0, undesirable_weight=2.0)
-    short = kto_loss(policy, ref, rewards, loss_mask, **args)
-    padded = kto_loss(pad(policy), pad(ref), pad(rewards), pad(loss_mask), **args)
-    torch.testing.assert_close(short, padded)

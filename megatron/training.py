@@ -769,10 +769,6 @@ def forward_step(
             else:
                 print(f"REF LOGP: {ref_logp.clone().detach().mean()}")
             ref_logp = ref_logp * loss_mask
-            scaling = (rewards.sum(-1) > 0.001).float() * neox_args.kto_desirable_weight
-            scaling += (
-                rewards.sum(-1) < -0.001
-            ).float() * neox_args.kto_undesirable_weight
             pos_mask = (rewards > 0.001).float()
             neg_mask = (rewards < -0.001).float()
         chosen_maybe_tuple = model(
