@@ -316,19 +316,16 @@ def reduce_weight_grads_from_model_parallel_region(input_):
 def mark_norms_for_sequence_parallel_grad_sync(module, neox_args):
     """Iterate through the modules in our model, and for any "...Norm" classnames,
     register a hook on each of that module's parameters which will allreduce norms' weights' grads across
-    the model (sequence) parallel region. The bias of a RowParallelLinear is added after its
-    reduce-scatter, so it gets the same hook.
+    the model (sequence) parallel region. RowParallelLinear biases get the same hook.
     """
 
     if not neox_args.sequence_parallel:
         # if we aren't using sequence parallelism, this is a no-op
         return
 
-    from megatron.mpu import RowParallelLinear
-
     for module_ in module.modules():
         if (
-            isinstance(module_, RowParallelLinear)
+            isinstance(module_, mpu.RowParallelLinear)
             and module_.bias is not None
             and module_.bias.requires_grad
             and not module_.parallel_output

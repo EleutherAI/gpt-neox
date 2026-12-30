@@ -1,4 +1,4 @@
-# Copyright (c) 2025, EleutherAI
+# Copyright (c) 2026, EleutherAI
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,7 +18,6 @@ sequence and computes only that part of the bias gradient."""
 
 import pytest
 import torch
-import torch.distributed as dist
 
 from megatron.mpu import RowParallelLinear
 from megatron.model.utils import mark_norms_for_sequence_parallel_grad_sync
@@ -66,5 +65,6 @@ def _run_row_parallel_bias_grad_sync_test(rank, world_size, store_path):
             torch.testing.assert_close(layer.bias.grad, coefficients.sum(dim=(0, 1)))
 
 
+@pytest.mark.cpu
 def test_row_parallel_bias_grads_are_synced_with_sequence_parallel(tmp_path):
     _spawn_two_ranks(_run_row_parallel_bias_grad_sync_test, tmp_path)
