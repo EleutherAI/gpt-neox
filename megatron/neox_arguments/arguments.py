@@ -1704,7 +1704,7 @@ class NeoXArgs(*BASE_CLASSES):
                 )
             if {"flash", "flash_sliding"} & set(self.attention_config):
                 raise ValueError(
-                    "`attn_softmax_clipping` is not supported by flash attention."
+                    "`attn_softmax_clipping` is not supported by attention types: flash."
                 )
 
         # learning rate
