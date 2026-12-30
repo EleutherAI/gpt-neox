@@ -17,16 +17,11 @@ import torch
 from torch.nn import LayerNorm as LayerNorm
 
 
-def get_norm(neox_args, norm_type=None, zero_centered_gamma=None):
-    if zero_centered_gamma is None:
-        # Apply zero_centered_gamma to transformer layer norms and final norm
-        # (norm_type is None); QK/V norms pass an explicit norm_type and keep
-        # standard 1-centered weights.
-        zero_centered_gamma = (
-            getattr(neox_args, "zero_centered_gamma", False)
-            if norm_type is None
-            else False
-        )
+def get_norm(neox_args, norm_type=None):
+    # Only the layer and final norms (no norm_type) use zero_centered_gamma.
+    zero_centered_gamma = norm_type is None and getattr(
+        neox_args, "zero_centered_gamma", False
+    )
     norm_type = norm_type or neox_args.norm
     if norm_type == "rmsnorm":
         eps = neox_args.rms_norm_epsilon
@@ -57,9 +52,7 @@ def get_norm(neox_args, norm_type=None, zero_centered_gamma=None):
         else:
             ln_cls = LayerNorm1p if zero_centered_gamma else LayerNorm
             norm = (
-                ln_cls
-                if neox_args.use_bias_in_norms
-                else partial(ln_cls, bias=False)
+                ln_cls if neox_args.use_bias_in_norms else partial(ln_cls, bias=False)
             )
     elif norm_type == "non_parametric_layernorm":
         eps = neox_args.layernorm_epsilon
@@ -104,7 +97,7 @@ def get_norm(neox_args, norm_type=None, zero_centered_gamma=None):
 
 
 class LayerNorm1p(LayerNorm):
-    """LayerNorm with zero-centered gamma (weights stored as offset from 1)."""
+    """LayerNorm whose weight is stored as an offset from 1."""
 
     def reset_parameters(self):
         if self.elementwise_affine:
@@ -128,8 +121,7 @@ class RMSNorm(torch.nn.Module):
         :param eps:  epsilon value, default 1e-8
         :param bias: whether use bias term for RMSNorm, disabled by
             default because RMSNorm doesn't enforce re-centering invariance.
-        :param zero_centered_gamma: whether to store scale as an offset from 1
-            (initialized to 0 and applied as ``1 + scale``).
+        :param zero_centered_gamma: store scale as an offset from 1 (applied as 1 + scale)
         """
         super(RMSNorm, self).__init__()
 
@@ -157,11 +149,7 @@ class RMSNorm(torch.nn.Module):
         variance = x.pow(2).mean(-1, keepdim=True)
         x_normed = x * torch.rsqrt(variance + self.eps)
 
-        scale = (
-            self.scale.to(x_normed.dtype) + 1.0
-            if self.zero_centered_gamma
-            else self.scale
-        )
+        scale = self.scale + 1.0 if self.zero_centered_gamma else self.scale
         if self.bias:
             return scale * x_normed + self.offset
 
