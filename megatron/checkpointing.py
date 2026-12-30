@@ -79,11 +79,10 @@ def check_checkpoint_args(neox_args, checkpoint_args):
     assert isinstance(checkpoint_args, dict), "args stored in checkpoint is a dict"
     for checkpoint_arg_name, checkpoint_arg_value in checkpoint_args.items():
         args_value = getattr(neox_args, checkpoint_arg_name)
-        if checkpoint_arg_value != args_value:
-            raise AssertionError(
-                f"{checkpoint_arg_name} value from checkpoint ({checkpoint_arg_value}) "
-                f"is not equal to the currently set argument value ({args_value})."
-            )
+        error_message = "{} value from checkpoint ({}) is not equal to the currently set argument value ({}).".format(
+            checkpoint_arg_name, checkpoint_arg_value, args_value
+        )
+        assert checkpoint_arg_value == args_value, error_message
 
 
 def do_forward_pass(neox_args, model, inference=False):
