@@ -324,7 +324,7 @@ def main():
             vocab_size=tokenizer.vocab_size,
         )
         builders[key]._dtype = np.int32
-        # --no-mask keeps the same label dataset, with every token unmasked.
+        # With --no-mask the labels equal the tokens.
         assert (
             key + "_label" not in args.jsonl_keys
         ), "label should not be included as it will be generated according to the mask."
