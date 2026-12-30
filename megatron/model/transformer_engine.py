@@ -580,9 +580,8 @@ class TEDelayedScaling(te.common.recipe.DelayedScaling):
             fp8_mha=neox_args.te_fp8_mha,
         )
 
-        # DelayedScaling is a pydantic dataclass whose constructor replaces the
-        # instance __dict__ with the validated fields, dropping any attribute
-        # set before it runs, so these have to come after super().__init__().
+        # Set after super().__init__(): in TE 1.x, DelayedScaling is a pydantic
+        # dataclass whose constructor replaces the instance __dict__.
         self.neox_args = neox_args
         self.tp_group = get_tensor_model_parallel_group()
 
