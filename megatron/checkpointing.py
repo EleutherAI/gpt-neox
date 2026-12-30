@@ -207,10 +207,10 @@ def save_ds_checkpoint(iteration, model, neox_args):
         "attention_norms": _attention_norm_settings(neox_args),
         "args": {
             "num_layers": neox_args.num_layers,
-            "hidden_size": neox_args.hidden_size,
-            "num_attention_heads": neox_args.num_attention_heads,
             "norm_placement": neox_args.norm_placement,
             "final_norm": neox_args.final_norm,
+            "hidden_size": neox_args.hidden_size,
+            "num_attention_heads": neox_args.num_attention_heads,
             "residual_stream_multiplier": neox_args.residual_stream_multiplier,
             "residual_branch_multiplier": neox_args.residual_branch_multiplier,
             "max_position_embeddings": neox_args.max_position_embeddings,
