@@ -361,9 +361,7 @@ Model Arguments
 
     Default = None
 
-    Dimension of each query, key, and value attention head.
-
-    If unset, defaults to hidden_size divided by num_attention_heads for backward compatibility.
+    Width of each query, key, and value attention head. Defaults to hidden_size / num_attention_heads.
 
 - **num_kv_heads**: int
 

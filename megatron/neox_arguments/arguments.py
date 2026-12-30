@@ -300,9 +300,7 @@ def _validate_qk_norm_args(
         and effective_num_kv_heads != num_attention_heads
         and not qk_norm_separate
     ):
-        head_size = (
-            head_dim if head_dim is not None else hidden_size // num_attention_heads
-        )
+        head_size = head_dim or hidden_size // num_attention_heads
         q_norm_size = num_attention_heads // model_parallel_size * head_size
         k_norm_size = effective_num_kv_heads // model_parallel_size * head_size
         raise ValueError(
@@ -1729,84 +1727,36 @@ class NeoXArgs(*BASE_CLASSES):
         for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be greater than zero")
-
-        # Only a Mamba-only model gets the exemption. A hybrid must still
-        # validate the dimensions used by its other layers.
-        uses_attention_head_dimensions = any(
-            kind != "mamba" for kind in self.attention_config
-        )
-
         if self.head_dim is not None and self.head_dim <= 0:
-            error_message = (
-                f"{FAIL}"
-                + self.__class__.__name__
-                + ".validate_values() head_dim must be greater than 0"
-            )
-            logging.error(error_message)
-            raise ValueError(error_message)
+            raise ValueError("head_dim must be greater than zero")
 
+        # Checks.
         if (
-            uses_attention_head_dimensions
-            and self.num_attention_heads % self.model_parallel_size != 0
-        ):
-            error_message = (
-                f"{FAIL}"
-                + self.__class__.__name__
-                + ".validate_values() num_attention_heads must be divisible by model_parallel_size"
-            )
-            logging.error(error_message)
-            raise ValueError(error_message)
-
-        if (
-            uses_attention_head_dimensions
-            and self.head_dim is None
+            self.head_dim is None
             and self.hidden_size % self.num_attention_heads != 0
+            and "mamba" not in self.attention_config
         ):
             error_message = (
                 f"{FAIL}"
                 + self.__class__.__name__
-                + ".validate_values() hidden_size must be divisible by num_attention_heads when head_dim is not set"
+                + ".validate_values() hidden_size must be divisible by num_attention_heads"
             )
             logging.error(error_message)
             raise ValueError(error_message)
+            return False
 
         if self.rotary_proportional:
             if self.pos_emb != "rotary":
                 raise ValueError("`rotary_proportional` requires `pos_emb: rotary`.")
             if not 0 < self.rotary_pct < 1:
                 raise ValueError("`rotary_proportional` requires 0 < rotary_pct < 1.")
-
-        if self.pos_emb == "rotary" and (
-            uses_attention_head_dimensions or self.rotary_proportional
-        ):
-            if not 0 < self.rotary_pct <= 1:
-                error_message = (
-                    f"{FAIL}"
-                    + self.__class__.__name__
-                    + ".validate_values() rotary_pct must be greater than 0 and less than or equal to 1"
+            head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
+            rotary_dim = int(head_dim * self.rotary_pct)
+            if rotary_dim == 0 or rotary_dim % 2:
+                raise ValueError(
+                    "`rotary_proportional` requires a positive, even rotated width, "
+                    f"but int({head_dim} * {self.rotary_pct}) = {rotary_dim}."
                 )
-                logging.error(error_message)
-                raise ValueError(error_message)
-
-            effective_head_dim = (
-                self.head_dim
-                if self.head_dim is not None
-                else self.hidden_size // self.num_attention_heads
-            )
-            rotary_ndims = (
-                effective_head_dim
-                if self.rotary_pct == 1
-                else int(effective_head_dim * self.rotary_pct)
-            )
-            if rotary_ndims <= 0 or rotary_ndims % 2 != 0:
-                error_message = (
-                    f"{FAIL}"
-                    + self.__class__.__name__
-                    + ".validate_values() rotary attention dimensions must be a positive even number, "
-                    + f"got {rotary_ndims} from head_dim={effective_head_dim} and rotary_pct={self.rotary_pct}"
-                )
-                logging.error(error_message)
-                raise ValueError(error_message)
 
         if self.use_bias_in_attn_linear == "qkv" and (self.te_mha or self.te_fp8_mha):
             raise ValueError(
