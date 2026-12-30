@@ -1702,14 +1702,9 @@ class NeoXArgs(*BASE_CLASSES):
                     "`attn_softmax_clipping` is not supported with "
                     "`te_mha` or `te_fp8_mha`."
                 )
-            flash_types = sorted(
-                {"flash", "flash_sliding"} & set(self.attention_config)
-            )
-            if flash_types:
+            if {"flash", "flash_sliding"} & set(self.attention_config):
                 raise ValueError(
-                    "`attn_softmax_clipping` is not supported by attention types: "
-                    + ", ".join(flash_types)
-                    + "."
+                    "`attn_softmax_clipping` is not supported by flash attention."
                 )
 
         # learning rate

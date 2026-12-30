@@ -35,11 +35,11 @@ def args(monkeypatch):
     monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
     return SimpleNamespace(
         tokenizer=SimpleNamespace(eod=0),
+        attention_config=["global"],
         seq_length=16,
         padded_vocab_size=2,
         eod_mask_loss=False,
         sliding_window_width=None,
-        attention_config=["global"],
         is_pipe_parallel=False,
         return_logits=True,
     )
