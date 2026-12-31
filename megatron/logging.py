@@ -80,6 +80,33 @@ def human_readable_flops(num) -> str:
     return "%.1f%s" % (num, "Yi")
 
 
+def _transformer_flops_per_iteration(neox_args, pass_factor):
+    """Megatron's dense-transformer FLOPs estimate, with query width
+    num_attention_heads * head_dim and key/value width num_kv_heads * head_dim."""
+    vocab_size = neox_args.padded_vocab_size
+    batch_size = neox_args.train_batch_size
+    seq_len = neox_args.seq_length
+    hidden_size = neox_args.hidden_size
+    num_layers = neox_args.num_layers
+    num_heads = neox_args.num_attention_heads
+    head_dim = neox_args.head_dim or hidden_size // num_heads
+    q = num_heads * head_dim / hidden_size
+    kv = (neox_args.num_kv_heads or num_heads) * head_dim / hidden_size
+    return (
+        24
+        * pass_factor
+        * batch_size
+        * seq_len
+        * num_layers
+        * (hidden_size**2)
+        * (
+            (q + kv + 4.0) / 6.0
+            + (seq_len / (6.0 * hidden_size)) * q
+            + (vocab_size / (16.0 * num_layers * hidden_size))
+        )
+    )
+
+
 def get_actual_flops(neox_args, iter_time_s) -> float:
     """
     This function finds the actual FLOPs achieved accounting for implementation and hardware details. Also used for HFU.
@@ -144,18 +171,8 @@ def get_actual_flops(neox_args, iter_time_s) -> float:
         embedding_flops = 6 * seq_len * batch_size * hidden_size * vocab_size
         flops_per_iteration = mamba_flops * num_layers + embedding_flops
     else:
-        flops_per_iteration = (
-            24
-            * ckpt_activations_factor
-            * batch_size
-            * seq_len
-            * num_layers
-            * (hidden_size**2)
-            * (
-                1.0
-                + (seq_len / (6.0 * hidden_size))
-                + (vocab_size / (16.0 * num_layers * hidden_size))
-            )
+        flops_per_iteration = _transformer_flops_per_iteration(
+            neox_args, ckpt_activations_factor
         )
     return flops_per_iteration / (iter_time_s * world_size)
 
@@ -221,18 +238,8 @@ def get_forward_backward_flops(neox_args, iter_time_s) -> float:
         embedding_flops = 6 * seq_len * batch_size * hidden_size * vocab_size
         flops_per_iteration = mamba_flops * num_layers + embedding_flops
     else:
-        flops_per_iteration = (
-            24
-            * fwd_bwd_factor
-            * batch_size
-            * seq_len
-            * num_layers
-            * (hidden_size**2)
-            * (
-                1.0
-                + (seq_len / (6.0 * hidden_size))
-                + (vocab_size / (16.0 * num_layers * hidden_size))
-            )
+        flops_per_iteration = _transformer_flops_per_iteration(
+            neox_args, fwd_bwd_factor
         )
     return flops_per_iteration / (iter_time_s * world_size)
 
