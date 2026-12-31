@@ -323,15 +323,18 @@ def mark_norms_for_sequence_parallel_grad_sync(module, neox_args):
         # if we aren't using sequence parallelism, this is a no-op
         return
 
+    # A normalization wrapper and its child can both expose the same parameter.
+    registered_parameters = set()
     for module_ in module.modules():
         if "norm" in type(module_).__name__.lower():
             # this is a norm, we want to allreduce its weight grads across sequence parallel region
-            for name, param in module_.named_parameters():
+            for param in module_.parameters():
                 # Q/K/V norms set up their own TP grad handling.
                 if getattr(param, "skip_sequence_parallel_grad_sync", False):
                     continue
-                if param.requires_grad:
+                if param.requires_grad and id(param) not in registered_parameters:
                     param.register_hook(reduce_weight_grads_from_model_parallel_region)
+                    registered_parameters.add(id(param))
 
 
 def get_parallel_linear(neox_args):
