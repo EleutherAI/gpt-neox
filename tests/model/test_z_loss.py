@@ -231,9 +231,10 @@ def test_configured_z_loss_on_first_batch(tmp_path, settings, expected):
 @pytest.mark.parametrize(
     "value", [None, "GPT_J", "Max_Z", "LOG_Z", "log_z ", "gptjj", False]
 )
-def test_invalid_z_loss_type_rejected_during_load(tmp_path, value):
-    with pytest.raises(ValueError, match="Invalid z_loss_type"):
+def test_invalid_z_loss_type_rejected_during_load(tmp_path, caplog, value):
+    with pytest.raises(ValueError) as error:
         _load_z_loss_config(tmp_path, z_loss=0.025, z_loss_type=value)
+    assert "z_loss_type" in f"{error.value} {caplog.text}"
 
 
 @pytest.mark.parametrize("selector", ["log_z", "gpt_j", "max_z"])
@@ -241,20 +242,27 @@ def test_invalid_z_loss_type_rejected_during_load(tmp_path, value):
 def test_explicit_z_loss_type_requires_nonzero_coefficient(
     tmp_path, selector, settings
 ):
-    with pytest.raises(ValueError, match="z_loss_type requires a nonzero z_loss"):
+    with pytest.raises(
+        ValueError, match=f"z_loss_type='{selector}' requires a nonzero z_loss"
+    ):
         _load_z_loss_config(tmp_path, z_loss_type=selector, **settings)
 
 
-def test_z_loss_coefficient_worker_override(tmp_path):
-    launcher = _load_z_loss_config(tmp_path, z_loss=0.025)
+@pytest.mark.parametrize("settings", [{}, {"z_loss_type": "log_z"}])
+def test_z_loss_coefficient_worker_override(tmp_path, settings):
+    launcher = _load_z_loss_config(tmp_path, z_loss=0.025, **settings)
     worker = NeoXArgs.consume_neox_args(
         input_args=launcher.get_deepspeed_main_args(), overwrite_values={"z_loss": 0.0}
     )
     assert (worker.z_loss, worker.z_loss_type) == (0.0, "log_z")
 
-    launcher = _load_z_loss_config(tmp_path, z_loss=0.025, z_loss_type="log_z")
-    with pytest.raises(ValueError, match="z_loss_type requires a nonzero z_loss"):
+
+def test_worker_rejects_explicit_log_z_at_zero(tmp_path):
+    launcher = _load_z_loss_config(tmp_path, z_loss=0.025)
+    with pytest.raises(
+        ValueError, match="z_loss_type='log_z' requires a nonzero z_loss"
+    ):
         NeoXArgs.consume_neox_args(
             input_args=launcher.get_deepspeed_main_args(),
-            overwrite_values={"z_loss": 0.0},
+            overwrite_values={"z_loss": 0.0, "z_loss_type": "log_z"},
         )

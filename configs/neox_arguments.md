@@ -1609,11 +1609,16 @@ Training Arguments
 
     Default = log_z
 
-    Per-token language-model penalty. Explicit values are case-sensitive and require nonzero
-    `z_loss`. For vocabulary logits `x`, let `L = logsumexp(x)` and `m = max(x)`.
-    `log_z` (default) uses `L**2`, `gpt_j` uses `(L - m.detach())**2`, and `max_z` uses
-    `m**2` with ties resolved by lowest vocabulary index. Both `gpt_j` and `max_z` require
-    `train_impl="normal"`.
+    Per-token language-model penalty for vocabulary logits `x`. Let `L = logsumexp(x)` and `m = max(x)`.
+
+    - `log_z` (default) uses `L**2`, as in [PaLM, Section 5](https://arxiv.org/pdf/2204.02311#page=10).
+    - `gpt_j` uses `(L - m.detach())**2`, as in the
+      [GPT-J-6B training code](https://github.com/kingoflolz/mesh-transformer-jax/blob/f2aa66e0925de6593dcbb70e72399b97b4130482/mesh_transformer/layers.py#L328-L347).
+    - `max_z` uses `m**2`, as in [Baichuan 2, Equation 1](https://arxiv.org/html/2309.10305#S2.SS5).
+
+    For tied maxima, `max_z` sends the gradient to the lowest vocabulary index among the ties.
+    Setting `z_loss_type` explicitly requires nonzero `z_loss`. Both `gpt_j` and `max_z`
+    require `train_impl="normal"`.
 
 - **kto_beta**: float
 

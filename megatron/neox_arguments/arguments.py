@@ -418,13 +418,15 @@ def _validate_weight_decay_args(
         )
 
 
-def _reject_renamed_args(config):
+def _check_config(config):
     if "use_qk_layernorm" in config:
         raise ValueError(
             "`use_qk_layernorm` was renamed to `use_qk_norm`. Q/K norm weights are "
             "now stored as `q_layernorm`/`k_layernorm` with a different shape, so "
             "checkpoints trained with the old flag will not load."
         )
+    if config.get("z_loss_type") == "log_z" and config.get("z_loss", 0.0) == 0:
+        raise ValueError("Explicit z_loss_type='log_z' requires a nonzero z_loss.")
 
 
 BASE_CLASSES = [
@@ -459,8 +461,6 @@ class NeoXArgs(*BASE_CLASSES):
 
     ############################################################################################################################
     # start of instantiation
-
-    _z_loss_type_explicit = False
 
     def __post_init__(self):
         """
@@ -641,7 +641,13 @@ class NeoXArgs(*BASE_CLASSES):
             for k, v in overwrite_values.items():
                 config[k] = v
 
-        return cls.from_dict(config)
+        # Accept obsolete configuration keys so older configs continue to load.
+        config = cls._strip_deprecated_config_keys(config)
+
+        # instantiate class and return
+        # duplicate values and unrecognized keys are again checked upon instantiation
+        _check_config(config)
+        return cls(**config)
 
     @classmethod
     def from_dict(cls, args_dict: Dict):
@@ -649,14 +655,8 @@ class NeoXArgs(*BASE_CLASSES):
         instantiates NeoXArgs while reading values from input dict
         """
         config = cls._strip_deprecated_config_keys(args_dict)
-        _reject_renamed_args(config)
-        explicit_z_loss_type = "z_loss_type" in config
-        if explicit_z_loss_type and config.get("z_loss", cls.z_loss) == 0.0:
-            raise ValueError("An explicit z_loss_type requires a nonzero z_loss.")
-
-        args = cls(**config)
-        args._z_loss_type_explicit = explicit_z_loss_type
-        return args
+        _check_config(config)
+        return cls(**config)
 
     ############################################################################################################################
     # start of command line args interface
@@ -1060,14 +1060,11 @@ class NeoXArgs(*BASE_CLASSES):
             for key, default_value in parent().defaults():
                 if key in ["tokenizer", "tensorboard_writer", "adlr_autoresume_object"]:
                     continue
-                value = getattr(self, key)
-                # Preserve an explicit log_z across a worker's coefficient override.
-                if key == "z_loss_type" and self._z_loss_type_explicit:
-                    result[key] = value
-                elif key == "z_loss_type" and self.z_loss == 0.0:
-                    continue
-                elif not only_non_defaults or value != default_value:
-                    result[key] = value
+                if only_non_defaults:
+                    value = getattr(self, key)
+                    if value == default_value:
+                        continue
+                result[key] = getattr(self, key)
         return result
 
     def get_parent_class_value_dict_extra_ds(
@@ -1667,15 +1664,6 @@ class NeoXArgs(*BASE_CLASSES):
         if not self.deepspeed:
             return False
 
-        if self.z_loss == 0.0 and (
-            self._z_loss_type_explicit or self.z_loss_type != "log_z"
-        ):
-            raise ValueError("An explicit z_loss_type requires a nonzero z_loss.")
-        if self.z_loss_type != "log_z":
-            assert (
-                self.train_impl == "normal"
-            ), f"z_loss_type {self.z_loss_type} requires train_impl normal"
-
         for name, valid in (
             ("temperature", self.temperature >= 0),
             ("top_k", self.top_k >= 0),
@@ -2033,18 +2021,12 @@ class NeoXArgs(*BASE_CLASSES):
                 "use_bias_in_norms=False requires layernorm with layernorm_fusion=False"
             )
 
-        return True
+        return super().validate_values()
 
     def validate_types(self):
         """
         At runtime, checks types are actually the type specified.
         """
-        z_loss_types = self.__dataclass_fields__["z_loss_type"].type.__args__
-        if self.z_loss_type not in z_loss_types:
-            raise ValueError(
-                f"Invalid z_loss_type {self.z_loss_type!r}. Expected one of {z_loss_types}."
-            )
-
         for field_name, field_def in self.__dataclass_fields__.items():
             actual_value = getattr(self, field_name)
             if actual_value is None:
