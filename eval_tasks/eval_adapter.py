@@ -77,6 +77,7 @@ class EvalHarnessAdapter(TemplateLM):
         until = kwargs.pop("until", None) or []
         if isinstance(until, str):
             until = [until]
+        until = [s for s in until if s]
         # As in HF, a missing or false do_sample is greedy
         do_sample = kwargs.pop("do_sample", False)
         if not do_sample:
@@ -85,9 +86,11 @@ class EvalHarnessAdapter(TemplateLM):
             raise ValueError(
                 "do_sample=True requires a positive temperature; use do_sample=False for greedy decoding"
             )
+        # Also match IDs for special tokens that the decoder omits.
         cont = self.generate(
             text=context,
-            stop_tokens=[self.tok_encode(s) for s in until if s] or None,
+            stop_tokens=[self.tok_encode(s) for s in until] or None,
+            stop_strings=until,
             recompute=self.neox_args.recompute,
             maximum_tokens=kwargs.pop("max_gen_toks", self.max_gen_toks),
             **kwargs,
@@ -95,7 +98,7 @@ class EvalHarnessAdapter(TemplateLM):
         text = (cont[0]["text"] or "") if cont else ""
         # Cut at the earliest stop string. Cutting one string at a time can leave
         # part of another, e.g. "3" then "23" in "123".
-        ends = [text.find(s) for s in until if s and s in text]
+        ends = [text.find(s) for s in until if s in text]
         return text[: min(ends, default=len(text))]
 
     def loglikelihood_rolling(self, requests, disable_tqdm=False):

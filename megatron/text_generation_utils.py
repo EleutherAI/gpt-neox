@@ -21,6 +21,7 @@ import json
 import math
 import os
 import time
+from contextlib import closing
 from typing import List, Union
 
 import numpy as np
@@ -420,8 +421,13 @@ def generate_samples_from_prompt(
     top_k: int = 0,
     top_p: float = 0.0,
     stop_tokens=None,
+    stop_strings=None,
 ):
     """Generate one completion per prompt, in order. See stream_tokens for the options.
+
+    stop_strings: a list of strings to match in the decoded completion, even
+        within a token. The returned text includes the matching token. In
+        distributed generation, the prompt owner supplies the stop criteria.
 
     returns: on the rank that owns the prompts (global rank 0 with pipeline parallelism,
     otherwise tensor-parallel rank 0), a list of dicts with context, text, length,
@@ -438,6 +444,14 @@ def generate_samples_from_prompt(
         if neox_args.is_pipe_parallel
         else is_mp_rank_0()
     )
+    if neox_args.is_pipe_parallel or mpu.get_model_parallel_world_size() > 1:
+        # Workers may have no local criteria. Share the owner's once so all ranks
+        # can stop on the same generated IDs without a collective per step.
+        request = [stop_strings, stop_tokens]
+        src = 0 if neox_args.is_pipe_parallel else mpu.get_model_parallel_src_rank()
+        group = None if neox_args.is_pipe_parallel else mpu.get_model_parallel_group()
+        torch.distributed.broadcast_object_list(request, src=src, group=group)
+        stop_strings, stop_tokens = request
 
     generated_texts = []
     input_pos = 0
@@ -469,7 +483,7 @@ def generate_samples_from_prompt(
             return generated_texts
 
         last_step = None
-        for last_step in stream_tokens(
+        steps = stream_tokens(
             neox_args=neox_args,
             model=model,
             context_tokens=[context_tokens],
@@ -480,8 +494,30 @@ def generate_samples_from_prompt(
             top_k=top_k,
             top_p=top_p,
             stop_tokens=stop_tokens,
-        ):
-            pass
+        )
+        matched = False
+        prefix = []
+        with closing(steps):
+            for last_step in steps:
+                if not stop_strings:
+                    continue
+                # Each stream here has one prompt. Transfer only the new ID,
+                # but decode in context: tokenization can depend on preceding
+                # whitespace, and individual tokens may split a UTF-8 character.
+                tokens, start, _, _, _ = last_step
+                if not prefix:
+                    first = start.item()
+                token = tokens[0, first + len(prefix)].item()
+                if token == eos_token_id:
+                    continue
+                prefix.append(token)
+                try:
+                    decoded = neox_args.tokenizer.detokenize(prefix)
+                except (KeyError, UnicodeDecodeError):
+                    continue
+                if any(s and s in decoded for s in stop_strings):
+                    matched = True
+                    break
 
         if not owns_prompts:
             continue
@@ -489,7 +525,7 @@ def generate_samples_from_prompt(
         if last_step is not None:
             tokens, start, end, scores, done = last_step
             generated_tokens = tokens[0, start.item() : end.item() + 1].tolist()
-            finished = done.item()
+            finished = matched or done.item()
 
         generated_text, message = None, None
         if generated_tokens:
