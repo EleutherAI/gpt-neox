@@ -99,16 +99,20 @@ class RMSNorm(torch.nn.Module):
 
     def forward(self, x):
         dtype = x.dtype
-        if self.p >= 0.0 and self.p <= 1.0:
-            partial_size = int(self.d * self.p)
-            x, _ = torch.split(x, [partial_size, self.d - partial_size], dim=-1)
-
         x = x.to(torch.float32)
-        variance = x.pow(2).mean(-1, keepdim=True)
+        # Estimate the RMS from a prefix, but normalize the entire input.
+        # Use full RMS when the requested prefix would contain no elements.
+        sample = x
+        if 0.0 < self.p < 1.0:
+            partial_size = int(x.shape[-1] * self.p)
+            if partial_size > 0:
+                sample = x[..., :partial_size]
+
+        variance = sample.pow(2).mean(-1, keepdim=True)
         x_normed = x * torch.rsqrt(variance + self.eps)
 
         if self.bias:
-            return self.scale * x_normed + self.offset
+            return (self.scale * x_normed + self.offset).to(dtype)
 
         return (self.scale * x_normed).to(dtype)
 
