@@ -17,6 +17,9 @@
   "num_kv_heads": 10,
   "seq_length": 4096,
   "max_position_embeddings": 4096,
+  # Phi-3's own HF code passes sliding_window straight to flash-attn's window_size,
+  # so its 2047 already excludes the current token, like NeoX's width (unlike
+  # Mistral's, see #1578)
   "sliding_window_width": 2047,
   "pos_emb": "rotary",
   "rotary_pct": 1,
