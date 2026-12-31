@@ -418,13 +418,15 @@ def _validate_weight_decay_args(
         )
 
 
-def _reject_renamed_args(config):
+def _check_config(config):
     if "use_qk_layernorm" in config:
         raise ValueError(
             "`use_qk_layernorm` was renamed to `use_qk_norm`. Q/K norm weights are "
             "now stored as `q_layernorm`/`k_layernorm` with a different shape, so "
             "checkpoints trained with the old flag will not load."
         )
+    if config.get("z_loss_type") == "log_z" and config.get("z_loss", 0.0) == 0:
+        raise ValueError("Explicit z_loss_type='log_z' requires a nonzero z_loss.")
 
 
 BASE_CLASSES = [
@@ -644,7 +646,7 @@ class NeoXArgs(*BASE_CLASSES):
 
         # instantiate class and return
         # duplicate values and unrecognized keys are again checked upon instantiation
-        _reject_renamed_args(config)
+        _check_config(config)
         return cls(**config)
 
     @classmethod
@@ -653,7 +655,7 @@ class NeoXArgs(*BASE_CLASSES):
         instantiates NeoXArgs while reading values from input dict
         """
         config = cls._strip_deprecated_config_keys(args_dict)
-        _reject_renamed_args(config)
+        _check_config(config)
         return cls(**config)
 
     ############################################################################################################################
@@ -1041,10 +1043,11 @@ class NeoXArgs(*BASE_CLASSES):
 
     @property
     def all_config(self) -> dict:
-        """
-        returns variables of all args
-        """
-        return self.get_parent_class_value_dict(*BASE_CLASSES)
+        """Export the full config, omitting the inactive Z-loss selector for reloading."""
+        config = self.get_parent_class_value_dict(*BASE_CLASSES)
+        if self.z_loss == 0 and self.z_loss_type == "log_z":
+            del config["z_loss_type"]
+        return config
 
     def get_parent_class_value_dict(
         self, *parent_classes, only_non_defaults=False
@@ -2019,7 +2022,7 @@ class NeoXArgs(*BASE_CLASSES):
                 "use_bias_in_norms=False requires layernorm with layernorm_fusion=False"
             )
 
-        return True
+        return super().validate_values()
 
     def validate_types(self):
         """

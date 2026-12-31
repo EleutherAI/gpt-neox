@@ -19,24 +19,30 @@
 
 This implementation combines the target-logit and exponential-sum payloads so
 that tensor-parallel execution needs two all-reduces instead of three.
+Enabled ``max_z`` adds a MIN all-reduce only for groups with multiple ranks.
 """
 
 from typing import Optional, Tuple
 
 import torch
 
-from megatron.mpu.cross_entropy import calculate_gradients, calculate_loss
+from megatron.mpu.cross_entropy import (
+    calculate_gradients,
+    calculate_loss,
+    local_logits_max,
+    locate_first_max,
+)
 from megatron.mpu.utils import VocabUtility
 
 
 @torch.jit.script
 def calculate_logits_max(
-    vocab_parallel_logits: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Upcast logits and calculate each token's local maximum."""
+    vocab_parallel_logits: torch.Tensor, max_z: bool = True
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Upcast logits and compute the shard-local maxima, including indices for max_z."""
     vocab_parallel_logits = vocab_parallel_logits.float()
-    logits_max = torch.max(vocab_parallel_logits, dim=-1)[0]
-    return vocab_parallel_logits, logits_max
+    logits_max, logits_argmax = local_logits_max(vocab_parallel_logits, max_z)
+    return vocab_parallel_logits, logits_max, logits_argmax
 
 
 @torch.jit.script
@@ -85,13 +91,16 @@ def calculate_cross_entropy_loss(
     predicted_logits_sum_exp_logits: torch.Tensor,
     logits_max: torch.Tensor,
     compute_z_loss: bool,
+    z_loss_type: str = "log_z",
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Normalize probabilities and calculate the per-token loss."""
     split_at = predicted_logits_sum_exp_logits.size(0) // 2
     predicted_logits = predicted_logits_sum_exp_logits[:split_at]
     sum_exp_logits = predicted_logits_sum_exp_logits[split_at:]
     exp_logits.div_(sum_exp_logits.unsqueeze(dim=-1))
-    return calculate_loss(predicted_logits, sum_exp_logits, logits_max, compute_z_loss)
+    return calculate_loss(
+        predicted_logits, sum_exp_logits, logits_max, compute_z_loss, z_loss_type
+    )
 
 
 fused_calculate_gradients = torch.jit.script(calculate_gradients)
@@ -99,22 +108,39 @@ fused_calculate_gradients = torch.jit.script(calculate_gradients)
 
 class _VocabParallelCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, vocab_parallel_logits, target, tp_group, compute_z_loss):
+    def forward(
+        ctx, vocab_parallel_logits, target, tp_group, compute_z_loss, z_loss_type
+    ):
         ctx.logits_dtype = vocab_parallel_logits.dtype
-        vocab_parallel_logits, logits_max = calculate_logits_max(vocab_parallel_logits)
+        max_z = compute_z_loss and z_loss_type == "max_z"
+        vocab_parallel_logits, logits_max, logits_argmax = calculate_logits_max(
+            vocab_parallel_logits, max_z
+        )
+        world_size = torch.distributed.get_world_size(group=tp_group)
+        local_max = logits_max.clone() if max_z and world_size > 1 else None
         torch.distributed.all_reduce(
             logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
         )
 
         partition_vocab_size = vocab_parallel_logits.size(-1)
         rank = torch.distributed.get_rank(group=tp_group)
-        world_size = torch.distributed.get_world_size(group=tp_group)
         (
             vocab_start_index,
             vocab_end_index,
         ) = VocabUtility.vocab_range_from_per_partition_vocab_size(
             partition_vocab_size, rank, world_size
         )
+
+        max_mask = masked_max_1d = None
+        if logits_argmax is not None:
+            max_mask, masked_max_1d = locate_first_max(
+                local_max,
+                logits_argmax,
+                logits_max,
+                vocab_start_index,
+                vocab_end_index,
+                tp_group,
+            )
 
         (
             target_mask,
@@ -136,14 +162,32 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         )
 
         loss, penalty, z_loss_grad = calculate_cross_entropy_loss(
-            exp_logits, predicted_logits_sum_exp_logits, logits_max, compute_z_loss
+            exp_logits,
+            predicted_logits_sum_exp_logits,
+            logits_max,
+            compute_z_loss,
+            z_loss_type,
         )
-        ctx.save_for_backward(exp_logits, target_mask, masked_target_1d, z_loss_grad)
+        ctx.save_for_backward(
+            exp_logits,
+            target_mask,
+            masked_target_1d,
+            z_loss_grad,
+            max_mask,
+            masked_max_1d,
+        )
         return loss, penalty
 
     @staticmethod
     def backward(ctx, grad_output, grad_penalty):
-        softmax, target_mask, masked_target_1d, z_loss_grad = ctx.saved_tensors
+        (
+            softmax,
+            target_mask,
+            masked_target_1d,
+            z_loss_grad,
+            max_mask,
+            masked_max_1d,
+        ) = ctx.saved_tensors
         grad_input = fused_calculate_gradients(
             softmax,
             grad_output,
@@ -152,16 +196,18 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
             ctx.logits_dtype,
             z_loss_grad,
             grad_penalty,
+            max_mask,
+            masked_max_1d,
         )
-        return grad_input, None, None, None
+        return grad_input, None, None, None, None
 
 
 def fused_vocab_parallel_cross_entropy(
-    vocab_parallel_logits, target, tp_group, compute_z_loss=False
+    vocab_parallel_logits, target, tp_group, compute_z_loss=False, z_loss_type="log_z"
 ):
     """Calculate per-token CE for logits partitioned over ``tp_group``, and with
-    compute_z_loss also the raw Z-loss (log Z)^2."""
+    compute_z_loss also the raw Z-loss selected by z_loss_type."""
     loss, penalty = _VocabParallelCrossEntropy.apply(
-        vocab_parallel_logits, target, tp_group, compute_z_loss
+        vocab_parallel_logits, target, tp_group, compute_z_loss, z_loss_type
     )
     return (loss, penalty) if compute_z_loss else loss
