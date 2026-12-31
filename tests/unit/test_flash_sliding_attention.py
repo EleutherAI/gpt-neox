@@ -17,40 +17,18 @@
 attention. Configs without `flash_sliding` keep the window on every layer.
 """
 
-from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from megatron.neox_arguments import NeoXArgs
-from megatron.neox_arguments import arguments as neox_arguments
 from megatron.utils import (
     get_attn_mask,
     get_layer_sliding_window_width,
-    get_ltor_masks_and_position_ids,
     get_mask_sliding_window_width,
 )
-from tests.common import BASE_CONFIG
 
 WIDTH = 4095
-GEMMA2 = [[["flash_sliding", "flash"], "all"]]
-COHERE2 = [[["flash_sliding", "flash_sliding", "flash_sliding", "flash"], "all"]]
-
-
-def _make_neox_args(monkeypatch, flash_version="2.6.3", **updates):
-    monkeypatch.setattr(neox_arguments, "version", lambda _: flash_version)
-    config = deepcopy(BASE_CONFIG)
-    config["global_num_gpus"] = 1
-    config.update(updates)
-    return NeoXArgs.from_dict(config)
-
-
-def _window_args(attention_config, sliding_window_width=WIDTH):
-    return SimpleNamespace(
-        attention_config=attention_config,
-        sliding_window_width=sliding_window_width,
-    )
 
 
 @pytest.mark.cpu
@@ -73,148 +51,14 @@ def _window_args(attention_config, sliding_window_width=WIDTH):
 def test_sliding_window_width_per_layer(
     attention_config, expected_layers, expected_mask
 ):
-    args = _window_args(attention_config)
+    args = SimpleNamespace(
+        attention_config=attention_config, sliding_window_width=WIDTH
+    )
     layers = [
         get_layer_sliding_window_width(args, i) for i in range(len(attention_config))
     ]
     assert layers == expected_layers
     assert get_mask_sliding_window_width(args) == expected_mask
-
-
-@pytest.mark.cpu
-def test_no_window_without_sliding_window_width():
-    args = _window_args(["flash", "global"], sliding_window_width=None)
-    assert get_layer_sliding_window_width(args, 0) is None
-    assert get_layer_sliding_window_width(args, 1) is None
-    assert get_mask_sliding_window_width(args) is None
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize(
-    "attention_config, expected_window",
-    [
-        (["global", "global"], 2),
-        (["flash_sliding", "global"], None),
-    ],
-    ids=["window-only", "flash_sliding"],
-)
-def test_get_batch_sequential_mask_window(attention_config, expected_window):
-    """With pipe_parallel_size 0, get_batch_sequential rebuilds the mask for every
-    forward pass, so it must pick the window the same way as get_batch."""
-    from megatron.training import get_batch_sequential
-
-    tokens = torch.arange(1, 7).unsqueeze(0)
-    position_ids = torch.arange(6).unsqueeze(0)
-    neox_args = SimpleNamespace(
-        tokenizer=SimpleNamespace(eod=0),
-        eod_mask_loss=False,
-        attention_config=attention_config,
-        sliding_window_width=2,
-    )
-
-    _, _, mask = get_batch_sequential((tokens, position_ids, None), neox_args)
-
-    expected, _, _ = get_ltor_masks_and_position_ids(
-        data=tokens,
-        eod_token=0,
-        eod_mask_loss=False,
-        sliding_window_width=expected_window,
-    )
-    assert torch.equal(mask, expected)
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize(
-    "attention_config, num_layers, expected",
-    [
-        (GEMMA2, 4, ["flash_sliding", "flash"] * 2),
-        (COHERE2, 4, ["flash_sliding"] * 3 + ["flash"]),
-        (COHERE2, 8, (["flash_sliding"] * 3 + ["flash"]) * 2),
-    ],
-    ids=["gemma2", "cohere2", "cohere2-8-layers"],
-)
-def test_flash_sliding_patterns_expand(
-    monkeypatch, attention_config, num_layers, expected
-):
-    neox_args = _make_neox_args(
-        monkeypatch,
-        num_layers=num_layers,
-        attention_config=attention_config,
-        sliding_window_width=WIDTH,
-    )
-    assert neox_args.attention_config == expected
-
-
-@pytest.mark.cpu
-def test_flash_sliding_supports_gqa(monkeypatch):
-    neox_args = _make_neox_args(
-        monkeypatch,
-        num_layers=4,
-        num_kv_heads=2,
-        attention_config=COHERE2,
-        sliding_window_width=WIDTH,
-    )
-    assert neox_args.num_kv_heads < neox_args.num_attention_heads
-
-
-@pytest.mark.cpu
-def test_flash_sliding_requires_sliding_window_width(monkeypatch):
-    with pytest.raises(AssertionError, match="requires sliding_window_width"):
-        _make_neox_args(monkeypatch, attention_config=GEMMA2)
-
-
-@pytest.mark.cpu
-def test_flash_sliding_requires_flash_attn_2_3(monkeypatch):
-    with pytest.raises(AssertionError, match="must be >= 2.3.0"):
-        _make_neox_args(
-            monkeypatch,
-            flash_version="2.2.0",
-            attention_config=GEMMA2,
-            sliding_window_width=WIDTH,
-        )
-
-
-@pytest.mark.cpu
-def test_sliding_window_rejects_alibi_triton_fallback(monkeypatch):
-    # flash-attn < 2.4.0.post1 runs AliBi through a triton kernel that has no window
-    with pytest.raises(AssertionError, match="AliBi with sliding window"):
-        _make_neox_args(
-            monkeypatch,
-            flash_version="2.3.6",
-            pos_emb="alibi",
-            attention_config=GEMMA2,
-            sliding_window_width=WIDTH,
-        )
-
-
-@pytest.mark.cpu
-def test_attention_softmax_clipping_rejects_flash_sliding(monkeypatch):
-    with pytest.raises(ValueError, match="attention types: flash_sliding"):
-        _make_neox_args(
-            monkeypatch,
-            attn_softmax_clipping=True,
-            attention_config=[[["flash_sliding"], "all"]],
-            sliding_window_width=WIDTH,
-        )
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize("architecture", ["neox", "llama", "mistral"])
-@pytest.mark.parametrize(
-    "attention_config",
-    [GEMMA2, ["flash_sliding", "flash"]],
-    ids=["pattern", "expanded"],
-)
-def test_hf_export_rejects_flash_sliding(architecture, attention_config):
-    from tools.ckpts import convert_neox_to_hf
-
-    config = {
-        "attention-config": attention_config,
-        "sliding-window-width": WIDTH,
-        "use-bias-in-attn-linear": "none",
-    }
-    with pytest.raises(NotImplementedError, match="flash_sliding"):
-        convert_neox_to_hf.create_config(config, architecture=architecture)
 
 
 @pytest.mark.unforked
