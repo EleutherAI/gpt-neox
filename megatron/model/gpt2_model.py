@@ -106,10 +106,7 @@ def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics
     if compute_z_loss:
         losses, penalties = losses
     loss_mask = loss_mask.view(-1)
-    # A fully masked micro-batch (for example a packed prompt with no target
-    # tokens) has a zero mask sum. Clamping the denominator to at least 1
-    # keeps such a micro-batch at zero loss and zero gradient instead of
-    # producing NaN from 0 / 0, for both the cross entropy and the Z-loss.
+    # A fully masked micro-batch gives zero loss instead of 0 / 0.
     denominator = loss_mask.sum().clamp_min(1.0)
     loss = torch.sum(losses.view(-1) * loss_mask) / denominator
     if compute_z_loss:
