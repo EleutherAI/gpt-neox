@@ -21,7 +21,7 @@ import json
 import math
 import os
 import time
-from typing import List, Union
+from typing import List, Optional, Union
 
 import numpy as np
 import torch
@@ -109,6 +109,21 @@ def _broadcast_tp_prompt_batch(context_tokens, pad_id, seq_length, device):
     tokens = F.pad(payload[:, 1:], (0, seq_length - width), value=pad_id)
     # Keep only the lengths, not a view that pins the packed payload during decoding.
     return tokens, payload[:, 0].clone()
+
+
+def mask_padded_vocab_logits(
+    logits: torch.Tensor, vocab_size: Optional[int], inplace: bool = False
+) -> torch.Tensor:
+    """Mask logits at or past ``vocab_size`` to ``-inf``."""
+    if (
+        isinstance(vocab_size, int)
+        and not isinstance(vocab_size, bool)
+        and 0 < vocab_size < logits.size(-1)
+    ):
+        if not inplace:
+            logits = logits.clone()
+        logits[..., vocab_size:] = -float("Inf")
+    return logits
 
 
 def filter_logits(logits, top_k=0, top_p=0.0, filter_value=-float("Inf")):
@@ -360,11 +375,22 @@ def stream_tokens(
                     generated_token_logits = _gather_generation_logits(
                         generated_token_logits, neox_args.padded_vocab_size, tp_size
                     )
+                vocab_size = getattr(neox_args.tokenizer, "vocab_size", None)
                 if temperature > 0:
-                    generated_token_logits = filter_logits(
+                    generated_token_logits = mask_padded_vocab_logits(
                         generated_token_logits.float() / temperature,
+                        vocab_size,
+                        inplace=True,
+                    )
+                    generated_token_logits = filter_logits(
+                        generated_token_logits,
                         top_k=top_k,
                         top_p=top_p,
+                    )
+                else:
+                    generated_token_logits = mask_padded_vocab_logits(
+                        generated_token_logits,
+                        vocab_size,
                     )
                 if sample_here:
                     if temperature > 0:

@@ -261,3 +261,48 @@ def test_stream_releases_cache_on_early_exit(args, cached_model, monkeypatch, st
         with pytest.raises(RuntimeError, match="forward failed"):
             next(stream)
     assert layer.layer_past is None
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_stream_tokens_masks_padded_vocab_logits(args, temperature):
+    args.padded_vocab_size = 8
+    args.tokenizer.vocab_size = 4
+    raw = torch.tensor([0.0, 1.0, 2.0, 3.0, 100.0, 200.0, 300.0, 400.0])
+    model = Mock(
+        device=torch.device("cpu"),
+        module=Mock(side_effect=lambda inputs: raw.expand(*inputs[0].shape, -1)),
+    )
+    (step,) = generation.stream_tokens(
+        args,
+        model,
+        [[1]],
+        temperature=temperature,
+        top_k=1 if temperature > 0 else 0,
+        maximum_tokens=1,
+    )
+    tokens, start, _, scores, _ = step
+    assert tokens[0, start.item()].item() == 3
+    assert torch.isneginf(scores[..., 4:]).all()
+    assert torch.isfinite(raw[4:]).all()
+
+
+def test_lm_eval_loglikelihood_masks_padded_vocab_logits(args):
+    from eval_tasks.eval_adapter import EvalHarnessAdapter
+
+    raw = torch.tensor([0.0, 1.0, 2.0, 3.0, 100.0, 200.0, 300.0, 400.0])
+    args.tokenizer.vocab_size = 4
+    adapter = EvalHarnessAdapter.__new__(EvalHarnessAdapter)
+    adapter.model = Mock(device=torch.device("cpu"))
+    adapter.tokenizer = args.tokenizer
+    adapter.batch_size, adapter.max_length = 1, 8
+    adapter.device, adapter.is_main, adapter.is_pipe_parallel = "cpu", True, False
+    adapter._model_call = lambda batch: raw.expand(
+        batch.size(0), batch.size(1), -1
+    ).clone()
+
+    ((ll, is_greedy),) = adapter._loglikelihood_tokens(
+        [("", [1], [3])], disable_tqdm=True
+    )
+    expected = torch.nn.functional.log_softmax(raw[:4], dim=-1)[3].item()
+    assert is_greedy is True
+    assert ll == pytest.approx(expected)

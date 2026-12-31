@@ -25,7 +25,10 @@ from lm_eval.loggers.utils import get_git_commit_hash
 from lm_eval.tasks import TaskManager
 
 from megatron import mpu
-from megatron.text_generation_utils import generate_samples_from_prompt
+from megatron.text_generation_utils import (
+    generate_samples_from_prompt,
+    mask_padded_vocab_logits,
+)
 from megatron.utils import print_rank_0
 
 
@@ -148,6 +151,11 @@ class EvalHarnessAdapter(TemplateLM):
                 for i in idx:
                     res[i] = (0.0, False)
                 continue
+            logits = mask_padded_vocab_logits(
+                logits,
+                getattr(self.tokenizer, "vocab_size", None),
+                inplace=True,
+            )
             logprobs = F.log_softmax(logits, dim=-1)
             for i, lp, inp in zip(idx, logprobs, inps):
                 cont = torch.tensor(requests[i][2], dtype=torch.long, device=lp.device)
