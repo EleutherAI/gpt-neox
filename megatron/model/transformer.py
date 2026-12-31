@@ -879,6 +879,18 @@ class ParallelSelfAttention(nn.Module):
             )
         return extra_kwargs
 
+    def _flash_dropout_rng(self):
+        """Context for a FlashAttention call that applies attention dropout.
+
+        The kernel draws its dropout mask from the default CUDA RNG stream, which is
+        the same on every TP rank, so corresponding local heads on different ranks
+        would get identical masks. Like the standard attention path, draw the mask
+        from the model-parallel RNG stream instead, which is seeded per TP rank.
+        """
+        if self.training and self.dropout_p > 0:
+            return mpu.get_cuda_rng_tracker().fork()
+        return nullcontext()
+
     def _flash_attention_packed(
         self,
         query_layer,
@@ -890,19 +902,20 @@ class ParallelSelfAttention(nn.Module):
         query_layer = query_layer.squeeze(1).contiguous()
         key_layer = key_layer.squeeze(1).contiguous()
         value_layer = value_layer.squeeze(1).contiguous()
-        output = self.flash_varlen_qkv_fn(
-            query_layer,
-            key_layer,
-            value_layer,
-            cu_seqlens,
-            cu_seqlens,
-            max_seqlen,
-            max_seqlen,
-            dropout_p=self.dropout_p if self.training else 0.0,
-            softmax_scale=self.flash_softmax_scale,
-            causal=True,
-            **self._flash_attention_kwargs(query_layer.device),
-        )
+        with self._flash_dropout_rng():
+            output = self.flash_varlen_qkv_fn(
+                query_layer,
+                key_layer,
+                value_layer,
+                cu_seqlens,
+                cu_seqlens,
+                max_seqlen,
+                max_seqlen,
+                dropout_p=self.dropout_p if self.training else 0.0,
+                softmax_scale=self.flash_softmax_scale,
+                causal=True,
+                **self._flash_attention_kwargs(query_layer.device),
+            )
         return output.transpose(0, 1).unsqueeze(0)
 
     def flash_attention(
@@ -996,15 +1009,16 @@ class ParallelSelfAttention(nn.Module):
                 )
                 output = output.reshape(q_shape)
             else:
-                output = self.flash_qkv_fn(
-                    query_layer,
-                    key_layer,
-                    value_layer,
-                    self.dropout_p if self.training else 0.0,
-                    softmax_scale=self.flash_softmax_scale,
-                    causal=True,
-                    **extra_kwargs,
-                )
+                with self._flash_dropout_rng():
+                    output = self.flash_qkv_fn(
+                        query_layer,
+                        key_layer,
+                        value_layer,
+                        self.dropout_p if self.training else 0.0,
+                        softmax_scale=self.flash_softmax_scale,
+                        causal=True,
+                        **extra_kwargs,
+                    )
 
             matmul_result = output
             # [b, sq, np, hn] -> [b, np, sq, hn]
@@ -1502,6 +1516,25 @@ class ParallelTransformerLayer(nn.Module):
             fn = get_bias_dropout_add(self.training)
         return fn
 
+    def _sequence_parallel_dropout_rng(self):
+        """Context for residual dropout on sequence-sharded activations.
+
+        With sequence parallelism, RowParallelLinear reduce-scatters its output, so
+        each TP rank holds a different slice of the sequence. The default CUDA RNG
+        stream is the same on every TP rank, so the slices would get identical
+        dropout masks at corresponding local positions; draw them from the
+        model-parallel RNG stream, which is seeded per TP rank, instead.
+        Replicated activations keep the default stream, so their copies stay
+        identical across TP ranks.
+        """
+        if (
+            self.neox_args.sequence_parallel
+            and self.training
+            and self.hidden_dropout > 0
+        ):
+            return mpu.get_cuda_rng_tracker().fork()
+        return nullcontext()
+
     def forward(
         self,
         x,
@@ -1628,7 +1661,9 @@ class ParallelTransformerLayer(nn.Module):
                 attention_output, attention_bias = _scale_branch(
                     attention_output, attention_bias, self.residual_multiplier
                 )
-                with torch.enable_grad() if not self.eval else nullcontext():
+                with (
+                    torch.enable_grad() if not self.eval else nullcontext()
+                ), self._sequence_parallel_dropout_rng():
                     if attention_bias is not None:
                         # Use special bias_dropout_fn if we have a bias term from the above attention layer
                         attention_output = bias_dropout_fn(
@@ -1666,7 +1701,9 @@ class ParallelTransformerLayer(nn.Module):
                     attention_output, self.residual_stream_multiplier
                 )
 
-                with torch.enable_grad() if not self.eval else nullcontext():
+                with (
+                    torch.enable_grad() if not self.eval else nullcontext()
+                ), self._sequence_parallel_dropout_rng():
                     if mlp_bias == None or (self.num_experts > 1):
                         # No dropout either
                         assert mlp_bias is None
