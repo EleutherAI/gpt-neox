@@ -2037,6 +2037,8 @@ class NeoXArgs(*BASE_CLASSES):
             norms.add(self.qk_norm or self.norm)
         if self.use_v_norm:
             norms.add(self.v_norm or self.norm)
+        if self.embedding_norm is not None:
+            norms.add(self.embedding_norm)
         if not self.use_bias_in_norms and (
             "te_layernorm" in norms or ("layernorm" in norms and self.layernorm_fusion)
         ):

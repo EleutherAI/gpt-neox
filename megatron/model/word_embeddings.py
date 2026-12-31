@@ -17,6 +17,7 @@ import math
 from torch.nn.parameter import Parameter
 
 from megatron import mpu
+from megatron.model.norms import get_norm
 from megatron.model.positional_embeddings import SinusoidalPositionalEmbedding
 from megatron.model.init_functions import get_init_methods
 from megatron.model.utils import mark_weight_decay_group
@@ -45,6 +46,7 @@ class Embedding(torch.nn.Module):
         init_method,
         num_tokentypes=0,
         use_pos_emb=True,
+        use_embedding_norm=True,
     ):
         super(Embedding, self).__init__()
 
@@ -125,6 +127,16 @@ class Embedding(torch.nn.Module):
         else:
             self.tokentype_embeddings = None
 
+        if use_embedding_norm and neox_args.embedding_norm is not None:
+            norm, eps = get_norm(neox_args, neox_args.embedding_norm)
+            self.embedding_norm = norm(self.hidden_size, eps=eps)
+            # Embedding runs before scatter_to_sequence_parallel_region, so every TP
+            # rank sees the full sequence and already computes full norm gradients.
+            for param in self.embedding_norm.parameters():
+                param.skip_sequence_parallel_grad_sync = True
+        else:
+            self.embedding_norm = None
+
         # Embeddings dropout
         self.embedding_dropout = torch.nn.Dropout(embedding_dropout_prob)
         self.opt_pos_emb_offset = neox_args.opt_pos_emb_offset
@@ -166,6 +178,9 @@ class Embedding(torch.nn.Module):
             embeddings = embeddings + self.tokentype_embeddings(tokentype_ids)
         else:
             assert self.tokentype_embeddings is None
+
+        if self.embedding_norm is not None:
+            embeddings = self.embedding_norm(embeddings)
 
         # Dropout.
         embeddings = self.embedding_dropout(embeddings)

@@ -346,7 +346,7 @@ def mark_norms_for_sequence_parallel_grad_sync(module, neox_args):
         if "norm" in type(module_).__name__.lower():
             # this is a norm, we want to allreduce its weight grads across sequence parallel region
             for param in module_.parameters():
-                # Q/K/V norms set up their own TP grad handling.
+                # Q/K/V norms set up their own TP grad handling; embedding norms run before SP scatter.
                 if getattr(param, "skip_sequence_parallel_grad_sync", False):
                     continue
                 if param.requires_grad and id(param) not in registered_parameters:

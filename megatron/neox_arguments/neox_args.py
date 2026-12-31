@@ -194,12 +194,12 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     layernorm_fusion: bool = False
     """
-    Use the fused layer norm kernel when `norm`, `qk_norm` or `v_norm` is `layernorm`.
+    Use the fused layer norm kernel when `norm`, `qk_norm`, `v_norm`, or `embedding_norm` is `layernorm`.
     """
 
     rmsnorm_fusion: bool = False
     """
-    Use the fused RMS norm kernel when `norm`, `qk_norm` or `v_norm` is `rmsnorm`.
+    Use the fused RMS norm kernel when `norm`, `qk_norm`, `v_norm`, or `embedding_norm` is `rmsnorm`.
     """
 
     use_qk_norm: bool = False
@@ -302,6 +302,22 @@ class NeoXArgsModel(NeoXArgsTemplate):
     not supported with this flag because their kernels compute statistics
     internally; select a native `v_norm`, disable norm fusion, or leave this
     flag disabled.
+    """
+
+    embedding_norm: Literal[
+        "layernorm",
+        "rmsnorm",
+        "non_parametric_layernorm",
+        "non_parametric_rmsnorm",
+        "scalenorm",
+        "te_rmsnorm",
+        "te_layernorm",
+    ] = None
+    """
+    Normalize the embedding output with this norm before the first transformer layer.
+    Unset (the default) means no normalization. Its epsilon comes from the matching
+    epsilon arg (e.g. rms_norm_epsilon), the same way qk_norm and v_norm work.
+    Muse Glimmer and Talkie use "non_parametric_rmsnorm", and BLOOM uses "layernorm".
     """
 
     layernorm_epsilon: float = 1.0e-5

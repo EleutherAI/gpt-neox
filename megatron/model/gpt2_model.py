@@ -379,8 +379,9 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
 
         if weight_tying:
             # The output stage needs only the token table. Unused position tables
-            # there would drift under weight decay and then reset on reload, since a
-            # pipeline checkpoint saves only the input stage's copy (#1577).
+            # and embedding norms there would drift under weight decay and then
+            # reset on reload, since a pipeline checkpoint saves only the input
+            # stage's copy (#1577).
             self.specs.append(
                 TiedLayerSpec(
                     "embed",
@@ -393,6 +394,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                     self.init_method,
                     num_tokentypes=0,
                     use_pos_emb=False,
+                    use_embedding_norm=False,
                     forward_fn=_logits_helper,
                     tied_weight_attr="word_embeddings_weight",
                 )
