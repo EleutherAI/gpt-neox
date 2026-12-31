@@ -139,14 +139,14 @@ def test_prompt_generation_honors_stop_sequence_on_cpu(args, cached_model):
 @pytest.mark.parametrize(
     "prompt,draws,until,expected,steps",
     [
-        ("4", "1234", "23", "1", 3),         # Two-token delimiter after an answer.
-        ("4", "234", "23", "", 2),           # The completion starts with the delimiter.
+        ("4", "1234", "23", "1", 3),  # Two-token delimiter after an answer.
+        ("4", "234", "23", "", 2),  # The completion starts with the delimiter.
         ("4", "1234", ["4", "3"], "12", 3),  # Alternative single-token delimiter.
         ("4", "1234", ["3", "23"], "1", 3),  # Two suffixes match on the same step.
-        ("2", "3104", "23", "31", 3),        # The prompt's 2 cannot start a match.
-        ("4", "1204", "23", "12", 3),        # EOS after a partial match; keep the 2.
-        ("4", "12", "23", "12", 2),          # Token budget after a partial match.
-        ("4", "01", "23", "", 1),            # EOS on the first step stays excluded.
+        ("2", "3104", "23", "31", 3),  # The prompt's 2 cannot start a match.
+        ("4", "1204", "23", "12", 3),  # EOS after a partial match; keep the 2.
+        ("4", "12", "23", "12", 2),  # Token budget after a partial match.
+        ("4", "01", "23", "", 1),  # EOS on the first step stays excluded.
     ],
 )
 def test_lm_eval_strips_complete_stop(
@@ -236,3 +236,100 @@ def test_stream_releases_cache_on_early_exit(args, cached_model, monkeypatch, st
         with pytest.raises(RuntimeError, match="forward failed"):
             next(stream)
     assert layer.layer_past is None
+
+
+def _make_sampling_adapter(args, device, max_gen_toks=6):
+    from eval_tasks.eval_adapter import EvalHarnessAdapter
+
+    args.tokenizer.tokenize = args.tokenizer.encode = lambda text: list(map(int, text))
+    args.tokenizer.detokenize = lambda ids: "".join(map(str, ids))
+    args.recompute = False
+    args.padded_vocab_size = 5
+
+    def uniform_non_eos_logits(inputs):
+        scores = torch.zeros(
+            *inputs[0].shape, args.padded_vocab_size, device=inputs[0].device
+        )
+        scores[..., 0] = -1e9
+        return scores
+
+    model = Mock(device=device, module=Mock(side_effect=uniform_non_eos_logits))
+    adapter = EvalHarnessAdapter.__new__(EvalHarnessAdapter)
+    adapter.model, adapter.neox_args, adapter.tokenizer = model, args, args.tokenizer
+    adapter.max_gen_toks, adapter.is_main = max_gen_toks, True
+    adapter.generate = partial(generation.generate_samples_from_prompt, args, model)
+    return adapter, model
+
+
+_RNG_DEVICES = [
+    torch.device("cpu"),
+    pytest.param(
+        torch.device("cuda"),
+        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+    ),
+]
+
+
+@pytest.mark.parametrize("device", _RNG_DEVICES, ids=["cpu", "cuda"])
+def test_lm_eval_generate_until_preserves_rng_and_advances_across_requests(
+    args, device
+):
+    adapter, model = _make_sampling_adapter(args, device)
+    requests = [
+        SimpleNamespace(args=("1", {"do_sample": True, "temperature": 1.0}))
+        for _ in range(4)
+    ]
+
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(1234)
+        if device.type == "cuda":
+            torch.cuda.manual_seed(1234)
+        cpu_before = torch.get_rng_state()
+        cuda_before = (
+            torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+        )
+
+        first = adapter.generate_until(requests)
+        assert torch.equal(torch.get_rng_state(), cpu_before)
+        if cuda_before is not None:
+            assert torch.equal(torch.cuda.get_rng_state(device), cuda_before)
+        assert len(set(first)) > 1
+        model.module.inference_mode.assert_called_once_with(use_cache=True)
+        model.module.train_mode.assert_called_once()
+
+        second = adapter.generate_until(requests)
+        assert second == first
+        assert torch.equal(torch.get_rng_state(), cpu_before)
+        if cuda_before is not None:
+            assert torch.equal(torch.cuda.get_rng_state(device), cuda_before)
+        assert model.module.inference_mode.call_count == 2
+        assert model.module.train_mode.call_count == 2
+
+
+@pytest.mark.parametrize("device", _RNG_DEVICES, ids=["cpu", "cuda"])
+def test_lm_eval_generate_until_restores_rng_and_train_mode_on_error(args, device):
+    adapter, model = _make_sampling_adapter(args, device)
+    requests = [
+        SimpleNamespace(args=("1", {"do_sample": True, "temperature": 1.0})),
+        SimpleNamespace(args=("1", {"do_sample": True, "temperature": 0.0})),
+    ]
+
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(1234)
+        if device.type == "cuda":
+            torch.cuda.manual_seed(1234)
+        cpu_before = torch.get_rng_state()
+        cuda_before = (
+            torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+        )
+
+        with pytest.raises(ValueError, match="positive temperature"):
+            adapter.generate_until(requests)
+
+        assert torch.equal(torch.get_rng_state(), cpu_before)
+        if cuda_before is not None:
+            assert torch.equal(torch.cuda.get_rng_state(device), cuda_before)
+        model.module.inference_mode.assert_called_once_with(use_cache=True)
+        model.module.train_mode.assert_called_once()
