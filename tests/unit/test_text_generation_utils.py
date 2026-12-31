@@ -34,7 +34,7 @@ def args(monkeypatch):
     monkeypatch.setattr(generation.mpu, "get_model_parallel_group", lambda: None)
     monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
     return SimpleNamespace(
-        tokenizer=SimpleNamespace(eod=0),
+        tokenizer=SimpleNamespace(eod=0, vocab_size=2),
         attention_config=["global"],
         seq_length=16,
         padded_vocab_size=2,
@@ -158,7 +158,7 @@ def test_lm_eval_strips_complete_stop(
     args.tokenizer.tokenize = args.tokenizer.encode = lambda text: list(map(int, text))
     args.tokenizer.detokenize = lambda ids: "".join(map(str, ids))
     args.recompute = recompute
-    args.padded_vocab_size = 5
+    args.padded_vocab_size = args.tokenizer.vocab_size = 5
     sequence = iter(map(int, draws))
 
     def next_scores(inputs):
@@ -237,3 +237,34 @@ def test_stream_releases_cache_on_early_exit(args, cached_model, monkeypatch, st
         with pytest.raises(RuntimeError, match="forward failed"):
             next(stream)
     assert layer.layer_past is None
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "sampled"])
+def test_generation_skips_vocabulary_padding(args, temperature):
+    args.padded_vocab_size = 4  # Tokens 0 and 1, then two padding entries.
+
+    def scores(inputs):
+        return torch.tensor([0.0, 1.0, 50.0, 50.0]).expand(*inputs[0].shape, -1)
+
+    model = Mock(device=torch.device("cpu"), module=Mock(side_effect=scores))
+    *_, (tokens, _, _, logits, _) = generation.stream_tokens(
+        args, model, [[1]], maximum_tokens=8, temperature=temperature
+    )
+    assert tokens.max() < 2
+    assert torch.all(logits[:, 2:] == -float("inf"))
+
+
+def test_loglikelihood_skips_vocabulary_padding(monkeypatch):
+    from eval_tasks.eval_adapter import EvalHarnessAdapter
+
+    adapter = EvalHarnessAdapter.__new__(EvalHarnessAdapter)
+    adapter.model, adapter.tokenizer = Mock(), SimpleNamespace(vocab_size=2)
+    adapter._device, adapter.batch_size, adapter.max_length = "cpu", 1, 8
+    adapter.is_main = adapter.is_pipe_parallel = False
+    raw = torch.tensor([[[0.0, 1.0, 50.0, 50.0]]])
+    monkeypatch.setattr(adapter, "_model_call", lambda batch: raw.clone())
+
+    [(logprob, greedy)] = adapter._loglikelihood_tokens([(None, [0], [1])])
+
+    assert logprob == pytest.approx(raw[0, 0, :2].log_softmax(-1)[1].item())
+    assert greedy
