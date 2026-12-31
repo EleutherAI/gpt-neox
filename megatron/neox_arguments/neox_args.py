@@ -1052,7 +1052,7 @@ class NeoXArgsOther(NeoXArgsTemplate):
 
     eod_mask_loss: bool = False
     """
-    Mask loss for the end of document tokens.
+    Mask loss where the input token is the end-of-document (EOD) token, rather than where the target label is EOD. In next-token training, this masks the prediction following EOD.
     """
 
     adlr_autoresume: bool = False
