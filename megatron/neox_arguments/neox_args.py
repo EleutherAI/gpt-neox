@@ -1483,6 +1483,18 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Directory containing a model checkpoint.
     """
 
+    reference_load: str = None
+    """
+    Directory containing the frozen reference model checkpoint for preference training
+    (DPO, KTO, KL-regularized REINFORCE). Falls back to saved checkpoint metadata, then `load`.
+    """
+
+    reference_iteration: int = None
+    """
+    Checkpoint iteration to load for the frozen reference model. Without `reference_load`,
+    targets `load` (overriding saved metadata); defaults to latest or loaded policy iteration.
+    """
+
     checkpoint_validation_with_forward_pass: bool = False
     """
     save input and output of a forward pass with the checkpoint and validate after load

@@ -49,7 +49,13 @@ from megatron.model import (
 )
 from megatron.model.parameterization import get_param_groups
 from megatron.mpu.mappings import gather_from_model_parallel_region
-from megatron.checkpointing import load_checkpoint, save_checkpoint
+from megatron.checkpointing import (
+    _extract_checkpoint_iteration,
+    _parse_checkpoint_tag_iteration,
+    load_checkpoint,
+    needs_reference_model,
+    save_checkpoint,
+)
 from megatron.data.data_utils import (
     build_train_valid_test_data_loaders,
     is_eval_iter,
@@ -1129,6 +1135,37 @@ def get_learning_rate_scheduler(optimizer, neox_args):
     return lr_scheduler
 
 
+def _resolve_reference_checkpoint(
+    neox_args, policy_iteration_arg, policy_checkpoint_name, policy_state_dict
+):
+    """Resolve (load_dir, iteration, require_checkpoint) for the frozen reference model."""
+    if neox_args.reference_load is not None:
+        return neox_args.reference_load, neox_args.reference_iteration, True
+    if neox_args.reference_iteration is not None:
+        if neox_args.load is None:
+            raise ValueError(
+                "reference_iteration requires either reference_load or load to be set."
+            )
+        return neox_args.load, neox_args.reference_iteration, True
+    if not neox_args.finetune and isinstance(policy_state_dict, dict):
+        saved_ref = policy_state_dict.get("reference_checkpoint")
+        if isinstance(saved_ref, dict) and saved_ref.get("load") is not None:
+            return saved_ref["load"], saved_ref.get("iteration"), True
+    if policy_checkpoint_name is not None:
+        if not neox_args.finetune and neox_args.iteration > 0:
+            print_rank_0(
+                f" > WARNING: Resuming at iteration {neox_args.iteration} without reference_load "
+                f"or saved reference_checkpoint; loading reference_model from {neox_args.load}."
+            )
+        fallback_iter = _parse_checkpoint_tag_iteration(policy_checkpoint_name)
+        if fallback_iter is None:
+            fallback_iter = _extract_checkpoint_iteration(
+                policy_state_dict, policy_iteration_arg
+            )
+        return neox_args.load, fallback_iter, True
+    return None, None, False
+
+
 def setup_model_and_optimizer(neox_args, use_cache=False, iteration=None):
     """Setup memory profiler"""
     if neox_args.memory_profiling:
@@ -1140,26 +1177,15 @@ def setup_model_and_optimizer(neox_args, use_cache=False, iteration=None):
         )
 
     """Setup model and optimizer."""
-    needs_reference_model = (
-        (
-            (neox_args.train_impl == "dpo")
-            and (neox_args.precompute_model_name is None)
-            and (not neox_args.dpo_reference_free)
-        )
-        or (
-            (neox_args.train_impl == "kto")
-            and (neox_args.precompute_model_name is None)
-        )
-        or ((neox_args.train_impl == "reinforce") and (neox_args.kl_div_beta > 0.0))
-    )
+    use_reference_model = needs_reference_model(neox_args)
     model = get_model(neox_args=neox_args, use_cache=use_cache)
-    if needs_reference_model:
+    if use_reference_model:
         reference_model = get_model(neox_args=neox_args, use_cache=use_cache)
     else:
         reference_model = None
     optimizer, param_groups = get_optimizer(model=model, neox_args=neox_args)
     lr_scheduler = get_learning_rate_scheduler(optimizer=optimizer, neox_args=neox_args)
-    if neox_args.deepspeed and needs_reference_model:
+    if neox_args.deepspeed and use_reference_model:
         # Need an optimizer & lr_scheduler so make a very small one to keep deepspeed happy...
         ref_optimizer, ref_param_groups = get_optimizer(
             model=reference_model, neox_args=neox_args, dummy=True
@@ -1185,7 +1211,7 @@ def setup_model_and_optimizer(neox_args, use_cache=False, iteration=None):
             # config_params=neox_args.deepspeed_config,
             mpu=mpu if not neox_args.is_pipe_parallel else None,
         )
-        if needs_reference_model:
+        if use_reference_model:
             reference_model, _, _, _ = deepspeed.initialize(
                 model=reference_model,
                 optimizer=ref_optimizer,
@@ -1220,28 +1246,53 @@ def setup_model_and_optimizer(neox_args, use_cache=False, iteration=None):
     else:
         raise ValueError("Must be using deepspeed to run neox")
 
+    policy_checkpoint_name = None
+    policy_state_dict = None
     if neox_args.load is not None:
-        neox_args.iteration = load_checkpoint(
+        (
+            neox_args.iteration,
+            policy_checkpoint_name,
+            policy_state_dict,
+        ) = load_checkpoint(
             neox_args=neox_args,
             model=model,
             optimizer=optimizer,
             lr_scheduler=lr_scheduler,
             iteration=iteration,
+            return_state_dict=True,
         )
-        if needs_reference_model:
-            _ = load_checkpoint(
-                neox_args=neox_args,
-                model=reference_model,
-                optimizer=ref_optimizer,
-                lr_scheduler=ref_lr_scheduler,
-                iteration=iteration,
-            )
-            reference_model.eval()
         print_rank_0(
             f"Loading checkpoint and starting from iteration {neox_args.iteration}"
         )
     else:
         neox_args.iteration = 0
+
+    if use_reference_model:
+        ref_load, ref_iteration, require_ref_ckpt = _resolve_reference_checkpoint(
+            neox_args, iteration, policy_checkpoint_name, policy_state_dict
+        )
+        if ref_load is not None:
+            _, ref_checkpoint_name, ref_state_dict = load_checkpoint(
+                neox_args=neox_args,
+                model=reference_model,
+                optimizer=ref_optimizer,
+                lr_scheduler=ref_lr_scheduler,
+                iteration=ref_iteration,
+                load_dir=ref_load,
+                load_module_only=True,
+                load_rng=False,
+                require_checkpoint=require_ref_ckpt,
+                return_state_dict=True,
+            )
+            if ref_checkpoint_name is not None:
+                neox_args.reference_load = ref_load
+                resolved_ref_iter = ref_iteration
+                if resolved_ref_iter is None:
+                    resolved_ref_iter = _parse_checkpoint_tag_iteration(ref_checkpoint_name)
+                if resolved_ref_iter is None:
+                    resolved_ref_iter = _extract_checkpoint_iteration(ref_state_dict)
+                neox_args.reference_iteration = resolved_ref_iter
+        reference_model.eval()
 
     # need this for correct lr scheduling resume from ckpt
     # but it will not exist if this is being called for inference
