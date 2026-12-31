@@ -26,7 +26,6 @@ import packaging.version
 from importlib.metadata import version
 
 from dataclasses import dataclass
-from inspect import signature
 from typing import List, Dict
 from socket import gethostname
 
@@ -461,14 +460,7 @@ class NeoXArgs(*BASE_CLASSES):
     ############################################################################################################################
     # start of instantiation
 
-    def __new__(cls, *args, **kwargs):
-        # The dataclass initializer fills in log_z before __post_init__ sees it.
-        instance = super().__new__(cls)
-        if args:
-            initializer = signature(cls.__init__)
-            kwargs = initializer.bind(instance, *args, **kwargs).arguments
-        instance._z_loss_type_explicit = "z_loss_type" in kwargs
-        return instance
+    _z_loss_type_explicit = False
 
     def __post_init__(self):
         """
@@ -649,13 +641,7 @@ class NeoXArgs(*BASE_CLASSES):
             for k, v in overwrite_values.items():
                 config[k] = v
 
-        # Accept obsolete configuration keys so older configs continue to load.
-        config = cls._strip_deprecated_config_keys(config)
-
-        # instantiate class and return
-        # duplicate values and unrecognized keys are again checked upon instantiation
-        _reject_renamed_args(config)
-        return cls(**config)
+        return cls.from_dict(config)
 
     @classmethod
     def from_dict(cls, args_dict: Dict):
@@ -664,7 +650,13 @@ class NeoXArgs(*BASE_CLASSES):
         """
         config = cls._strip_deprecated_config_keys(args_dict)
         _reject_renamed_args(config)
-        return cls(**config)
+        explicit_z_loss_type = "z_loss_type" in config
+        if explicit_z_loss_type and config.get("z_loss", cls.z_loss) == 0.0:
+            raise ValueError("An explicit z_loss_type requires a nonzero z_loss.")
+
+        args = cls(**config)
+        args._z_loss_type_explicit = explicit_z_loss_type
+        return args
 
     ############################################################################################################################
     # start of command line args interface
