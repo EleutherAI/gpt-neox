@@ -1,4 +1,6 @@
 # Based on https://huggingface.co/ibm-granite/granite-3.0-8b-base/blob/main/config.json
+#
+# Granite 3.1 shares this pretraining.
 
 {
   "pipe_parallel_size": 1,
