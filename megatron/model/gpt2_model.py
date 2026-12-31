@@ -25,6 +25,7 @@ from collections import defaultdict
 from megatron.model.utils import (
     Lambda,
     SequentialWrapper,
+    get_attention_head_dim,
     mark_weight_decay_group,
     recursive_setattr,
 )
@@ -287,10 +288,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
 
         # T5 RPE positional embedding
         if self.neox_args.pos_emb == "rpe":
-            hidden_size_per_attention_head = mpu.divide(
-                self.neox_args.hidden_size, self.neox_args.num_attention_heads
-            )
-            rpe_scale = math.sqrt(hidden_size_per_attention_head)
+            rpe_scale = math.sqrt(get_attention_head_dim(self.neox_args))
             rpe_emb = ParallelRelativePositionBias(
                 neox_args=self.neox_args,
                 scale=rpe_scale,

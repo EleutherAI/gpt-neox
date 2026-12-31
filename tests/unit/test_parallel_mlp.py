@@ -22,6 +22,7 @@ from megatron.neox_arguments import NeoXArgs
 
 
 @pytest.mark.cpu
+@pytest.mark.unforked
 def test_bias_free_unfused_gelu_forward_and_backward(monkeypatch):
     monkeypatch.setattr(mpu.initialize, "_MPU_WORLD_SIZE", 1)
     monkeypatch.setattr(mpu.initialize, "_MPU_RANK", 0)

@@ -30,6 +30,7 @@ def save_layer(path, layer_idx, state_dict):
     torch.save(state_dict, path / f"layer_{layer_idx:02}-model_00-model_states.pt")
 
 
+@pytest.mark.unforked
 @pytest.mark.parametrize("num_layers", [1, 2])
 def test_convert_pipeline_checkpoint(tmp_path, num_layers):
     ckpt_dir = tmp_path / "ckpt"
