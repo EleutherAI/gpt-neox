@@ -1548,6 +1548,15 @@ class NeoXArgs(*BASE_CLASSES):
                 assert (
                     self.num_kv_heads % self.model_parallel_size == 0
                 ), "Number of KV heads must be at least model_parallel_size for now!"
+        # The flash attention path never adds the relative position bias, so the
+        # RPE parameters would be created but neither used nor trained.
+        if self.pos_emb == "rpe" and "flash" in self.attention_config:
+            raise ValueError(
+                "pos_emb 'rpe' is not supported with flash attention: the relative "
+                "position bias is only applied by standard attention. Use another "
+                "pos_emb or a non-flash attention type."
+            )
+
         # Flash attention version >=2.3.0 required to combine Flash + Sliding Window Attention
         if "flash" in self.attention_config:
             _flash_version = packaging.version.Version(version("flash-attn"))
