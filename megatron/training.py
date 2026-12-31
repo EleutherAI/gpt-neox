@@ -993,19 +993,17 @@ def get_optimizer(model, neox_args, dummy=False):
                 param.model_parallel = False
 
     # Filter out params that don't require a grad (for soft prompt tuning, etc.)
-    _param_groups = []
     for param_group in param_groups:
-        trainable_params = [p for p in param_group["params"] if p.requires_grad]
-        if dummy:
-            if not trainable_params:
-                continue
-            trainable_params = trainable_params[:1]
-        param_group["params"] = trainable_params
-        _param_groups.append(param_group)
-        if dummy:
-            # Only need one.
-            break
-    param_groups = _param_groups
+        param_group["params"] = [p for p in param_group["params"] if p.requires_grad]
+    # Drop empty groups here: DeepSpeed drops them after the optimizer is built, and
+    # Apex FusedAdam then pairs the remaining groups with the wrong state, so their
+    # params are never updated. Keep one group if all are empty, since optimizers
+    # reject an empty param list.
+    param_groups = [g for g in param_groups if g["params"]] or param_groups[:1]
+    if dummy:
+        # Only need one.
+        param_groups = param_groups[:1]
+        param_groups[0]["params"] = param_groups[0]["params"][:1]
 
     if neox_args.optimizer_type.lower() in ["cpu_adam", "cpu_torch_adam"]:
         if neox_args.optimizer_type.lower() == "cpu_torch_adam":
