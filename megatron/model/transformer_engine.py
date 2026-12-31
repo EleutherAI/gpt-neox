@@ -578,9 +578,6 @@ class TEDelayedScaling(te.common.recipe.DelayedScaling):
     ##TODO Test with H100
     def __init__(self, neox_args):
 
-        self.neox_args = neox_args
-        self.tp_group = get_tensor_model_parallel_group()
-
         if neox_args.te_fp8_format == "e4m3":
             fp8_format = te.common.recipe.Format.E4M3
         elif neox_args.te_fp8_format == "hybrid":
@@ -598,6 +595,11 @@ class TEDelayedScaling(te.common.recipe.DelayedScaling):
             override_linear_precision=override_linear_precision,
             fp8_mha=neox_args.te_fp8_mha,
         )
+
+        # Set after super().__init__(): in TE 1.x, DelayedScaling is a pydantic
+        # dataclass whose constructor replaces the instance __dict__.
+        self.neox_args = neox_args
+        self.tp_group = get_tensor_model_parallel_group()
 
     def get_context(self):
         fp8_group = None
