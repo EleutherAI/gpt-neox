@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -22,6 +23,7 @@ from megatron.model.utils import (
     get_params_for_weight_decay_optimization,
     mark_weight_decay_group,
 )
+from megatron.training import get_optimizer
 
 pytestmark = pytest.mark.cpu
 
@@ -77,3 +79,66 @@ def test_grouping(exclude, decayed):
     assert no_decay["weight_decay"] == 0.0
     assert len(decay["params"]) + len(no_decay["params"]) == len(names)
     assert {names[id(p)] for p in decay["params"]} == decayed
+
+class _PositionalFusedAdam(torch.optim.SGD):
+    """Like Apex FusedAdam: records one list per param group at construction and
+    pairs it with param_groups by position in step()."""
+
+    def __init__(self, params, lr, weight_decay=0.0):
+        super().__init__(params, lr=lr, weight_decay=weight_decay)
+        self.master = [[None] * len(group["params"]) for group in self.param_groups]
+
+    @torch.no_grad()
+    def step(self):
+        for group, master in zip(self.param_groups, self.master):
+            for p, _ in zip(group["params"], master):
+                p.add_(p.grad + group["weight_decay"] * p, alpha=-group["lr"])
+
+
+class _FinalStage(torch.nn.Module):
+    """The last stage of an untied pipeline: final norm and output projection."""
+
+    def __init__(self):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(4)
+        self.output = torch.nn.Linear(4, 8, bias=False)
+        mark_weight_decay_group(self.output.parameters(), "output_layer")
+
+
+@pytest.mark.parametrize(
+    ("freeze_output", "exclude"),
+    [
+        (True, ["norms", "biases"]),  # the decay group holds only frozen params
+        (False, ["norms", "biases", "output_layer"]),  # every param is exempt
+    ],
+)
+def test_stage_without_decayed_params_updates(monkeypatch, freeze_output, exclude):
+    apex, optimizers = ModuleType("apex"), ModuleType("apex.optimizers")
+    optimizers.FusedAdam = _PositionalFusedAdam
+    apex.optimizers = optimizers
+    monkeypatch.setitem(sys.modules, "apex", apex)
+    monkeypatch.setitem(sys.modules, "apex.optimizers", optimizers)
+    stage = _FinalStage()
+    stage.output.weight.requires_grad_(not freeze_output)
+    args = SimpleNamespace(
+        no_load_optim=False,
+        deepspeed=True,
+        optimizer={"params": {"lr": 0.1}},
+        optimizer_type="adam",
+        use_bnb_optimizer=False,
+        weight_decay=0.1,
+        weight_decay_exclude=exclude,
+        parameterization="sp",
+    )
+    optimizer, _ = get_optimizer(stage, args)
+    # DeepSpeed drops empty param groups from the optimizer after it is built.
+    optimizer.param_groups[:] = [g for g in optimizer.param_groups if g["params"]]
+
+    trainable = [p for p in stage.parameters() if p.requires_grad]
+    before = [p.detach().clone() for p in trainable]
+    for p in trainable:
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    # Every trainable param takes one plain gradient step, with no weight decay.
+    for p, old in zip(trainable, before):
+        torch.testing.assert_close(p.detach(), old - 0.1)
