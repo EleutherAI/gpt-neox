@@ -316,7 +316,7 @@ def reduce_weight_grads_from_model_parallel_region(input_):
 def mark_norms_for_sequence_parallel_grad_sync(module, neox_args):
     """Iterate through the modules in our model, and for any "...Norm" classnames,
     register a hook on each of that module's parameters which will allreduce norms' weights' grads across
-    the model (sequence) parallel region.
+    the model (sequence) parallel region. RowParallelLinear biases get the same hook.
     """
 
     if not neox_args.sequence_parallel:
@@ -326,6 +326,15 @@ def mark_norms_for_sequence_parallel_grad_sync(module, neox_args):
     # A normalization wrapper and its child can both expose the same parameter.
     registered_parameters = set()
     for module_ in module.modules():
+        if (
+            isinstance(module_, mpu.RowParallelLinear)
+            and module_.bias is not None
+            and module_.bias.requires_grad
+            and not module_.parallel_output
+        ):
+            # The bias is replicated but added after the reduce-scatter, to this rank's
+            # part of the sequence only, so its gradient is partial on each rank.
+            module_.bias.register_hook(reduce_weight_grads_from_model_parallel_region)
         if "norm" in type(module_).__name__.lower():
             # this is a norm, we want to allreduce its weight grads across sequence parallel region
             for param in module_.parameters():
