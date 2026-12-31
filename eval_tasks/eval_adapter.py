@@ -118,60 +118,55 @@ class EvalHarnessAdapter(TemplateLM):
     @torch.no_grad()
     def _loglikelihood_tokens(self, requests, disable_tqdm=False):
         self.model.module.inference_mode(use_cache=False)
-        try:
-            # longest first, so the first batch shows any OOM
-            order = sorted(
-                range(len(requests)),
-                key=lambda i: -len(requests[i][1] + requests[i][2]),
+        # longest first, so the first batch shows any OOM
+        order = sorted(
+            range(len(requests)), key=lambda i: -len(requests[i][1] + requests[i][2])
+        )
+        res = [None] * len(requests)
+        for start in tqdm(
+            range(0, len(order), self.batch_size),
+            disable=disable_tqdm or not self.is_main,
+        ):
+            idx = order[start : start + self.batch_size]
+            inps = [
+                (requests[i][1] + requests[i][2])[-(self.max_length + 1) :][:-1]
+                for i in idx
+            ]
+            padding_length = max(map(len, inps))
+            batch = torch.tensor(
+                [inp + [0] * (padding_length - len(inp)) for inp in inps],
+                dtype=torch.long,
+                device=self.device,
             )
-            res = [None] * len(requests)
-            for start in tqdm(
-                range(0, len(order), self.batch_size),
-                disable=disable_tqdm or not self.is_main,
-            ):
-                idx = order[start : start + self.batch_size]
-                inps = [
-                    (requests[i][1] + requests[i][2])[-(self.max_length + 1) :][:-1]
-                    for i in idx
-                ]
-                padding_length = max(map(len, inps))
-                batch = torch.tensor(
-                    [inp + [0] * (padding_length - len(inp)) for inp in inps],
-                    dtype=torch.long,
-                    device=self.device,
+            logits = self._model_call(batch)
+            if logits is None:
+                for i in idx:
+                    res[i] = (0.0, False)
+                continue
+            logprobs = F.log_softmax(logits, dim=-1)
+            for i, lp, inp in zip(idx, logprobs, inps):
+                cont = torch.tensor(requests[i][2], dtype=torch.long, device=lp.device)
+                lp = lp[len(inp) - len(cont) : len(inp)]
+                res[i] = (
+                    lp.gather(1, cont.unsqueeze(-1)).sum().item(),
+                    bool((lp.argmax(dim=-1) == cont).all()),
                 )
-                logits = self._model_call(batch)
-                if logits is None:
-                    for i in idx:
-                        res[i] = (0.0, False)
-                    continue
-                logprobs = F.log_softmax(logits, dim=-1)
-                for i, lp, inp in zip(idx, logprobs, inps):
-                    cont = torch.tensor(
-                        requests[i][2], dtype=torch.long, device=lp.device
-                    )
-                    lp = lp[len(inp) - len(cont) : len(inp)]
-                    res[i] = (
-                        lp.gather(1, cont.unsqueeze(-1)).sum().item(),
-                        bool((lp.argmax(dim=-1) == cont).all()),
-                    )
 
-            if self.is_pipe_parallel:
-                # only the last pipeline stage has logits
-                src = self.model.grid.stage_to_global(self.model.num_stages - 1)
-                group = mpu.get_pipe_parallel_group()
-                lls = torch.tensor([r[0] for r in res], dtype=torch.float64).cuda()
-                greedy = torch.tensor([r[1] for r in res], dtype=torch.long).cuda()
-                torch.distributed.broadcast(lls, src=src, group=group)
-                torch.distributed.broadcast(greedy, src=src, group=group)
-                res = list(zip(lls.tolist(), map(bool, greedy.tolist())))
+        if self.is_pipe_parallel:
+            # only the last pipeline stage has logits
+            src = self.model.grid.stage_to_global(self.model.num_stages - 1)
+            group = mpu.get_pipe_parallel_group()
+            lls = torch.tensor([r[0] for r in res], dtype=torch.float64).cuda()
+            greedy = torch.tensor([r[1] for r in res], dtype=torch.long).cuda()
+            torch.distributed.broadcast(lls, src=src, group=group)
+            torch.distributed.broadcast(greedy, src=src, group=group)
+            res = list(zip(lls.tolist(), map(bool, greedy.tolist())))
 
-            return res
-        finally:
-            self.model.module.train_mode()
-            if self.neox_args.is_pipe_parallel and requests:
-                # Training batches must not reuse the evaluation pipeline buffers.
-                self.model.reset_activation_shape()
+        if self.is_pipe_parallel:
+            # Training must not reuse the evaluation's pipeline buffers.
+            self.model.reset_activation_shape()
+        self.model.module.train_mode()
+        return res
 
     def _model_call(self, inps):
         # every rank gets every request, so split each batch over dp ranks
@@ -184,8 +179,7 @@ class EvalHarnessAdapter(TemplateLM):
         data_iterator = iter([{"text": F.pad(inps, pad=(0, 1))}])
 
         if self.neox_args.is_pipe_parallel:
-            # Evaluation batches vary in shape; reset cached pipeline buffers and
-            # activation-partition metadata before each forward pass.
+            # Evaluation batches change shape, so clear the cached pipeline buffers.
             self.model.reset_activation_shape()
             _, logits = self._forward_step_fn(
                 model=self.model, data_iterator=data_iterator
