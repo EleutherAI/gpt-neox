@@ -239,6 +239,14 @@ def stream_tokens(
     per step for batch item 0 if neox_args.return_logits, and is None otherwise. done
     marks EOS or a stop sequence.
     """
+    if "gmlp" in neox_args.attention_config or "amlp" in neox_args.attention_config:
+        if not recompute:
+            raise ValueError(
+                "Generation with gMLP or aMLP layers requires `recompute: true` "
+                "because the spatial gate needs the full token prefix."
+            )
+        model.module.inference_mode(use_cache=False)
+
     model.eval()
 
     if neox_args.is_pipe_parallel:
