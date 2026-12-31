@@ -82,12 +82,17 @@ class GPT2Dataset(torch.utils.data.Dataset):
                 allow_chopped=self.allow_chopped,
                 preserve_data_order=preserve_data_order,
             )
-            self.shuffle_idx_len = self.shuffle_idx.shape[0] - 1
+            # sample_idx has a terminal boundary; shuffle_idx has one entry
+            # per sample. Keep the legacy length for pack_until_overflow,
+            # whose final mapping may reference a missing terminal document.
+            self.shuffle_idx_len = self.shuffle_idx.shape[0]
+            if pack_impl == "pack_until_overflow":
+                self.shuffle_idx_len -= 1
             self.sample_idx_len = self.sample_idx.shape[0] - 1
 
-            if self.shuffle_idx_len != self.sample_idx_len - 1:
+            if self.shuffle_idx.shape[0] != self.sample_idx_len:
                 print(
-                    f"WARNING: shuffle index length ({self.shuffle_idx_len}) is not equal to sample index length ({self.sample_idx_len})"
+                    f"WARNING: shuffle index length ({self.shuffle_idx.shape[0]}) is not equal to sample index length ({self.sample_idx_len})"
                 )
 
     def __len__(self):
