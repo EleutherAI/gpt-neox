@@ -67,10 +67,9 @@ class AnnealingLR(object):
         num_iters_ = self.num_iters
         # Warmup.
         if self.warmup_iter > 0 and self.num_iters <= self.warmup_iter:
-            step = max(1, num_iters_)
-            if step >= self.warmup_iter:
-                return float(self.start_lr)
-            return float(self.start_lr) * step / self.warmup_iter
+            return float(self.start_lr) * min(
+                1.0, max(1, num_iters_) / self.warmup_iter
+            )
 
         num_iters_ = num_iters_ - self.warmup_iter
         end_iter_ = self.end_iter - self.warmup_iter
