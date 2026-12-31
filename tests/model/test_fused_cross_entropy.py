@@ -100,11 +100,8 @@ def test_fused_cross_entropy_matches_reference_and_collectives(
     reference_loss.sum().backward()
     torch.testing.assert_close(fused_logits.grad, reference_logits.grad)
 
-    # max_z also finds the shard holding each token's first maximal logit.
-    max_z_ops = [(targets.numel(), torch.distributed.ReduceOp.MIN, tp_group)]
     assert collective_ops == [
         (targets.numel(), torch.distributed.ReduceOp.MAX, tp_group),
-        *(max_z_ops if z_loss_type == "max_z" else []),
         (2 * targets.numel(), torch.distributed.ReduceOp.SUM, tp_group),
     ]
 

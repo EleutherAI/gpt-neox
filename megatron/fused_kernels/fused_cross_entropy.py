@@ -19,6 +19,7 @@
 
 This implementation combines the target-logit and exponential-sum payloads so
 that tensor-parallel execution needs two all-reduces instead of three.
+Enabled ``max_z`` adds a MIN all-reduce only for groups with multiple ranks.
 """
 
 from typing import Optional, Tuple
@@ -37,7 +38,7 @@ from megatron.mpu.utils import VocabUtility
 def calculate_logits_max(
     vocab_parallel_logits: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Upcast logits and calculate each token's local maximum and its index."""
+    """Upcast logits and calculate each token's local maximum and its first index."""
     vocab_parallel_logits = vocab_parallel_logits.float()
     logits_max, logits_argmax = torch.max(vocab_parallel_logits, dim=-1)
     return vocab_parallel_logits, logits_max, logits_argmax
@@ -114,14 +115,14 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         vocab_parallel_logits, logits_max, logits_argmax = calculate_logits_max(
             vocab_parallel_logits
         )
-        local_max = logits_max.clone() if max_z else None
+        world_size = torch.distributed.get_world_size(group=tp_group)
+        local_max = logits_max.clone() if max_z and world_size > 1 else None
         torch.distributed.all_reduce(
             logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
         )
 
         partition_vocab_size = vocab_parallel_logits.size(-1)
         rank = torch.distributed.get_rank(group=tp_group)
-        world_size = torch.distributed.get_world_size(group=tp_group)
         (
             vocab_start_index,
             vocab_end_index,
@@ -131,7 +132,6 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
 
         max_mask = masked_max_1d = None
         if max_z:
-            # A third, small collective that only max_z needs.
             max_mask, masked_max_1d = locate_first_max(
                 local_max,
                 logits_argmax,
@@ -204,8 +204,8 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
 def fused_vocab_parallel_cross_entropy(
     vocab_parallel_logits, target, tp_group, compute_z_loss=False, z_loss_type="log_z"
 ):
-    """Per-token CE for logits partitioned over ``tp_group`` and, if requested,
-    raw Z-loss. See vocab_parallel_cross_entropy for the z_loss_type penalties."""
+    """Calculate per-token CE for logits partitioned over ``tp_group``, and with
+    compute_z_loss also the raw Z-loss selected by z_loss_type."""
     loss, penalty = _VocabParallelCrossEntropy.apply(
         vocab_parallel_logits, target, tp_group, compute_z_loss, z_loss_type
     )

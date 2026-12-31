@@ -26,6 +26,7 @@ import packaging.version
 from importlib.metadata import version
 
 from dataclasses import dataclass
+from inspect import signature
 from typing import List, Dict
 from socket import gethostname
 
@@ -459,6 +460,15 @@ class NeoXArgs(*BASE_CLASSES):
 
     ############################################################################################################################
     # start of instantiation
+
+    def __new__(cls, *args, **kwargs):
+        # The dataclass initializer fills in log_z before __post_init__ sees it.
+        instance = super().__new__(cls)
+        if args:
+            initializer = signature(cls.__init__)
+            kwargs = initializer.bind(instance, *args, **kwargs).arguments
+        instance._z_loss_type_explicit = "z_loss_type" in kwargs
+        return instance
 
     def __post_init__(self):
         """
@@ -1058,11 +1068,14 @@ class NeoXArgs(*BASE_CLASSES):
             for key, default_value in parent().defaults():
                 if key in ["tokenizer", "tensorboard_writer", "adlr_autoresume_object"]:
                     continue
-                if only_non_defaults:
-                    value = getattr(self, key)
-                    if value == default_value:
-                        continue
-                result[key] = getattr(self, key)
+                value = getattr(self, key)
+                # Preserve an explicit log_z across a worker's coefficient override.
+                if key == "z_loss_type" and self._z_loss_type_explicit:
+                    result[key] = value
+                elif key == "z_loss_type" and self.z_loss == 0.0:
+                    continue
+                elif not only_non_defaults or value != default_value:
+                    result[key] = value
         return result
 
     def get_parent_class_value_dict_extra_ds(
@@ -1500,11 +1513,6 @@ class NeoXArgs(*BASE_CLASSES):
                 "none",
             ), f"te_mha does not support pos_emb {self.pos_emb}"
 
-        if self.z_loss_type != "log_z":
-            assert (
-                self.train_impl == "normal"
-            ), f"z_loss_type {self.z_loss_type} requires train_impl normal"
-
         if self.inter_document_attention_masking:
             assert (
                 self.dataset_impl == "gpt2" and self.train_impl == "normal"
@@ -1666,6 +1674,15 @@ class NeoXArgs(*BASE_CLASSES):
         # the current codebase assumes running with deepspeed only
         if not self.deepspeed:
             return False
+
+        if self.z_loss == 0.0 and (
+            self._z_loss_type_explicit or self.z_loss_type != "log_z"
+        ):
+            raise ValueError("An explicit z_loss_type requires a nonzero z_loss.")
+        if self.z_loss_type != "log_z":
+            assert (
+                self.train_impl == "normal"
+            ), f"z_loss_type {self.z_loss_type} requires train_impl normal"
 
         for name, valid in (
             ("temperature", self.temperature >= 0),
@@ -2030,6 +2047,12 @@ class NeoXArgs(*BASE_CLASSES):
         """
         At runtime, checks types are actually the type specified.
         """
+        z_loss_types = self.__dataclass_fields__["z_loss_type"].type.__args__
+        if self.z_loss_type not in z_loss_types:
+            raise ValueError(
+                f"Invalid z_loss_type {self.z_loss_type!r}. Expected one of {z_loss_types}."
+            )
+
         for field_name, field_def in self.__dataclass_fields__.items():
             actual_value = getattr(self, field_name)
             if actual_value is None:

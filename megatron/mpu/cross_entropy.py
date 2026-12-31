@@ -33,8 +33,8 @@ def calculate_loss(
     compute_z_loss: bool,
     z_loss_type: str = "log_z",
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """Per-token CE, raw Z-loss, and the Z-loss derivative: with respect to log Z,
-    or for max_z with respect to the maximum logit."""
+    """Per-token CE, raw Z-loss, and its derivative with respect to log Z
+    or, for max_z, the maximum logit."""
     log_sum_exp = sum_exp_logits.log()
     loss = log_sum_exp - predicted_logits
     if not compute_z_loss:
@@ -55,16 +55,17 @@ def calculate_loss(
 
 
 def locate_first_max(
-    local_max: torch.Tensor,
+    local_max: Optional[torch.Tensor],
     local_argmax: torch.Tensor,
     global_max: torch.Tensor,
     vocab_start_index: int,
     vocab_end_index: int,
     group,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Find each token's first maximal logit over the full vocabulary, which is
-    where torch.max sends its gradient. Returns a mask that is 1 where another
-    shard holds it, and its index within this shard (0 where masked)."""
+) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+    """Locate each token's first maximum in vocabulary order and mask nonlocal indices."""
+    if local_max is None:
+        return None, local_argmax.view(-1)
+
     # torch.max already returns the first maximum within each shard.
     no_max = torch.full_like(local_argmax, torch.iinfo(local_argmax.dtype).max)
     first_max = torch.where(
@@ -97,15 +98,15 @@ def calculate_gradients(
     if z_loss_grad is None or grad_penalty is None:
         grad_2d[rows, masked_target_1d] -= local_target
         softmax.mul_(grad_output.unsqueeze(-1))
-    elif max_mask is not None and masked_max_1d is not None:
+    elif masked_max_1d is not None:
         # max_z depends only on the maximum logit, so its gradient goes to the
         # first maximal logit, on the shard that holds it.
         grad_2d[rows, masked_target_1d] -= local_target
         softmax.mul_(grad_output.unsqueeze(-1))
-        local_max = 1.0 - max_mask.reshape(-1).float()
-        grad_2d[rows, masked_max_1d] += local_max * (
-            grad_penalty * z_loss_grad
-        ).reshape(-1)
+        max_grad = (grad_penalty * z_loss_grad).reshape(-1)
+        if max_mask is not None:
+            max_grad = (1.0 - max_mask.reshape(-1).float()) * max_grad
+        grad_2d[rows, masked_max_1d] += max_grad
     else:
         # Subtract the CE target first so a small Z gradient survives when p(target) rounds to 1.
         target_probs = grad_2d[rows, masked_target_1d]
@@ -131,7 +132,8 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
 
         # Maximum value along vocab dimension across all GPUs.
         logits_max, logits_argmax = torch.max(vocab_parallel_logits, dim=-1)
-        local_max = logits_max.clone() if max_z else None
+        world_size = get_model_parallel_world_size()
+        local_max = logits_max.clone() if max_z and world_size > 1 else None
         torch.distributed.all_reduce(
             logits_max,
             op=torch.distributed.ReduceOp.MAX,
@@ -144,7 +146,6 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         get_vocab_range = VocabUtility.vocab_range_from_per_partition_vocab_size
         partition_vocab_size = vocab_parallel_logits.size()[-1]
         rank = get_model_parallel_rank()
-        world_size = get_model_parallel_world_size()
         vocab_start_index, vocab_end_index = get_vocab_range(
             partition_vocab_size, rank, world_size
         )
@@ -237,13 +238,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
 def vocab_parallel_cross_entropy(
     vocab_parallel_logits, target, compute_z_loss=False, z_loss_type="log_z"
 ):
-    """Per-token CE and, if requested, the raw Z-loss selected by z_loss_type,
-    with Z the softmax normalizer and m the maximum logit:
-
-    - log_z: (log Z)^2
-    - gpt_j: (log Z - stop_gradient(m))^2
-    - max_z: m^2, with its gradient on the first maximal logit
-    """
+    """Per-token cross entropy, and with compute_z_loss also the selected raw Z-loss."""
     loss, penalty = _VocabParallelCrossEntropy.apply(
         vocab_parallel_logits, target, compute_z_loss, z_loss_type
     )
