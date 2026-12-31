@@ -67,8 +67,8 @@ class EvalHarnessAdapter(TemplateLM):
         devices = [device] if device.type == "cuda" else []
         self.model.module.inference_mode(use_cache=not self.neox_args.recompute)
         try:
-            # Sampling only advances RNG on the sampling rank; fork so training
-            # resumes with synchronized RNG states across TP/PP ranks.
+            # Only the sampling rank draws random numbers. Restoring the RNG
+            # states keeps the ranks in step for training.
             with torch.random.fork_rng(devices=devices):
                 return [
                     self._generate_until(*req.args)
