@@ -522,6 +522,8 @@ def _tp_rank(rank, world_size, store_path):
     try:
         mpu.initialize_model_parallel(world_size)
         yield torch.device("cuda", rank) if use_cuda else torch.device("cpu")
+        # Without it, one rank can destroy the group while the other still uses it.
+        dist.barrier()
     finally:
         mpu.destroy_model_parallel()
         dist.destroy_process_group()

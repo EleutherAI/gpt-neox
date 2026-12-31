@@ -100,6 +100,14 @@ def exists(x):
     return x is not None
 
 
+def get_attention_head_dim(neox_args):
+    """Return the configured attention head width or its legacy default."""
+    head_dim = getattr(neox_args, "head_dim", None)
+    if head_dim is not None:
+        return head_dim
+    return mpu.divide(neox_args.hidden_size, neox_args.num_attention_heads)
+
+
 class Lambda(torch.nn.Module):
     def __init__(self, func):
         super().__init__()
@@ -316,22 +324,34 @@ def reduce_weight_grads_from_model_parallel_region(input_):
 def mark_norms_for_sequence_parallel_grad_sync(module, neox_args):
     """Iterate through the modules in our model, and for any "...Norm" classnames,
     register a hook on each of that module's parameters which will allreduce norms' weights' grads across
-    the model (sequence) parallel region.
+    the model (sequence) parallel region. RowParallelLinear biases get the same hook.
     """
 
     if not neox_args.sequence_parallel:
         # if we aren't using sequence parallelism, this is a no-op
         return
 
+    # A normalization wrapper and its child can both expose the same parameter.
+    registered_parameters = set()
     for module_ in module.modules():
+        if (
+            isinstance(module_, mpu.RowParallelLinear)
+            and module_.bias is not None
+            and module_.bias.requires_grad
+            and not module_.parallel_output
+        ):
+            # The bias is replicated but added after the reduce-scatter, to this rank's
+            # part of the sequence only, so its gradient is partial on each rank.
+            module_.bias.register_hook(reduce_weight_grads_from_model_parallel_region)
         if "norm" in type(module_).__name__.lower():
             # this is a norm, we want to allreduce its weight grads across sequence parallel region
-            for name, param in module_.named_parameters():
+            for param in module_.parameters():
                 # Q/K/V norms set up their own TP grad handling.
                 if getattr(param, "skip_sequence_parallel_grad_sync", False):
                     continue
-                if param.requires_grad:
+                if param.requires_grad and id(param) not in registered_parameters:
                     param.register_hook(reduce_weight_grads_from_model_parallel_region)
+                    registered_parameters.add(id(param))
 
 
 def get_parallel_linear(neox_args):
