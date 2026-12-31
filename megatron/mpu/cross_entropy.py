@@ -26,6 +26,15 @@ from .initialize import get_model_parallel_world_size
 from .utils import VocabUtility
 
 
+def local_logits_max(
+    logits: torch.Tensor, max_z: bool
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Return each token's maximum on this shard and, for max_z, its first index."""
+    if max_z:
+        return torch.max(logits, dim=-1)
+    return torch.amax(logits, dim=-1), None
+
+
 def calculate_loss(
     predicted_logits: torch.Tensor,
     sum_exp_logits: torch.Tensor,
@@ -131,7 +140,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         max_z = compute_z_loss and z_loss_type == "max_z"
 
         # Maximum value along vocab dimension across all GPUs.
-        logits_max, logits_argmax = torch.max(vocab_parallel_logits, dim=-1)
+        logits_max, logits_argmax = local_logits_max(vocab_parallel_logits, max_z)
         world_size = get_model_parallel_world_size()
         local_max = logits_max.clone() if max_z and world_size > 1 else None
         torch.distributed.all_reduce(
@@ -151,7 +160,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         )
 
         max_mask = masked_max_1d = None
-        if max_z:
+        if logits_argmax is not None:
             max_mask, masked_max_1d = locate_first_max(
                 local_max,
                 logits_argmax,

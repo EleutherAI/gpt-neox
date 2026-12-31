@@ -29,6 +29,7 @@ import torch
 from megatron.mpu.cross_entropy import (
     calculate_gradients,
     calculate_loss,
+    local_logits_max,
     locate_first_max,
 )
 from megatron.mpu.utils import VocabUtility
@@ -36,11 +37,11 @@ from megatron.mpu.utils import VocabUtility
 
 @torch.jit.script
 def calculate_logits_max(
-    vocab_parallel_logits: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Upcast logits and calculate each token's local maximum and its first index."""
+    vocab_parallel_logits: torch.Tensor, max_z: bool = True
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Upcast logits and compute the shard-local maxima, including indices for max_z."""
     vocab_parallel_logits = vocab_parallel_logits.float()
-    logits_max, logits_argmax = torch.max(vocab_parallel_logits, dim=-1)
+    logits_max, logits_argmax = local_logits_max(vocab_parallel_logits, max_z)
     return vocab_parallel_logits, logits_max, logits_argmax
 
 
@@ -113,7 +114,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         ctx.logits_dtype = vocab_parallel_logits.dtype
         max_z = compute_z_loss and z_loss_type == "max_z"
         vocab_parallel_logits, logits_max, logits_argmax = calculate_logits_max(
-            vocab_parallel_logits
+            vocab_parallel_logits, max_z
         )
         world_size = torch.distributed.get_world_size(group=tp_group)
         local_max = logits_max.clone() if max_z and world_size > 1 else None
@@ -131,7 +132,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         )
 
         max_mask = masked_max_1d = None
-        if max_z:
+        if logits_argmax is not None:
             max_mask, masked_max_1d = locate_first_max(
                 local_max,
                 logits_argmax,

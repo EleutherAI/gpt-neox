@@ -1043,10 +1043,11 @@ class NeoXArgs(*BASE_CLASSES):
 
     @property
     def all_config(self) -> dict:
-        """
-        returns variables of all args
-        """
-        return self.get_parent_class_value_dict(*BASE_CLASSES)
+        """Export the full config, omitting the inactive Z-loss selector for reloading."""
+        config = self.get_parent_class_value_dict(*BASE_CLASSES)
+        if self.z_loss == 0 and self.z_loss_type == "log_z":
+            del config["z_loss_type"]
+        return config
 
     def get_parent_class_value_dict(
         self, *parent_classes, only_non_defaults=False

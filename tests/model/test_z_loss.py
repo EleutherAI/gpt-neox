@@ -188,6 +188,33 @@ def test_single_rank_max_z_uses_first_local_max(tmp_path):
             _check_max_z_ties(0, 1, device, fused)
 
 
+@pytest.mark.unforked
+def test_cross_entropy_skips_unused_argmax(tmp_path):
+    with _tp_rank(0, 1, tmp_path / "tp-store") as device:
+        logits = torch.randn(1, 2, 4, device=device)
+        labels = torch.tensor([[0, 1]], device=device)
+        mask = torch.ones_like(labels, dtype=logits.dtype)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as trace:
+            for fused in (False, True):
+                for coefficient, selector in (
+                    (0.0, "max_z"),
+                    (0.025, "log_z"),
+                    (0.025, "gpt_j"),
+                ):
+                    cross_entropy(
+                        logits.clone(),
+                        (labels, mask),
+                        _fused=fused,
+                        z_loss=coefficient,
+                        z_loss_type=selector,
+                    )
+    ops = {event.key for event in trace.key_averages()}
+    assert "aten::amax" in ops
+    assert "aten::max" not in ops
+
+
 def _load_z_loss_config(tmp_path, **settings):
     root = Path(__file__).resolve().parents[2]
     config = tmp_path / "z_loss.yml"
@@ -204,16 +231,24 @@ def _load_z_loss_config(tmp_path, **settings):
         ({}, "log_z"),
         ({"z_loss": 0.0}, "log_z"),
         ({"z_loss": 0.025}, "log_z"),
-        ({"z_loss": 0.025, "z_loss_type": "log_z"}, "log_z"),
         ({"z_loss": 1e-4, "z_loss_type": "gpt_j"}, "gpt_j"),
         ({"z_loss": 2e-4, "z_loss_type": "max_z"}, "max_z"),
     ],
 )
-def test_configured_z_loss_on_first_batch(tmp_path, settings, expected):
+def test_z_loss_config_round_trip_and_first_batch(tmp_path, settings, expected):
     launcher = _load_z_loss_config(tmp_path, **settings)
+    config = launcher.all_config
+    if config["z_loss"] == 0:
+        assert "z_loss_type" not in config
+        with pytest.raises(ValueError, match="requires a nonzero z_loss"):
+            NeoXArgs.from_dict({**config, "z_loss_type": "log_z"})
+    else:
+        assert config["z_loss_type"] == expected
+
+    restored = NeoXArgs.from_dict(config)
     worker = NeoXArgs.consume_neox_args(input_args=launcher.get_deepspeed_main_args())
-    assert launcher.z_loss_type == worker.z_loss_type == expected
-    assert worker.z_loss == settings.get("z_loss", 0.0)
+    assert restored.z_loss_type == worker.z_loss_type == expected
+    assert restored.z_loss == worker.z_loss == settings.get("z_loss", 0.0)
     with _tp_rank(0, 1, tmp_path / "tp-store") as device:
         for fused in (False, True):
             _check_sharded_lm_loss(
@@ -237,8 +272,15 @@ def test_invalid_z_loss_type_rejected_during_load(tmp_path, caplog, value):
     assert "z_loss_type" in f"{error.value} {caplog.text}"
 
 
-@pytest.mark.parametrize("selector", ["log_z", "gpt_j", "max_z"])
-@pytest.mark.parametrize("settings", [{}, {"z_loss": 0.0}], ids=["omitted", "zero"])
+@pytest.mark.parametrize(
+    "selector,settings",
+    [
+        ("log_z", {}),
+        ("log_z", {"z_loss": 0.0}),
+        ("gpt_j", {}),
+        ("max_z", {"z_loss": 0.0}),
+    ],
+)
 def test_explicit_z_loss_type_requires_nonzero_coefficient(
     tmp_path, selector, settings
 ):
@@ -251,18 +293,16 @@ def test_explicit_z_loss_type_requires_nonzero_coefficient(
 @pytest.mark.parametrize("settings", [{}, {"z_loss_type": "log_z"}])
 def test_z_loss_coefficient_worker_override(tmp_path, settings):
     launcher = _load_z_loss_config(tmp_path, z_loss=0.025, **settings)
+    worker_args = launcher.get_deepspeed_main_args()
     worker = NeoXArgs.consume_neox_args(
-        input_args=launcher.get_deepspeed_main_args(), overwrite_values={"z_loss": 0.0}
+        input_args=worker_args, overwrite_values={"z_loss": 0.0}
     )
     assert (worker.z_loss, worker.z_loss_type) == (0.0, "log_z")
 
-
-def test_worker_rejects_explicit_log_z_at_zero(tmp_path):
-    launcher = _load_z_loss_config(tmp_path, z_loss=0.025)
     with pytest.raises(
         ValueError, match="z_loss_type='log_z' requires a nonzero z_loss"
     ):
         NeoXArgs.consume_neox_args(
-            input_args=launcher.get_deepspeed_main_args(),
+            input_args=worker_args,
             overwrite_values={"z_loss": 0.0, "z_loss_type": "log_z"},
         )
