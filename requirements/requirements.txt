@@ -9,6 +9,8 @@ mpi4py>=3.0.3
 numpy<2.0
 packaging
 peft==0.9.0
+# pyarrow 26 and later need NumPy 2
+pyarrow<26
 pybind11>=2.6.2
 regex
 # sentencepiece 0.2.3 needs protobuf 7.36.1 or newer, and requirements-wandb.txt pins 4.25.8

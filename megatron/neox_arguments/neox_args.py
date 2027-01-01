@@ -142,6 +142,11 @@ class NeoXArgsModel(NeoXArgsTemplate):
     If num_kv_heads is set, will control only number of query heads.
     """
 
+    head_dim: Optional[int] = None
+    """
+    Width of each query, key, and value attention head. Defaults to hidden_size / num_attention_heads.
+    """
+
     num_kv_heads: int = None
     """
     Number of transformer key/value attention heads.
@@ -493,7 +498,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     rotary_pct: float = 1.0
     """
-    pct of hidden dims to apply rotary positional embedding to
+    Fraction of each attention head dimension to apply rotary positional embedding to.
     """
 
     rotary_proportional: bool = False
@@ -1804,7 +1809,7 @@ class NeoXArgsTextgen(NeoXArgsTemplate):
 
     recompute: bool = False
     """
-    During generation recompute all attention instead of using previously computed keys/values.
+    Recompute the full context at each generation step. Set to true when generating with any gMLP or aMLP layer.
     """
 
     eval_results_prefix: str = ""

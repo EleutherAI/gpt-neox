@@ -733,9 +733,6 @@ def forward_step(
                     ref_outputs, _ = ref_maybe_tuple
                 else:
                     ref_outputs = ref_maybe_tuple
-                # gather across tensor parallel group
-                ref_outputs = gather_from_model_parallel_region(ref_outputs)
-
                 ref_logp = get_logp(ref_outputs, token_logp_labels, neox_args.kto_fp32)
             else:
                 print(f"REF LOGP: {ref_logp.clone().detach().mean()}")
@@ -754,7 +751,6 @@ def forward_step(
             chosen_outputs, _ = chosen_maybe_tuple
         else:
             chosen_outputs = chosen_maybe_tuple
-        chosen_outputs = gather_from_model_parallel_region(chosen_outputs)
         chosen_logp = get_logp(chosen_outputs, token_logp_labels, neox_args.kto_fp32)
         chosen_logp = chosen_logp * loss_mask
         with torch.no_grad():

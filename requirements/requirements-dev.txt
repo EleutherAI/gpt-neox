@@ -3,7 +3,8 @@ clang-format>=13.0.1
 identify>=2.5.35
 packaging>=23.0
 pre-commit>=2.17.0
-pytest>=6.2.3
+# pytest 9.2 breaks pytest-forked
+pytest<9.2
 pytest-cov>=2.11.1
 pytest-forked>=1.3.0
 pytest-html==4.1.1
