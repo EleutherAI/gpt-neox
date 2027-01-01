@@ -1496,6 +1496,17 @@ class ParallelTransformerLayer(nn.Module):
 
         self.layer_past = None  # used to cache k/v pairs in inference
 
+    def _residual_dropout_rng(self):
+        # Only the post-reduction path can hold different sequence shards.
+        if (
+            self.training
+            and self.hidden_dropout > 0
+            and self.neox_args.sequence_parallel
+            and mpu.get_model_parallel_world_size() > 1
+        ):
+            return mpu.get_cuda_rng_tracker().fork()
+        return nullcontext()
+
     def _get_bias_dropout(self):
         if self.bias_dropout_fusion:
             fn = (
@@ -1633,7 +1644,9 @@ class ParallelTransformerLayer(nn.Module):
                 attention_output, attention_bias = _scale_branch(
                     attention_output, attention_bias, self.residual_multiplier
                 )
-                with torch.enable_grad() if not self.eval else nullcontext():
+                with self._residual_dropout_rng(), (
+                    torch.enable_grad() if not self.eval else nullcontext()
+                ):
                     if attention_bias is not None:
                         # Use special bias_dropout_fn if we have a bias term from the above attention layer
                         attention_output = bias_dropout_fn(
@@ -1677,12 +1690,13 @@ class ParallelTransformerLayer(nn.Module):
                         assert mlp_bias is None
                         output = mlp_output + residual
                     else:
-                        output = bias_dropout_fn(
-                            mlp_output,
-                            bias=mlp_bias.expand_as(residual),
-                            residual=residual,
-                            prob=self.hidden_dropout,
-                        )
+                        with self._residual_dropout_rng():
+                            output = bias_dropout_fn(
+                                mlp_output,
+                                bias=mlp_bias.expand_as(residual),
+                                residual=residual,
+                                prob=self.hidden_dropout,
+                            )
 
             return output
 
