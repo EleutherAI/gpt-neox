@@ -373,6 +373,8 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 self.parallel_output,
                 seq_parallel=self.neox_args.sequence_parallel,
             )
+            if self.neox_args.output_logit_scale != 1.0:
+                logits = logits * self.neox_args.output_logit_scale
             return logits
 
         if weight_tying:

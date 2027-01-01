@@ -395,6 +395,7 @@ class ParallelLinear(nn.Module):
 
         self.is_rm = neox_args.train_impl == "rm"
         self.output_multiplier = output_multiplier(neox_args)
+        self.output_logit_scale = neox_args.output_logit_scale
         parallelism = neox_args.output_layer_parallelism if not self.is_rm else "row"
         if parallelism == "column":
             self.final_linear = ColumnParallelLinear(
@@ -444,7 +445,10 @@ class ParallelLinear(nn.Module):
         if self.output_multiplier != 1.0:
             hidden_states = hidden_states * self.output_multiplier
         if not self.is_rm:
-            return self.final_linear(hidden_states)
+            logits, bias = self.final_linear(hidden_states)
+            if self.output_logit_scale != 1.0:
+                logits = logits * self.output_logit_scale
+            return logits, bias
         else:
             return self.rm_linear(hidden_states)
 
