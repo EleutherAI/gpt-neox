@@ -1419,6 +1419,15 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     https://arxiv.org/pdf/2309.10305
     """
 
+    token_weighted_loss: bool = False
+    """
+    Weight every unmasked token equally across all gradient accumulation steps and data-parallel
+    ranks. The default divides each micro-batch loss by its own unmasked token count, so the
+    weight of a token depends on how the global batch is split. Training only, with
+    train_impl "normal" and pipe_parallel_size 0. Assumes that DeepSpeed divides the
+    gradient by gradient_accumulation_steps and by the data-parallel size.
+    """
+
     kto_beta: float = 0.1
     """
     Beta value for KTO

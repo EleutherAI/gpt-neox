@@ -1,0 +1,3 @@
+# Minimal deps for tests/model/test_loss_normalization.py (no DeepSpeed / megatron import).
+torch
+pytest
