@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -56,12 +57,16 @@ def test_cosine_lr_unchanged_inside_decay_window(warmup_iter):
         assert scheduler.get_lr() == pytest.approx(expected, abs=1e-3)
 
 
+# A warmup shorter than one iteration, and warmups that leave no decay window.
 @pytest.mark.cpu
-@pytest.mark.parametrize("warmup_iter", [0, 10])
-@pytest.mark.parametrize("decay_style", ["constant", "linear", "cosine", "exponential"])
+@pytest.mark.parametrize("warmup_iter", [0, 0.1, 10, 100, 120])
+@pytest.mark.parametrize(
+    "decay_style", ["constant", "linear", "cosine", "exponential", "wsd"]
+)
 def test_lr_never_increases_after_warmup(decay_style, warmup_iter):
     scheduler = build_scheduler(warmup_iter, decay_style)
-    scheduler.step(warmup_iter)
+    assert scheduler.get_lr() <= 1.0
+    scheduler.step(math.ceil(warmup_iter))
     prev = scheduler.get_lr()
     # step() with no argument is how DeepSpeed drives the scheduler
     for _ in range(300):

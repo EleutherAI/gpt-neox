@@ -302,6 +302,15 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "The converter would discard the full-head frequency spacing."
         )
 
+    head_dim = get_key(neox_config, "head_dim")
+    num_heads = get_key(neox_config, "num_attention_heads")
+    if head_dim is not None and head_dim * num_heads != get_key(
+        neox_config, "hidden_size"
+    ):
+        raise NotImplementedError(
+            "Hugging Face export requires head_dim = hidden_size / num_attention_heads."
+        )
+
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
     )
