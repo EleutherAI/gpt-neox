@@ -66,7 +66,9 @@ def ordered_corpus(tmp_path):
     return prefix, documents
 
 
-def make_dataset(prefix, document_ids, preserve_data_order, seed=123, num_epochs=2):
+def make_dataset(
+    prefix, document_ids, preserve_data_order, seed=123, num_epochs=2, **kwargs
+):
     return gpt2_dataset.GPT2Dataset(
         name="train",
         data_prefix=prefix,
@@ -77,6 +79,7 @@ def make_dataset(prefix, document_ids, preserve_data_order, seed=123, num_epochs
         seq_length=4,
         seed=seed,
         preserve_data_order=preserve_data_order,
+        **kwargs,
     )
 
 
@@ -97,6 +100,19 @@ def test_ordered_samples_follow_source_and_repeat_epochs(
     stream = np.concatenate([documents[i] for i in expected_ids])
     for i in range(len(dataset)):
         np.testing.assert_array_equal(dataset[i]["text"], stream[4 * i : 4 * i + 5])
+
+
+@pytest.mark.parametrize("pack_impl", ["pack_until_overflow", "unpacked"])
+def test_split_samples_come_from_its_own_documents(
+    ordered_corpus, single_process, index_helpers, pack_impl
+):
+    # Valid and test splits get document IDs that do not start at 0.
+    prefix, _ = ordered_corpus
+    dataset = make_dataset(prefix, [2, 3], False, pack_impl=pack_impl)
+    for i in range(len(dataset)):
+        tokens = dataset[i]["text"]
+        # Document d holds tokens 10 * (d + 1) and up; padding is 0.
+        assert set(tokens[tokens > 0] // 10 - 1) <= {2, 3}
 
 
 def test_ordered_and_shuffled_caches_are_independent(
@@ -250,3 +266,30 @@ def test_order_validation_runs_before_loading_data():
     args.train_data_paths = ["a", "b"]
     with pytest.raises(ValueError, match="single training dataset"):
         data_utils.build_train_valid_test_data_loaders(args)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_skipping_the_last_document_of_a_pass_wraps(
+    tmp_path, single_process, index_helpers, seed
+):
+    # allow_chopped=False skips document 2, which is longer than seq_length + 1.
+    # Some seeds shuffle it to the end of a pass.
+    prefix = str(tmp_path / "skip_text_document")
+    builder = indexed_dataset.make_builder(prefix + ".bin", "mmap")
+    for document in [[1, 2, 3], [4, 5, 6], list(range(1, 40))]:
+        builder.add_item(np.array(document, dtype=np.int32))
+        builder.end_document()
+    builder.finalize(prefix + ".idx")
+    dataset = gpt2_dataset.GPT2Dataset(
+        name="train",
+        data_prefix=prefix,
+        documents=np.arange(3, dtype=np.int32),
+        indexed_dataset=indexed_dataset.make_dataset(prefix, "mmap", skip_warmup=True),
+        num_samples=4,
+        num_epochs=None,
+        seq_length=8,
+        seed=seed,
+        pack_impl="pack_until_overflow",
+        allow_chopped=False,
+    )
+    assert set(dataset.doc_idx) == {0, 1}

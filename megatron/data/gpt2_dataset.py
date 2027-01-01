@@ -339,30 +339,40 @@ def _build_index_mappings(
                 sample_idx = []
                 doc_idx = []
                 # Iterate over files until we have enough samples.
-                temp_shuffle_idx = np.arange(len(documents))
+                # Shuffle this split's document IDs, not positions 0..n-1.
+                temp_shuffle_idx = np.array(documents, copy=True)
                 np_rng.shuffle(temp_shuffle_idx)
                 running_length = 0
                 curr_shuffle_idx = 0
+                # Documents skipped in a row; a full pass of skips means none can be used.
+                num_skipped = 0
                 while len(sample_idx) < num_samples:
-                    if not allow_chopped:
-                        # +1 since we shift left/right by 1
-                        if sizes[temp_shuffle_idx[curr_shuffle_idx]] > seq_length + 1:
-                            curr_shuffle_idx += 1
-                            continue
+                    doc = temp_shuffle_idx[curr_shuffle_idx]
+                    # Advance (and reshuffle at the end of a pass) before the skip
+                    # checks, so skipping the last document of a pass also wraps.
+                    curr_shuffle_idx += 1
+                    if curr_shuffle_idx == len(documents):
+                        curr_shuffle_idx = 0
+                        np_rng.shuffle(temp_shuffle_idx)
+                    # +1 since we shift left/right by 1
+                    skip = not allow_chopped and sizes[doc] > seq_length + 1
                     # First, check if we need to skip this item...
-                    if label_dataset is not None:
-                        if np.all(
-                            label_dataset.get(temp_shuffle_idx[curr_shuffle_idx])[
-                                : seq_length + 1
-                            ]
-                            == -100
-                        ):
-                            curr_shuffle_idx += 1
-                            continue
-                    doc_length = sizes[temp_shuffle_idx[curr_shuffle_idx]]
+                    if not skip and label_dataset is not None:
+                        skip = np.all(label_dataset.get(doc)[: seq_length + 1] == -100)
+                    if skip:
+                        num_skipped += 1
+                        if num_skipped >= len(documents):
+                            raise ValueError(
+                                f"No usable documents for the {name} dataset: every "
+                                "document is longer than seq_length + 1 with "
+                                "allow_chopped=False, or has only masked labels."
+                            )
+                        continue
+                    num_skipped = 0
+                    doc_length = sizes[doc]
                     if running_length == 0:
                         sample_idx.append(np.array([len(doc_idx), 0]))
-                        doc_idx.append(temp_shuffle_idx[curr_shuffle_idx])
+                        doc_idx.append(doc)
                         running_length += doc_length
                     else:
                         if running_length + doc_length > (seq_length + 1):
@@ -370,11 +380,7 @@ def _build_index_mappings(
                             sample_idx.append(np.array([len(doc_idx), 0]))
                         else:
                             running_length += doc_length
-                        doc_idx.append(temp_shuffle_idx[curr_shuffle_idx])
-                    curr_shuffle_idx += 1
-                    if curr_shuffle_idx == len(documents):
-                        curr_shuffle_idx = 0
-                        np_rng.shuffle(temp_shuffle_idx)
+                        doc_idx.append(doc)
                 sample_idx.append(np.array([len(doc_idx), 0]))
                 np.save(doc_idx_filename, doc_idx, allow_pickle=True)
                 np.save(sample_idx_filename, sample_idx, allow_pickle=True)
@@ -389,16 +395,20 @@ def _build_index_mappings(
                 doc_idx = list()
                 doc_i = 0
                 while len(doc_idx) <= num_samples:
+                    # Map the position within this split to its document id.
+                    doc_id = documents[doc_i]
                     if not allow_chopped:
                         # +1 since we shift left/right by 1
-                        if sizes[doc_i] > seq_length + 1:
+                        if sizes[doc_id] > seq_length + 1:
                             doc_i = (doc_i + 1) % len(documents)
                             continue
                     # Just in case we have bad data in the loop...
-                    if np.all(label_dataset.get(doc_i)[:seq_length] == -100):
+                    if label_dataset is not None and np.all(
+                        label_dataset.get(doc_id)[:seq_length] == -100
+                    ):
                         doc_i = (doc_i + 1) % len(documents)
                         continue
-                    doc_idx.append(doc_i)
+                    doc_idx.append(doc_id)
                     doc_i = (doc_i + 1) % len(documents)
                 np.save(doc_idx_filename, doc_idx, allow_pickle=True)
                 np.save(sample_idx_filename, sample_idx, allow_pickle=True)
