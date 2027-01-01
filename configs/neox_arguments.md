@@ -1068,7 +1068,9 @@ Misc. Arguments
 
     Default = False
 
-    Mask loss where the input token is the end-of-document (EOD) token, rather than where the target label is EOD. In next-token training, this masks the prediction following EOD.
+    Mask the loss on the token that follows each end-of-document (EOD) token.
+    For [A, EOD, B], predicting EOD after A still counts toward the loss, and
+    predicting B after EOD does not.
 
 - **adlr_autoresume**: bool
 
