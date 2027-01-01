@@ -67,14 +67,20 @@ class AnnealingLR(object):
         num_iters_ = self.num_iters
         # Warmup.
         if self.warmup_iter > 0 and self.num_iters <= self.warmup_iter:
-            return float(self.start_lr) * max(1, num_iters_) / self.warmup_iter
+            lr = float(self.start_lr) * max(1, num_iters_) / self.warmup_iter
+            # A warmup shorter than one iteration would overshoot start_lr.
+            return min(lr, float(self.start_lr))
 
         num_iters_ = num_iters_ - self.warmup_iter
-        if self.decay_style == "linear":
-            end_iter_ = self.end_iter - self.warmup_iter
+        end_iter_ = self.end_iter - self.warmup_iter
+        if (
+            self.decay_style in ("linear", "cosine", "exponential", "wsd")
+            and end_iter_ <= 0
+        ):
+            lr = float(self.min_lr)
+        elif self.decay_style == "linear":
             lr = self.start_lr * (end_iter_ - num_iters_) / end_iter_
         elif self.decay_style == "cosine":
-            end_iter_ = self.end_iter - self.warmup_iter
             # Hold at min_lr once decay is done (e.g. lr_decay_iters < train_iters),
             # otherwise the cosine would climb back up to start_lr.
             num_iters_ = min(num_iters_, end_iter_)
@@ -85,15 +91,13 @@ class AnnealingLR(object):
             )
         elif self.decay_style == "exponential":
             # exp(-0.693) = 1/2
-            end_iter = self.end_iter - self.warmup_iter
-            lr = self.start_lr * math.exp(-0.693 * num_iters_ / end_iter)
+            lr = self.start_lr * math.exp(-0.693 * num_iters_ / end_iter_)
         elif self.decay_style == "wsd":
             # Warmup-Stable-Decay schedule from the MiniCPM paper
             # (https://arxiv.org/abs/2404.06395)
             # After warmup: hold at start_lr (stable phase), then cosine
             # decay to min_lr over the final wsd_decay_ratio fraction of
             # total post-warmup iterations.
-            end_iter_ = self.end_iter - self.warmup_iter
             decay_iters = int(end_iter_ * self.wsd_decay_ratio)
             stable_iters = end_iter_ - decay_iters
             if num_iters_ <= stable_iters:
