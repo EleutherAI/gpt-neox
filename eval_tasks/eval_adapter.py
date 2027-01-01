@@ -63,12 +63,17 @@ class EvalHarnessAdapter(TemplateLM):
         return self.tokenizer.tokenize(string)
 
     def generate_until(self, requests, disable_tqdm=False):
+        device = torch.device(self.model.device)
+        devices = [device] if device.type == "cuda" else []
         self.model.module.inference_mode(use_cache=not self.neox_args.recompute)
         try:
-            return [
-                self._generate_until(*req.args)
-                for req in tqdm(requests, disable=disable_tqdm or not self.is_main)
-            ]
+            # Only the sampling rank draws random numbers. Restoring the RNG
+            # states keeps the ranks in step for training.
+            with torch.random.fork_rng(devices=devices):
+                return [
+                    self._generate_until(*req.args)
+                    for req in tqdm(requests, disable=disable_tqdm or not self.is_main)
+                ]
         finally:
             self.model.module.train_mode()
 
