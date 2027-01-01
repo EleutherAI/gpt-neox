@@ -1737,6 +1737,15 @@ class NeoXArgs(*BASE_CLASSES):
                 raise ValueError(error_message)
                 return False
 
+        if self.attention_softmax_scale is not None:
+            if not self.attention_softmax_scale > 0:
+                raise ValueError("attention_softmax_scale must be greater than zero")
+            if self.parameterization != "sp" or self.te_mha or self.te_fp8_mha:
+                raise ValueError(
+                    "attention_softmax_scale is not supported with mup, completep or "
+                    "Transformer Engine attention"
+                )
+
         if self.parameterization != "sp":
             self._validate_parameterization()
 

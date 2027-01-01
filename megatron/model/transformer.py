@@ -460,9 +460,14 @@ def _get_attention_scaling(
     apply_query_key_layer_scaling,
     mup,
     mup_attn_temp,
+    attention_softmax_scale=None,
 ):
     coeff = None
-    norm_factor = math.sqrt(hidden_size_per_attention_head)
+    if attention_softmax_scale is not None:
+        # Q * K^T is divided by norm_factor, so this multiplies it by the scale.
+        norm_factor = 1.0 / attention_softmax_scale
+    else:
+        norm_factor = math.sqrt(hidden_size_per_attention_head)
 
     if apply_query_key_layer_scaling:
         coeff = max(1, layer_number)
@@ -668,11 +673,12 @@ class ParallelSelfAttention(nn.Module):
             apply_query_key_layer_scaling=self.apply_query_key_layer_scaling,
             mup=neox_args.parameterization != "sp",
             mup_attn_temp=neox_args.mup_attn_temp,
+            attention_softmax_scale=neox_args.attention_softmax_scale,
         )
         # Flash Attention applies one score scale, which defaults to 1/sqrt(head_dim).
         # μP and CompleteP use 1/(head_dim * mup_attn_temp) instead.
         self.flash_softmax_scale = (
-            None
+            neox_args.attention_softmax_scale
             if neox_args.parameterization == "sp"
             else (coeff if coeff is not None else 1.0) / self.norm_factor
         )
