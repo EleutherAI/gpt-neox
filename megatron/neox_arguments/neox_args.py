@@ -1057,7 +1057,9 @@ class NeoXArgsOther(NeoXArgsTemplate):
 
     eod_mask_loss: bool = False
     """
-    Mask loss for the end of document tokens.
+    Mask the loss on the token that follows each end-of-document (EOD) token.
+    For [A, EOD, B], predicting EOD after A still counts toward the loss, and
+    predicting B after EOD does not.
     """
 
     adlr_autoresume: bool = False
