@@ -190,7 +190,7 @@ def _free_tcp_port() -> int:
 
 
 def _run_two_rank_normalizer(rank, world_size, master_port):
-    # Use an explicit loopback init_method so Windows does not pick a corporate hostname.
+    # Use an explicit loopback TCP init_method for a stable local process group.
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(master_port)
     dist.init_process_group(
@@ -283,7 +283,7 @@ def test_data_parallel_normalizer_simulated_ranks():
 
 @pytest.mark.skipif(
     sys.platform == "win32",
-    reason="gloo multiprocessing is unreliable on Windows when loopback hostnames differ",
+    reason="live gloo multiprocessing is not reliable on all platforms",
 )
 def test_two_rank_data_parallel_normalizer():
     port = _free_tcp_port()
