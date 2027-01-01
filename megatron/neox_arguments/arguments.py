@@ -259,6 +259,7 @@ def _validate_qk_norm_args(
     num_kv_heads,
     model_parallel_size,
     te_mha=False,
+    head_dim=None,
 ):
     """Validate QK normalization options before model construction."""
     if use_qk_norm and te_mha:
@@ -299,7 +300,7 @@ def _validate_qk_norm_args(
         and effective_num_kv_heads != num_attention_heads
         and not qk_norm_separate
     ):
-        head_size = hidden_size // num_attention_heads
+        head_size = head_dim or hidden_size // num_attention_heads
         q_norm_size = num_attention_heads // model_parallel_size * head_size
         k_norm_size = effective_num_kv_heads // model_parallel_size * head_size
         raise ValueError(
@@ -1726,10 +1727,14 @@ class NeoXArgs(*BASE_CLASSES):
         for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be greater than zero")
+        if self.head_dim is not None and self.head_dim <= 0:
+            raise ValueError("head_dim must be greater than zero")
 
         # Checks.
-        if self.hidden_size % self.num_attention_heads != 0 and not (
-            "mamba" in self.attention_config
+        if (
+            self.head_dim is None
+            and self.hidden_size % self.num_attention_heads != 0
+            and "mamba" not in self.attention_config
         ):
             error_message = (
                 f"{FAIL}"
@@ -1745,7 +1750,7 @@ class NeoXArgs(*BASE_CLASSES):
                 raise ValueError("`rotary_proportional` requires `pos_emb: rotary`.")
             if not 0 < self.rotary_pct < 1:
                 raise ValueError("`rotary_proportional` requires 0 < rotary_pct < 1.")
-            head_dim = self.hidden_size // self.num_attention_heads
+            head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
             rotary_dim = int(head_dim * self.rotary_pct)
             if rotary_dim == 0 or rotary_dim % 2:
                 raise ValueError(
@@ -1774,6 +1779,7 @@ class NeoXArgs(*BASE_CLASSES):
             num_kv_heads=self.num_kv_heads,
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
+            head_dim=self.head_dim,
         )
 
         _validate_v_norm_args(

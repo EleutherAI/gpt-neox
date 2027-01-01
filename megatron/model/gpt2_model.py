@@ -25,6 +25,7 @@ from collections import defaultdict
 from megatron.model.utils import (
     Lambda,
     SequentialWrapper,
+    get_attention_head_dim,
     mark_weight_decay_group,
     recursive_setattr,
 )
@@ -106,9 +107,11 @@ def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics
     if compute_z_loss:
         losses, penalties = losses
     loss_mask = loss_mask.view(-1)
-    loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
+    # A fully masked micro-batch gives zero loss instead of 0 / 0.
+    denominator = loss_mask.sum().clamp_min(1.0)
+    loss = torch.sum(losses.view(-1) * loss_mask) / denominator
     if compute_z_loss:
-        penalty = torch.sum(penalties.view(-1) * loss_mask) / loss_mask.sum()
+        penalty = torch.sum(penalties.view(-1) * loss_mask) / denominator
         loss = add_z_loss(loss, penalty, z_loss, metrics)
     return loss
 
@@ -287,10 +290,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
 
         # T5 RPE positional embedding
         if self.neox_args.pos_emb == "rpe":
-            hidden_size_per_attention_head = mpu.divide(
-                self.neox_args.hidden_size, self.neox_args.num_attention_heads
-            )
-            rpe_scale = math.sqrt(hidden_size_per_attention_head)
+            rpe_scale = math.sqrt(get_attention_head_dim(self.neox_args))
             rpe_emb = ParallelRelativePositionBias(
                 neox_args=self.neox_args,
                 scale=rpe_scale,

@@ -184,7 +184,8 @@ def init_wandb(neox_args):
                 "Skipping wandb. Execute `wandb login` on local or main node machine to enable.",
                 flush=True,
             )
-        wandb.config.update(neox_args.all_config)
+        else:
+            wandb.config.update(neox_args.all_config)
 
 
 def obtain_resource_pool(

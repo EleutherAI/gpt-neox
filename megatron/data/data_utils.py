@@ -16,7 +16,7 @@ import math
 import torch
 import numpy as np
 from typing import List, Tuple
-from itertools import zip_longest, cycle
+from itertools import zip_longest
 from functools import partial
 
 from megatron import mpu, print_rank_0
@@ -101,6 +101,7 @@ def build_the_dataset(
     seed,
     skip_warmup,
     build_index_mappings=True,
+    use_shared_fs=True,
     label_prefix=None,
     pos_label_prefix=None,
     neg_label_prefix=None,
@@ -184,6 +185,7 @@ def build_the_dataset(
             pack_impl=pack_impl,
             allow_chopped=allow_chopped,
             build_index_mappings=build_index_mappings,
+            use_shared_fs=use_shared_fs,
             label_dataset=label_dataset,
             reward_dataset=reward_dataset,
             ref_dataset=precompute_indexed_dataset,
@@ -203,6 +205,7 @@ def build_the_dataset(
             pack_impl=pack_impl,
             allow_chopped=allow_chopped,
             build_index_mappings=build_index_mappings,
+            use_shared_fs=use_shared_fs,
             pos_label_dataset=pos_label_dataset,
             neg_label_dataset=neg_label_dataset,
             pos_ref_dataset=pos_ref_dataset,
@@ -446,6 +449,7 @@ def build_weighted_datasets(
                     seed=neox_args.seed,
                     skip_warmup=(not neox_args.mmap_warmup),
                     build_index_mappings=build_index_mappings,
+                    use_shared_fs=neox_args.use_shared_fs,
                     label_prefix=train_label_path,
                     dataset_impl=neox_args.dataset_impl,
                     pos_data_prefix=pos_train_path,
@@ -475,6 +479,7 @@ def build_weighted_datasets(
                     seed=neox_args.seed,
                     skip_warmup=(not neox_args.mmap_warmup),
                     build_index_mappings=build_index_mappings,
+                    use_shared_fs=neox_args.use_shared_fs,
                     label_prefix=valid_label_path,
                     dataset_impl=neox_args.dataset_impl,
                     pos_data_prefix=pos_valid_path,
@@ -503,6 +508,7 @@ def build_weighted_datasets(
                     seed=neox_args.seed,
                     skip_warmup=(not neox_args.mmap_warmup),
                     build_index_mappings=build_index_mappings,
+                    use_shared_fs=neox_args.use_shared_fs,
                     label_prefix=test_label_path,
                     dataset_impl=neox_args.dataset_impl,
                     pos_data_prefix=pos_test_path,
@@ -938,15 +944,17 @@ def shift_and_wrap_data_loaders(neox_args, data_loaders, loop=True):
         )
 
     def loop_iterator(data_loader):
+        # itertools.cycle would keep every batch of the first pass in memory, and
+        # would replay only the batches after the resume point.
         while True:
             for x in data_loader:
                 yield x
-            data_loader.start_iter = 0
+            data_loader.batch_sampler.start_iter = 0
 
     # Build iterators.
     if train_dataloader is not None:
         if loop:
-            train_data_iterator = cycle(train_dataloader)
+            train_data_iterator = loop_iterator(train_dataloader)
         else:
             train_data_iterator = iter(train_dataloader)
     else:
@@ -954,7 +962,7 @@ def shift_and_wrap_data_loaders(neox_args, data_loaders, loop=True):
 
     if valid_dataloader is not None:
         if loop:
-            valid_data_iterator = cycle(valid_dataloader)
+            valid_data_iterator = loop_iterator(valid_dataloader)
         else:
             valid_data_iterator = iter(valid_dataloader)
     else:
@@ -962,7 +970,7 @@ def shift_and_wrap_data_loaders(neox_args, data_loaders, loop=True):
 
     if test_dataloader is not None:
         if loop:
-            test_data_iterator = cycle(test_dataloader)
+            test_data_iterator = loop_iterator(test_dataloader)
         else:
             test_data_iterator = iter(test_dataloader)
     else:
