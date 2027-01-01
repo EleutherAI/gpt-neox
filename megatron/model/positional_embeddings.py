@@ -160,11 +160,11 @@ def apply_rotary_pos_emb_torch(
 
 
 class AliBi(torch.nn.Module):
-    def __init__(self, num_heads, mp_size=1, mp_rank=1):
+    def __init__(self, num_heads, mp_size=1, mp_rank=0):
         super().__init__()
         # megatron splits across heads, so we need to make sure each
         # head receives the correct matrix
-        assert mp_size <= num_heads and mp_rank <= mp_size
+        assert mp_size <= num_heads and 0 <= mp_rank < mp_size
         self.mp_size = mp_size
         self.mp_rank = mp_rank
         self.num_heads = num_heads
@@ -211,7 +211,9 @@ class AliBi(torch.nn.Module):
             a = self.cached_matrix
         else:
             target_seq_len = (
-                seq_len_k if self.cached_seq_len is None else self.cached_seq_len * 4
+                seq_len_k
+                if self.cached_seq_len is None
+                else max(seq_len_k, self.cached_seq_len * 4)
             )
             a = -torch.tril(
                 torch.arange(target_seq_len)
@@ -228,6 +230,9 @@ class AliBi(torch.nn.Module):
         # If the AliBi matrix is larger than the key length, clip it.
         if self.cached_seq_len > seq_len_k:
             a = self.cached_matrix[:, :seq_len_k, :seq_len_k]
+
+        if a.device != device or a.dtype != dtype:
+            a = a.to(device=device, dtype=dtype)
 
         if seq_len_q != seq_len_k:
             # In the train case x has dimensionality [b, np, sq, sk] with sq == sk
@@ -246,45 +251,4 @@ class AliBi(torch.nn.Module):
 
     def forward(self, x):
         # [b, np, sq, sk]
-        seq_len_q = x.shape[-2]
-        seq_len_k = x.shape[-1]
-
-        # Initialize the AliBi matrix to match the first provided key length; grow it exponentially
-        # afterwards if longer inputs are provided. This is important for inference, where we will
-        # encounter progressively longer samples; it should have no effect at training time.
-        if self.cached_seq_len is not None and self.cached_seq_len >= seq_len_k:
-            a = self.cached_matrix
-        else:
-            target_seq_len = (
-                seq_len_k if self.cached_seq_len is None else self.cached_seq_len * 4
-            )
-            a = -torch.tril(
-                torch.arange(target_seq_len)
-                .view(target_seq_len, 1)
-                .repeat(1, target_seq_len)
-                + torch.arange(0, -target_seq_len, -1)
-            )
-            a = a.to(x.device).to(x.dtype)
-            slopes = self.slopes.to(a.device).to(a.dtype)
-            a = a * slopes.view(self.slopes.shape[0], 1, 1)
-            self.cached_seq_len = target_seq_len
-            self.cached_matrix = a
-
-        # If the AliBi matrix is larger than the key length, clip it.
-        if self.cached_seq_len > seq_len_k:
-            a = self.cached_matrix[:, :seq_len_k, :seq_len_k]
-
-        if seq_len_q != seq_len_k:
-            # In the train case x has dimensionality [b, np, sq, sk] with sq == sk
-            # The number of query tokens is equal to the number of key tokens
-            # At inference time with cache in layer_past sq is not equal to sk. sq only contains one token (the last one in the full sequence)
-            # In this case we use the appropriate token index of the cache matrix.
-            # As the cache matrix could already be bigger from a past inference, not the last token index in the sq sequence is used
-            assert (
-                seq_len_q == 1
-            ), "assumption sq == sk unless at inference time with cache in layer_past with sq == 1"
-            a = a[:, seq_len_k - 1, :].view(
-                a.shape[0], 1, a.shape[2]
-            )  # seq_len_k - 1 points to the last token index in the current inference batch.
-
-        return x + a
+        return x + self.bias(x.shape[-2], x.shape[-1], x.device, x.dtype)
