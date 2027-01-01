@@ -177,16 +177,52 @@ def get_checkpoint_tag(iteration: int) -> str:
     return f"global_step{iteration}"
 
 
-def delete_old_checkpoints(save_dir, n_to_keep):
+def _same_checkpoint_dir(path_a, path_b) -> bool:
+    return (
+        path_a is not None
+        and path_b is not None
+        and os.path.realpath(path_a) == os.path.realpath(path_b)
+    )
+
+
+def _parse_checkpoint_tag_iteration(checkpoint_path):
+    """Parse an integer iteration from a ``global_step<N>`` checkpoint path."""
+    if not checkpoint_path:
+        return None
+    match = re.fullmatch(
+        r"global_step(\d+)", os.path.basename(os.path.normpath(checkpoint_path))
+    )
+    return int(match.group(1)) if match else None
+
+
+def _validate_zero3_module_only_tag(checkpoint_dir, tag):
+    """Guard against DeeperSpeed ignoring ``tag`` on ZeRO-3 module-only loads."""
+    latest_path = Path(checkpoint_dir) / "latest"
+    latest_tag = (
+        latest_path.read_text(encoding="utf-8", errors="replace").strip()
+        if latest_path.is_file()
+        else None
+    )
+    if latest_tag != tag:
+        raise ValueError(
+            f"Cannot load ZeRO-3 module-only tag {tag!r} from {checkpoint_dir}: "
+            f"'latest' is {latest_tag!r}. Load from a directory whose 'latest' matches {tag!r}."
+        )
+
+
+def delete_old_checkpoints(save_dir, n_to_keep, protected_tags=None):
     if torch.distributed.get_rank() == 0:
         ckpt_dir_regex = r"global_step[\d]*"
+        protected = set(protected_tags) if protected_tags else set()
         if save_dir.endswith("/"):
             save_dir = save_dir.strip("/")
         all_ckpts = natural_sort(
             [
                 i
                 for i in glob(f"{save_dir}/*")
-                if os.path.isdir(i) and re.search(ckpt_dir_regex, i)
+                if os.path.isdir(i)
+                and re.search(ckpt_dir_regex, i)
+                and os.path.basename(i) not in protected
             ]
         )
         n_to_delete = len(all_ckpts) - n_to_keep
@@ -198,6 +234,25 @@ def delete_old_checkpoints(save_dir, n_to_keep):
                     shutil.rmtree(ckpt)
                 except FileNotFoundError:
                     pass
+
+
+def needs_reference_model(neox_args) -> bool:
+    """Return True when training requires a live frozen reference model."""
+    return (
+        (neox_args.train_impl == "dpo" and neox_args.precompute_model_name is None and not neox_args.dpo_reference_free)
+        or (neox_args.train_impl == "kto" and neox_args.precompute_model_name is None)
+        or (neox_args.train_impl == "reinforce" and neox_args.kl_div_beta > 0.0)
+    )
+
+
+def _extract_checkpoint_iteration(state_dict, fallback_iteration=None):
+    """Extract saved iteration (or ``total_iters``) from checkpoint metadata."""
+    if isinstance(state_dict, dict):
+        if state_dict.get("iteration") is not None:
+            return state_dict["iteration"]
+        if state_dict.get("total_iters") is not None:
+            return state_dict["total_iters"]
+    return fallback_iteration
 
 
 def save_ds_checkpoint(iteration, model, neox_args):
@@ -219,6 +274,11 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "model_parallel_size": neox_args.model_parallel_size,
         },
     }
+    if needs_reference_model(neox_args) and neox_args.reference_load is not None:
+        sd["reference_checkpoint"] = {
+            "load": neox_args.reference_load,
+            "iteration": neox_args.reference_iteration,
+        }
     # optimizer and lr scheduler states.
     if neox_args.no_save_optim:
         if model.zero_optimization_partition_weights():
@@ -243,12 +303,20 @@ def save_ds_checkpoint(iteration, model, neox_args):
         sd["cuda_rng_state"] = torch.cuda.get_rng_state()
         sd["rng_tracker_states"] = mpu.get_cuda_rng_tracker().get_states()
 
+    # checkpoint folder name
+    tag = get_checkpoint_tag(iteration)
+    if (
+        needs_reference_model(neox_args)
+        and _same_checkpoint_dir(neox_args.save, neox_args.reference_load)
+        and neox_args.reference_iteration == iteration
+    ):
+        raise ValueError(
+            f"Refusing to overwrite pinned reference checkpoint {tag} in {neox_args.save}."
+        )
+
     if neox_args.checkpoint_validation_with_forward_pass:
         logits = do_forward_pass(neox_args=neox_args, model=model)
         sd["checkpoint_validation_logits"] = logits
-
-    # checkpoint folder name
-    tag = get_checkpoint_tag(iteration)
 
     # save checkpoint
     # ZeRO and bf16 optimizers write their states (fp32 master weights included)
@@ -418,31 +486,64 @@ def save_checkpoint(neox_args, iteration, model, optimizer, lr_scheduler):
     # Wait so everyone is done (necessary)
     torch.distributed.barrier()
     if neox_args.keep_last_n_checkpoints is not None:
-        delete_old_checkpoints(neox_args.save, neox_args.keep_last_n_checkpoints)
+        protected_tags = None
+        if (
+            needs_reference_model(neox_args)
+            and _same_checkpoint_dir(neox_args.save, neox_args.reference_load)
+            and neox_args.reference_iteration is not None
+        ):
+            protected_tags = {get_checkpoint_tag(neox_args.reference_iteration)}
+        delete_old_checkpoints(
+            neox_args.save,
+            neox_args.keep_last_n_checkpoints,
+            protected_tags=protected_tags,
+        )
 
     # Wait so everyone is done (not necessary)
     torch.distributed.barrier()
 
 
 def load_checkpoint(
-    neox_args, model, optimizer, lr_scheduler, inference=False, iteration=None
+    neox_args,
+    model,
+    optimizer,
+    lr_scheduler,
+    inference=False,
+    iteration=None,
+    load_dir=None,
+    load_module_only=None,
+    load_rng=None,
+    require_checkpoint=False,
+    return_state_dict=False,
 ):
-    """Load a model checkpoint and return the iteration."""
+    """Load a checkpoint; return iteration, or (iteration, checkpoint_name, state_dict) when return_state_dict=True."""
+    checkpoint_dir = neox_args.load if load_dir is None else load_dir
     if neox_args.deepspeed:
-        load_optim_and_scheduler = (
-            not neox_args.no_load_optim
-        )  # TODO: These should be configured by separate args
-        if neox_args.finetune:
-            load_optim_and_scheduler = False
+        if load_module_only is None:
+            load_optim_and_scheduler = (
+                not neox_args.no_load_optim
+            )  # TODO: These should be configured by separate args
+            if neox_args.finetune:
+                load_optim_and_scheduler = False
+            module_only = not load_optim_and_scheduler
+        else:
+            module_only = bool(load_module_only)
+            load_optim_and_scheduler = not module_only
         if iteration is not None:
             tag = get_checkpoint_tag(iteration)
         else:
             tag = None
+        if (
+            tag is not None
+            and module_only
+            and model.zero_optimization_partition_weights()
+        ):
+            _validate_zero3_module_only_tag(checkpoint_dir, tag)
         checkpoint_name, state_dict = model.load_checkpoint(
-            neox_args.load,
+            checkpoint_dir,
             load_optimizer_states=load_optim_and_scheduler,
             load_lr_scheduler_states=load_optim_and_scheduler,
-            load_module_only=not load_optim_and_scheduler,
+            load_module_only=module_only,
             tag=tag,
             load_module_strict=neox_args.train_impl != "rm",
         )
@@ -452,38 +553,41 @@ def load_checkpoint(
             # continuing silently, since we are trying to load a specific checkpoint
             if iteration is not None:
                 available_checkpoints = sorted(
-                    [
-                        int(i.name.replace("global_step", ""))
-                        for i in Path(neox_args.load).glob("global_step*")
-                    ]
+                    int(match.group(1))
+                    for i in Path(checkpoint_dir).glob("global_step*")
+                    if i.is_dir()
+                    and (match := re.fullmatch(r"global_step(\d+)", i.name)) is not None
                 )
                 raise ValueError(
                     f"Unable to load checkpoint for iteration {iteration}. \nAvailable iterations: {pformat(available_checkpoints)}"
                 )
+            if require_checkpoint:
+                raise ValueError(f"Unable to load checkpoint from {checkpoint_dir}.")
             if mpu.get_data_parallel_rank() == 0:
                 print("Unable to load checkpoint.")
 
-            return 0  # iteration 0, if not checkpoint loaded
+            return (
+                (0, None, None) if return_state_dict else 0
+            )  # iteration 0, if no checkpoint loaded
     else:
         raise ValueError("Must be using deepspeed to use neox")
 
     # Set iteration.
-    if neox_args.finetune:
+    if load_module_only is not None and module_only:
+        loaded_iteration = _extract_checkpoint_iteration(state_dict, iteration)
+        iteration = 0 if loaded_iteration is None else loaded_iteration
+    elif neox_args.finetune:
         iteration = 0
     else:
-        if "iteration" in state_dict:
-            iteration = state_dict["iteration"]
-        else:
-            iteration = state_dict.get(
-                "total_iters"
-            )  # total_iters backward compatible with older checkpoints
+        iteration = _extract_checkpoint_iteration(state_dict)
         if iteration is None:
+            state_keys = state_dict.keys() if isinstance(state_dict, dict) else type(state_dict).__name__
             raise ValueError(
-                f"Unable to load iteration from checkpoint {checkpoint_name} with keys {state_dict.keys()}, exiting"
+                f"Unable to load iteration from checkpoint {checkpoint_name} with keys {state_keys}, exiting"
             )
 
     # Check arguments.
-    if "attention_norms" in state_dict:
+    if isinstance(state_dict, dict) and "attention_norms" in state_dict:
         requested = _attention_norm_settings(neox_args)
         for name, saved in state_dict["attention_norms"].items():
             if saved != requested[name]:
@@ -491,7 +595,7 @@ def load_checkpoint(
                     f"{name} mismatch: checkpoint saved {saved!r}, "
                     f"current config requests {requested[name]!r}."
                 )
-    if "args" in state_dict:
+    if isinstance(state_dict, dict) and "args" in state_dict:
         checkpoint_args = state_dict["args"]
         check_checkpoint_args(neox_args=neox_args, checkpoint_args=checkpoint_args)
         print_rank_0(
@@ -502,7 +606,10 @@ def load_checkpoint(
 
     # Check loaded checkpoint with forward pass
     if neox_args.checkpoint_validation_with_forward_pass:
-        if "checkpoint_validation_logits" in state_dict:
+        if (
+            isinstance(state_dict, dict)
+            and "checkpoint_validation_logits" in state_dict
+        ):
             check_forward_pass(
                 neox_args=neox_args,
                 model=model,
@@ -519,7 +626,12 @@ def load_checkpoint(
                 )
 
     # rng states.
-    if not neox_args.finetune and not neox_args.no_load_rng:
+    should_load_rng = (
+        (not neox_args.finetune and not neox_args.no_load_rng)
+        if load_rng is None
+        else bool(load_rng)
+    )
+    if should_load_rng:
         try:
             random.setstate(state_dict["random_rng_state"])
             np.random.set_state(state_dict["np_rng_state"])
@@ -536,4 +648,4 @@ def load_checkpoint(
     if mpu.get_data_parallel_rank() == 0:
         print("  successfully loaded {}".format(checkpoint_name))
 
-    return iteration
+    return (iteration, checkpoint_name, state_dict) if return_state_dict else iteration
