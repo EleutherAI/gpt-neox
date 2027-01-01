@@ -52,9 +52,10 @@ def residual_multiplier(neox_args):
 
 
 def output_multiplier(neox_args):
+    scale = neox_args.output_logit_scale
     if neox_args.parameterization == "sp":
-        return 1.0
-    return 1.0 / (neox_args.mup_output_temp * width_mult(neox_args))
+        return scale
+    return scale / (neox_args.mup_output_temp * width_mult(neox_args))
 
 
 def get_init_methods_for_parameterization(neox_args, layer_number=None):

@@ -896,8 +896,9 @@ Model Arguments
 
     Default = 1.0
 
-    Multiply the output logits, after any output-layer bias, by this value. Cohere uses its HF
-    logit_scale. Granite divides by its HF logits_scaling, so set this to 1 / logits_scaling.
+    Multiply the output layer's input by this value, which scales the logits when the output
+    layer has no bias. Cohere uses its HF logit_scale. Granite divides by its HF logits_scaling,
+    so set this to 1 / logits_scaling.
 
 - **output_layer_parallelism**: typing.Literal['column']
 
