@@ -1610,6 +1610,49 @@ class NeoXArgs(*BASE_CLASSES):
                     defined_properties[item] = source_class.__name__
         return True
 
+    def _validate_norm_placement(self):
+        placement = self.norm_placement
+        sandwich = placement.startswith("sandwich")
+        depth_init = self.sandwich_norm_depth_init
+        if depth_init is not None and (
+            not sandwich
+            or self.norm != "rmsnorm"
+            or set(depth_init) != {"attention", "mlp"}
+        ):
+            raise ValueError(
+                "sandwich_norm_depth_init requires a sandwich norm_placement, "
+                "norm: rmsnorm, and exactly the keys attention and mlp."
+            )
+        if placement == "pre_norm":
+            return
+        if set(self.attention_config) - {"global", "flash"}:
+            raise ValueError(
+                f"norm_placement={placement!r} supports only global and flash layers."
+            )
+        if self.te_layernorm_mlp:
+            raise ValueError(
+                f"norm_placement={placement!r} requires te_layernorm_mlp=False."
+            )
+        if self.gpt_j_residual and placement.endswith("outside_residual"):
+            raise ValueError(
+                f"norm_placement={placement!r} requires gpt_j_residual=False."
+            )
+        tp_sp = self.sequence_parallel and self.model_parallel_size > 1
+        if self.moe_num_experts > 1 and tp_sp:
+            raise ValueError(
+                f"norm_placement={placement!r} with MoE requires sequence_parallel=False."
+            )
+        te = ("te_mha", "te_fp8_mha", "te_columnparallel", "te_rowparallel")
+        if (sandwich or self.gpt_j_residual or tp_sp) and any(
+            getattr(self, name) for name in te
+        ):
+            raise ValueError(
+                f"norm_placement={placement!r} with sandwich norms, gpt_j_residual or "
+                "sequence parallelism requires native projections, not Transformer Engine."
+            )
+        if sandwich and self.norm in ("te_layernorm", "te_rmsnorm"):
+            raise ValueError("Sandwich norms require a native norm.")
+
     def _validate_parameterization(self):
         name = self.parameterization
         if self.mup_base_hidden_size is None:
@@ -1764,6 +1807,8 @@ class NeoXArgs(*BASE_CLASSES):
                 "`te_fp8_mha`: Transformer Engine's MultiheadAttention has a single "
                 "`bias` flag for both the Q/K/V and output projections."
             )
+
+        self._validate_norm_placement()
 
         _validate_qk_norm_args(
             use_qk_norm=self.use_qk_norm,

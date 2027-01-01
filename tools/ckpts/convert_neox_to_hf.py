@@ -286,6 +286,16 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
     Returns: GPTNeoXConfig() object
     """
 
+    if get_key(neox_config, "norm_placement", "pre_norm") != "pre_norm":
+        raise NotImplementedError(
+            f"The '{architecture}' Hugging Face export only supports pre_norm; "
+            "exporting a different norm placement would change the architecture."
+        )
+    if not get_key(neox_config, "final_norm", True):
+        raise NotImplementedError(
+            f"The '{architecture}' Hugging Face export requires final_norm=True."
+        )
+
     if get_key(neox_config, "rotary_proportional", False):
         raise NotImplementedError(
             "Hugging Face export does not support rotary_proportional. "
