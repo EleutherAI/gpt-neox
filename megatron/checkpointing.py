@@ -79,10 +79,11 @@ def check_checkpoint_args(neox_args, checkpoint_args):
     assert isinstance(checkpoint_args, dict), "args stored in checkpoint is a dict"
     for checkpoint_arg_name, checkpoint_arg_value in checkpoint_args.items():
         args_value = getattr(neox_args, checkpoint_arg_name)
-        error_message = "{} value from checkpoint ({}) is not equal to the currently set argument value ({}).".format(
-            checkpoint_arg_name, checkpoint_arg_value, args_value
-        )
-        assert checkpoint_arg_value == args_value, error_message
+        if checkpoint_arg_value != args_value:
+            raise AssertionError(
+                f"{checkpoint_arg_name} value from checkpoint ({checkpoint_arg_value}) "
+                f"is not equal to the currently set argument value ({args_value})."
+            )
 
 
 def do_forward_pass(neox_args, model, inference=False):
@@ -218,6 +219,12 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "model_parallel_size": neox_args.model_parallel_size,
         },
     }
+    if neox_args.activation == "xielu":
+        sd["args"].update(
+            activation=neox_args.activation,
+            xielu_beta=neox_args.xielu_beta,
+            xielu_eps=neox_args.xielu_eps,
+        )
     # optimizer and lr scheduler states.
     if neox_args.no_save_optim:
         if model.zero_optimization_partition_weights():
@@ -482,6 +489,12 @@ def load_checkpoint(
             )
 
     # Check arguments.
+    if neox_args.activation == "xielu":
+        for name in ("xielu_beta", "xielu_eps"):
+            if name not in state_dict.get("args", {}):
+                raise ValueError(
+                    f"xIELU checkpoint is missing required argument {name}."
+                )
     if "attention_norms" in state_dict:
         requested = _attention_norm_settings(neox_args)
         for name, saved in state_dict["attention_norms"].items():

@@ -20,6 +20,9 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from megatron import mpu
+from megatron.model.utils import mark_weight_decay_group
+
 torch._C._jit_set_profiling_mode(False)
 torch._C._jit_set_profiling_executor(False)
 torch._C._jit_override_can_fuse_on_cpu(True)
@@ -27,9 +30,23 @@ torch._C._jit_override_can_fuse_on_gpu(True)
 
 
 def get_activation(neox_args):
-    """retrieves the activation function specified in neox_args and whether or not the activation is gated"""
+    """Retrieves the activation specified in neox_args and whether or not it is gated.
+
+    Most activations are plain functions. An activation with learnable parameters
+    (xielu) is returned as a new nn.Module on every call, so each layer that calls
+    this owns its own parameters.
+    """
     is_gated = False
-    if neox_args.activation == "geglu":
+    if neox_args.activation == "xielu":
+        activation_func = XIELU(
+            alpha_p_init=neox_args.xielu_alpha_p_init,
+            alpha_n_init=neox_args.xielu_alpha_n_init,
+            beta=neox_args.xielu_beta,
+            eps=neox_args.xielu_eps,
+            dtype=neox_args.params_dtype,
+            all_reduce_grads=mpu.get_model_parallel_world_size() > 1,
+        )
+    elif neox_args.activation == "geglu":
         is_gated = True
         activation_func = F.gelu
     elif neox_args.activation == "gegelu":
@@ -169,3 +186,83 @@ def gegelu(x, gate, limit: Optional[float] = None):
         gate = torch.where(torch.isinf(gate), gate, gate.clamp(max=limit))
         x = torch.where(torch.isinf(x), x, x.clamp(min=-limit, max=limit))
     return quick_gelu(gate) * (x + 1)
+
+
+def _inverse_softplus(value):
+    """Returns r with softplus(r) == value, computed stably in float64."""
+    value = torch.tensor(value, dtype=torch.float64)
+    return value + torch.log(-torch.expm1(-value))
+
+
+def xielu(x, alpha_p, alpha_n, beta: float, eps: float):
+    """xIELU (Huang & Schlag 2024, https://arxiv.org/abs/2411.13010).
+
+    `alpha_p` and `alpha_n` are the pre-softplus parameters. The operations are those
+    of the Python path of Hugging Face's `XIELUActivation`, in the same order, so the
+    outputs and gradients match it exactly in the same dtype.
+    """
+    alpha_p = F.softplus(alpha_p)
+    alpha_n = beta + F.softplus(alpha_n)
+    # a tensor, not clamp(max=eps), so that at x == eps the gradient is split
+    # between the two arguments of torch.min as in Hugging Face
+    eps = x.new_full((), eps)
+    return torch.where(
+        x > 0,
+        alpha_p * x * x + beta * x,
+        (torch.expm1(torch.min(x, eps)) - x) * alpha_n + beta * x,
+    )
+
+
+class XIELU(torch.nn.Module):
+    """xIELU activation with learnable `alpha_p` and `alpha_n` (one of each per module).
+
+    Both are stored before the softplus, as one-element tensors, like Hugging Face's
+    `XIELUActivation`, and initialized so that `softplus(alpha_p) == alpha_p_init` and
+    `beta + softplus(alpha_n) == alpha_n_init`. `beta` and `eps` are fixed.
+
+    Under tensor parallelism every rank holds the same two scalars but applies them to
+    its own shard of the MLP width, so each rank's gradients are partial sums. With
+    `all_reduce_grads=True` they are summed across the model-parallel group in the
+    backward pass, in one all-reduce for both scalars, so every rank steps with the
+    full gradient and the copies stay identical.
+    """
+
+    def __init__(
+        self,
+        alpha_p_init=0.8,
+        alpha_n_init=0.8,
+        beta=0.5,
+        eps=-1e-6,
+        dtype=None,
+        all_reduce_grads=False,
+    ):
+        super().__init__()
+        if alpha_p_init <= 0:
+            raise ValueError(f"xIELU needs alpha_p_init > 0, got {alpha_p_init}.")
+        if alpha_n_init <= beta:
+            raise ValueError(
+                f"xIELU needs alpha_n_init > beta, got alpha_n_init={alpha_n_init} "
+                f"and beta={beta}."
+            )
+        self.beta = float(beta)
+        self.eps = float(eps)
+        self.all_reduce_grads = all_reduce_grads
+        self.alpha_p = torch.nn.Parameter(
+            _inverse_softplus(alpha_p_init).reshape(1).to(dtype or torch.float)
+        )
+        self.alpha_n = torch.nn.Parameter(
+            _inverse_softplus(alpha_n_init - beta).reshape(1).to(dtype or torch.float)
+        )
+        mark_weight_decay_group([self.alpha_p, self.alpha_n], "activations")
+
+    def forward(self, x):
+        alpha_p, alpha_n = self.alpha_p, self.alpha_n
+        if self.all_reduce_grads:
+            # identity forward, all-reduce of the gradient in the backward pass
+            alpha_p, alpha_n = mpu.copy_to_model_parallel_region(
+                torch.cat((alpha_p, alpha_n))
+            ).split(1)
+        return xielu(x, alpha_p, alpha_n, self.beta, self.eps)
+
+    def extra_repr(self):
+        return f"beta={self.beta}, eps={self.eps}"
