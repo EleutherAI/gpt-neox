@@ -1500,6 +1500,11 @@ class NeoXArgs(*BASE_CLASSES):
                 "none",
             ), f"te_mha does not support pos_emb {self.pos_emb}"
 
+        if self.token_weighted_loss:
+            assert (
+                self.train_impl == "normal" and not self.is_pipe_parallel
+            ), "token_weighted_loss requires train_impl normal and pipe_parallel_size 0"
+
         if self.inter_document_attention_masking:
             assert (
                 self.dataset_impl == "gpt2" and self.train_impl == "normal"

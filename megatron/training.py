@@ -550,6 +550,31 @@ def get_pos_neg_logp(logits, labels, force_fp32=False):
     return torch.chunk(-vocab_parallel_cross_entropy(logits, labels), 2, 0)
 
 
+def _curriculum_slice(neox_args, *tensors):
+    """Trim tensors to the curriculum sequence length during training."""
+    if (
+        neox_args.curriculum_learning
+        and neox_args.curriculum_seqlen < neox_args.seq_length
+    ):
+        return tuple(t[:, : neox_args.curriculum_seqlen].contiguous() for t in tensors)
+    return tensors
+
+
+def token_loss_normalizer(loss_masks, neox_args):
+    """Divisor for token-weighted loss, for every micro-batch of one training step.
+
+    DeepSpeed scales the gradient by 1 / (gradient_accumulation_steps * dp_size), so each
+    micro-batch loss is sum(loss * mask) * (dp_size * steps) / total unmasked tokens.
+    """
+    count = torch.zeros((), dtype=torch.int64, device=loss_masks[0].device)
+    for loss_mask in loss_masks:
+        count += (loss_mask != 0).sum()
+    dp_size = mpu.get_data_parallel_world_size()
+    torch.distributed.all_reduce(count, group=mpu.get_data_parallel_group())
+    scale = dp_size * neox_args.gradient_accumulation_steps
+    return count.clamp_min(1).to(torch.float32) / scale
+
+
 def forward_step(
     data_iterator,
     model,
@@ -558,8 +583,14 @@ def forward_step(
     return_logits=False,
     is_train=False,
     reference_model=None,
+    batch=None,
+    loss_normalizer=None,
 ):
-    """Forward step."""
+    """Forward step.
+
+    `batch` is an already fetched batch. `loss_normalizer` replaces the local
+    unmasked token count in the loss.
+    """
     if neox_args.is_pipe_parallel:
         eval_batch_result = model.eval_batch(data_iterator, return_logits=return_logits)
         if return_logits:
@@ -572,7 +603,8 @@ def forward_step(
     if timers is not None:
         timers("batch generator").start()
     if neox_args.train_impl == "normal":
-        batch = get_batch(neox_args=neox_args, data_iterator=data_iterator)
+        if batch is None:
+            batch = get_batch(neox_args=neox_args, data_iterator=data_iterator)
         if isinstance(batch, PackedSequenceBatch):
             model_inputs = batch.model_inputs()
             labels, loss_mask = batch.loss_inputs()
@@ -614,13 +646,8 @@ def forward_step(
     metrics = {}
     if neox_args.train_impl == "normal":
         outputs = model(model_inputs, neox_args=neox_args)
-        if (
-            is_train
-            and neox_args.curriculum_learning
-            and neox_args.curriculum_seqlen < neox_args.seq_length
-        ):
-            loss_mask = loss_mask[:, : neox_args.curriculum_seqlen].contiguous()
-            labels = labels[:, : neox_args.curriculum_seqlen].contiguous()
+        if is_train:
+            loss_mask, labels = _curriculum_slice(neox_args, loss_mask, labels)
         loss = cross_entropy(
             outputs,
             (labels, loss_mask),
@@ -628,6 +655,7 @@ def forward_step(
             _fused=neox_args.cross_entropy_fusion,
             z_loss=neox_args.z_loss if is_train else 0.0,
             metrics=metrics,
+            normalizer=loss_normalizer if is_train else None,
         )
     elif neox_args.train_impl == "rm":
         maybe_tuple = model((tokens, position_ids, attention_mask), neox_args=neox_args)
@@ -1296,7 +1324,29 @@ def train_step(
     else:
         losses = []
         metric_dicts = defaultdict(list)
-        for _ in range(neox_args.gradient_accumulation_steps):
+        batches = [None] * neox_args.gradient_accumulation_steps
+        loss_normalizer = None
+        if neox_args.token_weighted_loss:
+            # Count the unmasked tokens of the whole global batch before any backward pass.
+            timers("batch generator").start()
+            batches = [
+                get_batch(neox_args=neox_args, data_iterator=data_iterator)
+                for _ in batches
+            ]
+            loss_masks = [
+                _curriculum_slice(
+                    neox_args,
+                    (
+                        b.loss_inputs()[1]
+                        if isinstance(b, PackedSequenceBatch)
+                        else b[2]
+                    ),
+                )[0]
+                for b in batches
+            ]
+            loss_normalizer = token_loss_normalizer(loss_masks, neox_args)
+            timers("batch generator").stop()
+        for batch in batches:
             # Forward model for one step.
             timers("forward").start()
             loss, metric_dict = forward_step(
@@ -1306,6 +1356,8 @@ def train_step(
                 model=model,
                 is_train=True,
                 reference_model=reference_model,
+                batch=batch,
+                loss_normalizer=loss_normalizer,
             )
             timers("forward").stop()
             losses.append(loss)

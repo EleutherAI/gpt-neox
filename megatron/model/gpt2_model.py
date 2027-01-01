@@ -73,8 +73,19 @@ def add_z_loss(loss, penalty, coefficient, metrics):
     return loss + coefficient * penalty
 
 
-def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics=None):
-    """From pretrain_gpt2:forward_step()"""
+def cross_entropy(
+    output,
+    labels,
+    _fp16=False,
+    _fused=False,
+    z_loss=0.0,
+    metrics=None,
+    normalizer=None,
+):
+    """From pretrain_gpt2:forward_step()
+
+    `normalizer` replaces the local count of unmasked tokens as the divisor.
+    """
     """
     if self.fp16_lm_cross_entropy:
         assert output.dtype == torch.half
@@ -108,7 +119,10 @@ def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics
         losses, penalties = losses
     loss_mask = loss_mask.view(-1)
     # A fully masked micro-batch gives zero loss instead of 0 / 0.
-    denominator = loss_mask.sum().clamp_min(1.0)
+    if normalizer is None:
+        denominator = loss_mask.sum().clamp_min(1.0)
+    else:
+        denominator = normalizer
     loss = torch.sum(losses.view(-1) * loss_mask) / denominator
     if compute_z_loss:
         penalty = torch.sum(penalties.view(-1) * loss_mask) / denominator
