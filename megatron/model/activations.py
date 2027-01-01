@@ -32,6 +32,9 @@ def get_activation(neox_args):
     if neox_args.activation == "geglu":
         is_gated = True
         activation_func = F.gelu
+    elif neox_args.activation == "geglu_tanh":
+        is_gated = True
+        activation_func = gelu_tanh
     elif neox_args.activation == "gegelu":
         # ParallelMLP applies the full GeGeLU (clamping and the +1 on the
         # linear half) through GeGeLU_Activation; this is only the gate's
@@ -59,6 +62,9 @@ def get_activation(neox_args):
             activation_func = bias_gelu_impl
         else:
             activation_func = F.gelu
+    elif neox_args.activation == "gelu_tanh":
+        # Independent of bias_gelu_fusion: the bias is added before the activation.
+        activation_func = gelu_tanh
     elif neox_args.activation == "relu":
         activation_func = F.relu
     elif neox_args.activation == "softsign":
@@ -83,6 +89,7 @@ def get_activation(neox_args):
 # this function is tanh approximation of gelu
 # actual gelu is:
 # x * 0.5 * (1.0 + torch.erf(x * 0.70710678))
+# activation="gelu_tanh" computes the same approximation without the bias fusion
 
 
 @torch.jit.script
@@ -132,6 +139,15 @@ def erf_gelu(x):
             + torch.ones_like(x).to(dtype=x.dtype)
         )
     )
+
+
+def gelu_tanh(x):
+    """Tanh approximation of GELU, the function bias_gelu_fusion computes.
+
+    0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3))), as in Hugging
+    Face's "gelu_pytorch_tanh".
+    """
+    return F.gelu(x, approximate="tanh")
 
 
 @torch.jit.script

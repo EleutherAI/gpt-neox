@@ -21,6 +21,8 @@
    "te_columnparallel": false,
    "te_rowparallel": false,
    "te_layernorm_mlp": true,
+   # Transformer Engine's GELU is the tanh approximation, so it needs gelu_tanh
+   "activation": "gelu_tanh",
    "te_mha": true,
    "te_fp8_format": "hybrid",
    "te_fp8_wgrad": true,
