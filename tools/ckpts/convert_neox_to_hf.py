@@ -36,7 +36,10 @@ sys.path.append(
         os.path.join(os.path.dirname(__file__), os.path.pardir, os.path.pardir)
     )
 )
-from megatron.neox_arguments.neox_args import normalize_attention_bias
+from megatron.neox_arguments.neox_args import (
+    normalize_attention_bias,
+    normalize_learnable_residual_branch_multiplier,
+)
 from megatron.tokenizer import build_tokenizer
 
 
@@ -310,6 +313,15 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             raise NotImplementedError(
                 f"The '{architecture}' Hugging Face export requires {name}=1.0."
             )
+    if (
+        normalize_learnable_residual_branch_multiplier(
+            get_key(neox_config, "learnable_residual_branch_multiplier", "none")
+        )
+        != "none"
+    ):
+        raise NotImplementedError(
+            "Hugging Face export does not support learnable_residual_branch_multiplier."
+        )
     if architecture == "mistral" and bias_mode != "none":
         raise NotImplementedError(
             f"use_bias_in_attn_linear={bias_mode!r} cannot be exported to Mistral: "

@@ -829,6 +829,18 @@ Model Arguments
     residual add in transformer layers (see residual_stream_multiplier). Under completep it also
     multiplies the depth multiplier. Granite's HF residual_multiplier maps to this.
 
+- **learnable_residual_branch_multiplier**: typing.Literal['none', 'all', 'attention', 'mlp']
+
+    Default = none
+
+    Which residual-branch multipliers are learned scalars instead of constants:
+    "none": both are the constant residual_branch_multiplier;
+    "all": each layer learns one scalar for its attention output and one for its MLP output;
+    "attention" or "mlp": only that branch's scalar is learned.
+    Learned scalars are initialized to residual_branch_multiplier (or, under completep,
+    residual_branch_multiplier * depth_mult ** -completep_alpha) and are excluded from
+    weight decay. Talkie uses "all" with residual_branch_multiplier set to (2 * num_layers) ** -0.5.
+
 - **use_bias_in_norms**: bool
 
     Default = True

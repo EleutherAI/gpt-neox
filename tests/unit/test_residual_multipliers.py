@@ -246,3 +246,44 @@ def test_layer_matches_hf_granite_decoder_layer(monkeypatch):
     )
     expected = out[0] if isinstance(out, tuple) else out
     torch.testing.assert_close(layer(x, mask).transpose(0, 1), expected)
+
+
+@pytest.mark.parametrize("mode", ["none", "all", "attention", "mlp"])
+def test_learnable_residual_branch_multiplier(monkeypatch, mode):
+    from megatron.model.utils import get_params_for_weight_decay_optimization
+
+    base_args = _args(residual_branch_multiplier=0.5)
+    mode_args = _args(
+        residual_branch_multiplier=0.5,
+        learnable_residual_branch_multiplier=mode,
+        weight_decay=0.1,
+    )
+    base_layer = _layer(monkeypatch, base_args)
+    layer = _layer(monkeypatch, mode_args)
+    expect_attn = mode in ("all", "attention")
+    expect_mlp = mode in ("all", "mlp")
+    assert isinstance(layer.attention_residual_multiplier, torch.nn.Parameter) is expect_attn
+    assert isinstance(layer.mlp_residual_multiplier, torch.nn.Parameter) is expect_mlp
+
+    learned = [
+        p
+        for p, flag in (
+            (layer.attention_residual_multiplier, expect_attn),
+            (layer.mlp_residual_multiplier, expect_mlp),
+        )
+        if flag
+    ]
+    for p in learned:
+        assert p.item() == pytest.approx(0.5)
+
+    x, mask = _inputs(mode_args)
+    expected = base_layer(x, mask)
+    actual = layer(x, mask)
+    torch.testing.assert_close(actual, expected)
+    if learned:
+        actual.pow(2).mean().backward()
+        assert all(p.grad is not None and p.grad.abs().item() > 0 for p in learned)
+        wd, no_wd = get_params_for_weight_decay_optimization(layer, mode_args)
+        wd_ids = {id(p) for p in wd["params"]}
+        no_wd_ids = {id(p) for p in no_wd["params"]}
+        assert all(id(p) not in wd_ids and id(p) in no_wd_ids for p in learned)

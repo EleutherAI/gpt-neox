@@ -1356,9 +1356,28 @@ class ParallelSelfAttention(nn.Module):
 
 
 def _scale_branch(output, bias, multiplier):
+    if isinstance(multiplier, torch.Tensor):
+        return (
+            output * multiplier.to(output.dtype),
+            None if bias is None else bias * multiplier.to(bias.dtype),
+        )
     if multiplier == 1.0:
         return output, bias
     return output * multiplier, None if bias is None else bias * multiplier
+
+
+def _make_branch_multiplier(init_value, learnable, neox_args, gpt_j_residual):
+    if not learnable:
+        return init_value
+    param = nn.Parameter(torch.full((1,), init_value, dtype=neox_args.params_dtype))
+    # Scalar branch gains should not decay toward zero regardless of weight_decay_exclude.
+    param._no_weight_decay = True
+    # Sequential SP shards activations along seq; GPT-J keeps outputs partial until self.reduce.
+    if mpu.get_model_parallel_world_size() > 1 and (
+        neox_args.sequence_parallel or gpt_j_residual
+    ):
+        param.register_hook(reduce_weight_grads_from_model_parallel_region)
+    return param
 
 
 def _scale_stream(residual, multiplier):
@@ -1414,6 +1433,19 @@ class ParallelTransformerLayer(nn.Module):
         self.gpt_j_tied = neox_args.gpt_j_tied
         self.residual_multiplier = residual_multiplier(neox_args)
         self.residual_stream_multiplier = neox_args.residual_stream_multiplier
+        learnable_mode = neox_args.learnable_residual_branch_multiplier
+        self.attention_residual_multiplier = _make_branch_multiplier(
+            self.residual_multiplier,
+            learnable_mode in ("all", "attention"),
+            neox_args,
+            self.gpt_j_residual,
+        )
+        self.mlp_residual_multiplier = _make_branch_multiplier(
+            self.residual_multiplier,
+            learnable_mode in ("all", "mlp"),
+            neox_args,
+            self.gpt_j_residual,
+        )
         self.activation = neox_args.activation
         self.num_experts = (
             neox_args.moe_num_experts if is_moe_layer(neox_args, layer_number) else 1
@@ -1582,7 +1614,7 @@ class ParallelTransformerLayer(nn.Module):
                     attention_output, presents = attention_output
                     self.layer_past = presents
                 attention_output, attention_bias = _scale_branch(
-                    attention_output, attention_bias, self.residual_multiplier
+                    attention_output, attention_bias, self.attention_residual_multiplier
                 )
 
                 if attention_bias is not None:
@@ -1601,7 +1633,7 @@ class ParallelTransformerLayer(nn.Module):
                 # mlp operator
                 mlp_output, mlp_bias = self.mlp(x2)
                 mlp_output, mlp_bias = _scale_branch(
-                    mlp_output, mlp_bias, self.residual_multiplier
+                    mlp_output, mlp_bias, self.mlp_residual_multiplier
                 )
                 if mlp_bias is not None:
                     with torch.enable_grad() if not self.eval else nullcontext():
@@ -1644,7 +1676,7 @@ class ParallelTransformerLayer(nn.Module):
                     attention_output, presents = attention_output
                     self.layer_past = presents
                 attention_output, attention_bias = _scale_branch(
-                    attention_output, attention_bias, self.residual_multiplier
+                    attention_output, attention_bias, self.attention_residual_multiplier
                 )
                 with torch.enable_grad() if not self.eval else nullcontext():
                     if attention_bias is not None:
@@ -1678,7 +1710,7 @@ class ParallelTransformerLayer(nn.Module):
                 # call signatures of both dense and MoE are the same
                 mlp_output, mlp_bias = self.mlp(layernorm_output)
                 mlp_output, mlp_bias = _scale_branch(
-                    mlp_output, mlp_bias, self.residual_multiplier
+                    mlp_output, mlp_bias, self.mlp_residual_multiplier
                 )
                 residual = _scale_stream(
                     attention_output, self.residual_stream_multiplier

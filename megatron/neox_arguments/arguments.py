@@ -52,6 +52,7 @@ from .neox_args import (
     NeoXArgsLRScheduler,
     ATTENTION_TYPE_CHOICES,
     normalize_attention_bias,
+    normalize_learnable_residual_branch_multiplier,
 )
 
 ### ANSI escape codes ###
@@ -1446,6 +1447,12 @@ class NeoXArgs(*BASE_CLASSES):
         self.update_value(
             "use_bias_in_attn_linear",
             normalize_attention_bias(self.use_bias_in_attn_linear),
+        )
+        self.update_value(
+            "learnable_residual_branch_multiplier",
+            normalize_learnable_residual_branch_multiplier(
+                self.learnable_residual_branch_multiplier
+            ),
         )
 
         if self.embedding_dropout is None:
