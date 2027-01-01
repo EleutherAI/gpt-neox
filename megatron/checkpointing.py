@@ -482,6 +482,22 @@ def load_checkpoint(
                 f"Unable to load iteration from checkpoint {checkpoint_name} with keys {state_dict.keys()}, exiting"
             )
 
+    # The data loader derives its offset from the current global batch size.
+    # DeepSpeed also returns the recorded sample count in the checkpoint client
+    # state, including when only the model weights were loaded.
+    if not inference and not neox_args.finetune and iteration > 0:
+        saved_samples = state_dict.get("global_samples")
+        if saved_samples is not None:
+            assumed_samples = iteration * neox_args.train_batch_size
+            if saved_samples != assumed_samples:
+                print_rank_0(
+                    f"WARNING: checkpoint reports {saved_samples} consumed samples, "
+                    f"but resuming at iteration {iteration} with train_batch_size "
+                    f"{neox_args.train_batch_size} assumes {assumed_samples}. "
+                    "Training data may be skipped or repeated. Exact data continuity "
+                    "is not guaranteed when changing the global batch size."
+                )
+
     # Check arguments.
     if "attention_norms" in state_dict:
         requested = _attention_norm_settings(neox_args)
