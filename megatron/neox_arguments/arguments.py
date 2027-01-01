@@ -1730,6 +1730,17 @@ class NeoXArgs(*BASE_CLASSES):
         if self.head_dim is not None and self.head_dim <= 0:
             raise ValueError("head_dim must be greater than zero")
 
+        if self.zero_centered_gamma and self.norm not in (
+            "layernorm",
+            "rmsnorm",
+            "te_layernorm",
+            "te_rmsnorm",
+        ):
+            raise ValueError(
+                f"`zero_centered_gamma` is not supported with `norm={self.norm!r}`; "
+                "use layernorm, rmsnorm, te_layernorm, or te_rmsnorm."
+            )
+
         # Checks.
         if (
             self.head_dim is None

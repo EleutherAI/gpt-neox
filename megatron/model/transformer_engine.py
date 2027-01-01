@@ -226,6 +226,7 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
             eps=self.eps,
             bias=self.bias,
             normalization=self.normalization,
+            zero_centered_gamma=neox_args.zero_centered_gamma,
             activation=te_activation,
             init_method=self.init_method,
             output_layer_init_method=self.output_layer_init_method,

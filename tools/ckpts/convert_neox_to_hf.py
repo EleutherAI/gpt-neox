@@ -713,12 +713,16 @@ def convert(
             )
 
         # average layernorm stats over mp ranks
+        zero_centered_gamma = get_key(loaded_config, "zero_centered_gamma", False)
         for key, hf_key in ARCH["NORM_KEYS"].items():
-            state_dict[hf_key] = sum(
+            val = sum(
                 get_state(
                     loaded_tp_ranks, key, layer_idx=layer_i + 2, sequential=sequential
                 )
             ) / len(loaded_tp_ranks)
+            if zero_centered_gamma and hf_key.endswith(".weight"):
+                val = val + 1.0
+            state_dict[hf_key] = val
 
         # LinearWithTPMerge
         for key, hf_key in ARCH["COLUMN_PARALLEL_LINEAR_KEYS"].items():
@@ -788,9 +792,10 @@ def convert(
             sequential=sequential,
         )
     # Load final layer norm
+    zero_centered_gamma = get_key(loaded_config, "zero_centered_gamma", False)
     norm_state_dict = {}
     for key, hf_key in ARCH["FINAL_NORM_KEYS"].items():
-        norm_state_dict[hf_key] = sum(
+        val = sum(
             get_state(
                 loaded_tp_ranks,
                 key,
@@ -798,6 +803,9 @@ def convert(
                 sequential=sequential,
             )
         ) / len(loaded_tp_ranks)
+        if zero_centered_gamma and hf_key == "weight":
+            val = val + 1.0
+        norm_state_dict[hf_key] = val
 
     if architecture == "neox":
         final_layer_norm = hf_transformer.final_layer_norm

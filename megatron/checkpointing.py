@@ -211,6 +211,7 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "num_attention_heads": neox_args.num_attention_heads,
             "residual_stream_multiplier": neox_args.residual_stream_multiplier,
             "residual_branch_multiplier": neox_args.residual_branch_multiplier,
+            "zero_centered_gamma": neox_args.zero_centered_gamma,
             "max_position_embeddings": neox_args.max_position_embeddings,
             "make_vocab_size_divisible_by": neox_args.make_vocab_size_divisible_by,
             "padded_vocab_size": neox_args.padded_vocab_size,
