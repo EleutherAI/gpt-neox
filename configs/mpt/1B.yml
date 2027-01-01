@@ -1,0 +1,61 @@
+# Based on https://huggingface.co/mosaicml/mpt-1b-redpajama-200b/blob/main/config.json
+# and MosaicGPT, the model code it was trained with
+# (https://github.com/mosaicml/examples/tree/v0.0.4/examples/llm)
+#
+# MPT-1b-RedPajama-200b has the MPT-7B architecture at a smaller size, plus QK
+# LayerNorm.
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (16)
+  "model_parallel_size": 1,
+  # MPT uses the GPT-NeoX-20B tokenizer (about 50K tokens). Pads the vocab to
+  # 50,432 rows, the HF embedding size (see #1396), for any valid
+  # model_parallel_size.
+  "make_vocab_size_divisible_by": 3152,
+
+  # model settings
+  "num_layers": 24,
+  "hidden_size": 2048,
+  "intermediate_size": 8192, # mlp_ratio 4
+  "num_attention_heads": 16, # head_dim 128
+  "seq_length": 2048,
+  "max_position_embeddings": 2048,
+  "pos_emb": "alibi", # MPT's alibi_bias_max of 8 gives the standard ALiBi slopes
+  "no_weight_tying": false,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 24]],
+
+  # QK LayerNorm: separate bias-free LayerNorms over the full query and key
+  # projections (all heads together). qk_norm_across_tp keeps the statistics
+  # over the full projections when model_parallel_size > 1.
+  "use_qk_norm": true,
+  "qk_norm_type": "across_heads",
+  "qk_norm_separate": true,
+  "qk_norm_across_tp": true,
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  # Unfused GELU is exact, matching MPT
+  "activation": "gelu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # "vocab-file": "/path/to/gpt-neox-20b/tokenizer.json",
+
+  # MPT's init (in the HF config) is kaiming_normal_ with fan_in and the ReLU
+  # gain, std = sqrt(2 / fan_in), for every weight including the embeddings,
+  # with the projections that write to the residual stream further divided by
+  # sqrt(2 * num_layers). Every weight except the MLP output projection has
+  # fan_in = hidden_size, so this matches MPT everywhere but there: MPT starts
+  # the MLP output projection at half this std.
+  "init_method": "normal",
+  "init_method_std": 0.03125, # sqrt(2 / hidden_size)
+  "output_layer_init_method": "scaled_normal"
+}
