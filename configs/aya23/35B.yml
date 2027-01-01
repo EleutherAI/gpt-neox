@@ -1,0 +1,50 @@
+# Based on https://huggingface.co/CohereLabs/aya-23-35B/blob/main/config.json
+#
+# Cohere hasn't published pretraining context lengths, so seq_length follows
+# the HF config's max_position_embeddings.
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (64)
+  "model_parallel_size": 1,
+  # The Cohere tokenizer has about 255K tokens. Pads the vocab to 256,000 rows,
+  # the HF embedding size (see #1396), for any valid model_parallel_size.
+  "make_vocab_size_divisible_by": 2000,
+
+  # model settings
+  "num_layers": 40,
+  "hidden_size": 8192,
+  "intermediate_size": 67584, # 22528*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 64, # head_dim 128
+  "seq_length": 8192,
+  "max_position_embeddings": 8192,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 8000000,
+  "no_weight_tying": false,
+  # Attention and MLP run in parallel off one shared LayerNorm
+  "gpt_j_residual": true,
+  "gpt_j_tied": true,
+  "output_layer_parallelism": "column",
+  # HF's logit_scale: the output logits are multiplied by it
+  "output_logit_scale": 0.0625,
+  "norm": "layernorm",
+  "layernorm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 40]],
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  # <EOS_TOKEN> is the Cohere tokenizer's end-of-sequence token; change it if you
+  # use a different tokenizer
+  "tokenizer_eod_token": "<EOS_TOKEN>",
+  # "vocab-file": "/path/to/aya-23-35B/tokenizer.json",
+
+  "init_method_std": 0.02
+}
