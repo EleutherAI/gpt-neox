@@ -321,6 +321,12 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+    if "flash_sliding" in str(get_key(neox_config, "attention_config")):
+        raise NotImplementedError(
+            f"flash_sliding attention is not supported by the '{architecture}' "
+            "export: its HF config has one sliding window for every layer, so the "
+            "exported model would not match the NeoX model."
+        )
     if get_key(neox_config, "use_v_norm", False):
         raise NotImplementedError(
             f"use_v_norm=True is not supported by the '{architecture}' export: "

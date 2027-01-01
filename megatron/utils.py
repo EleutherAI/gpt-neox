@@ -65,6 +65,33 @@ def report_memory(name):
     print_rank_0(string)
 
 
+def get_layer_sliding_window_width(neox_args, layer_number):
+    """
+    Sliding window width for one layer, or None for full attention.
+
+    Without any `flash_sliding` layer, `sliding_window_width` applies to every
+    layer. Otherwise it applies only to the `flash_sliding` layers.
+    """
+    if "flash_sliding" not in neox_args.attention_config:
+        return neox_args.sliding_window_width
+    if neox_args.attention_config[layer_number] == "flash_sliding":
+        return neox_args.sliding_window_width
+    return None
+
+
+def get_mask_sliding_window_width(neox_args):
+    """
+    Sliding window width for the attention mask shared by all layers.
+
+    Only non-flash layers read this mask; flash layers pass their window to the
+    kernel. With `flash_sliding` layers, every non-flash layer uses full
+    attention, so the shared mask has no window.
+    """
+    if "flash_sliding" in neox_args.attention_config:
+        return None
+    return neox_args.sliding_window_width
+
+
 def get_attn_mask(seq_length, device, sliding_window_width):
     """
     Get triangular attention mask for a given sequence length / device.
