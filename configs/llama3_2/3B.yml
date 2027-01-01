@@ -19,7 +19,8 @@
   # model settings
   "num_layers": 28,
   "hidden_size": 3072,
-  "intermediate_size": 24576, # 8192*3 as 3x needed for swiglu with neox
+  "intermediate_size": 8192,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 24, # head_dim 128
   "num_kv_heads": 8,
   "seq_length": 8192,

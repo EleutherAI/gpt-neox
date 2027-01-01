@@ -11,7 +11,8 @@
   # model settings
   "num_layers": 56,
   "hidden_size": 6144,
-  "intermediate_size": 49152, # 16384*3 as 3x needed for swiglu with neox
+  "intermediate_size": 16384,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 48, # head_dim 128
   "num_kv_heads": 8,
   # This preset uses Codestral's published 32K context as its training length.

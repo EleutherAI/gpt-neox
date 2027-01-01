@@ -14,7 +14,8 @@
   # model settings
   "num_layers": 32,
   "hidden_size": 4096,
-  "intermediate_size": 33024, # 11008*3 as 3x needed for swiglu with neox
+  "intermediate_size": 11008,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 32, # head_dim 128
   "num_kv_heads": 1, # multi-query attention
   # Use the family's initial pretraining settings for 5.7B MQA, with a

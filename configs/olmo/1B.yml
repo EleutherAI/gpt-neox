@@ -8,7 +8,8 @@
   # model settings
   "num_layers": 16,
   "hidden_size": 2048,
-  "intermediate_size": 24576, # 8192*3 as NeoX requires 3x with Swiglu
+  "intermediate_size": 8192,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 16,
   "num_kv_heads": 16,
   "seq_length": 2048,

@@ -6,7 +6,8 @@
   # model settings
   "num_layers": 32,
   "hidden_size": 4096,
-  "intermediate_size": 32768,
+  "intermediate_size": 11008,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 32,
   # NB: These rotary embedding and sequence length parameters
   # May differ from CodeLlama configs. They match what we used for

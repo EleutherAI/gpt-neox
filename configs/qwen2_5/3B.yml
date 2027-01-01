@@ -10,7 +10,8 @@
   # model settings
   "num_layers": 36,
   "hidden_size": 2048,
-  "intermediate_size": 33024, # 11008*3 as 3x needed for swiglu with neox
+  "intermediate_size": 11008,
+  "intermediate_size_mode": "exact",
   "num_attention_heads": 16,
   "num_kv_heads": 2,
   # Final pretraining stage: 32,768 tokens, RoPE base 1,000,000

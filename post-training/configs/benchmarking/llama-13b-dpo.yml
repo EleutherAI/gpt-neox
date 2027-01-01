@@ -32,7 +32,8 @@
   "use_flashattn_swiglu": true,
   "activation": "swiglu",
   "intermediate_size": 13824,
-  "mlp_multiple_of": 13824,
+  "intermediate_size_mode": "exact",
+  "mlp_multiple_of": 256,
 
 
   "optimizer": {
