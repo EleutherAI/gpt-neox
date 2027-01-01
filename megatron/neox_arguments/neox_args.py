@@ -591,6 +591,14 @@ class NeoXArgsModel(NeoXArgsTemplate):
       x = x + attn(y) + mlp(y)
     """
 
+    embedding_multiplier: float = 1.0
+    """
+    Multiply the token embeddings by this value in every parameterization. It scales the
+    embedding output, not the weights, so a tied output layer is unaffected. Under mup and
+    completep it composes with mup_embedding_mult. Granite uses its HF embedding_multiplier,
+    and Gemma uses sqrt(hidden_size).
+    """
+
     residual_stream_multiplier: float = 1.0
     """
     Multiply the residual stream by this value at each residual add in transformer layers:
