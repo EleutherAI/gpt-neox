@@ -337,6 +337,10 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
         raise NotImplementedError(
             "Hugging Face export does not support attention_softmax_scale."
         )
+    if get_key(neox_config, "embedding_norm") is not None:
+        raise NotImplementedError(
+            "Hugging Face export does not support embedding_norm."
+        )
     if get_key(neox_config, "use_bias_in_output_layer", False) and not is_rm:
         raise NotImplementedError(
             "use_bias_in_output_layer=True is not supported by the "
