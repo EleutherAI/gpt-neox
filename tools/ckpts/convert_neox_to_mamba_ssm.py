@@ -1,11 +1,5 @@
 import torch
 
-from convert_neox_to_hf import load_partitions, get_key, get_state
-
-from mamba_ssm.models.config_mamba import MambaConfig
-from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
-
-
 import argparse
 from typing import Literal
 import yaml
@@ -20,6 +14,13 @@ sys.path.append(
     )
 )
 from megatron.tokenizer import build_tokenizer
+from tools.ckpts.convert_neox_to_hf import (
+    check_checkpoint_rmsnorm,
+    check_rmsnorm_for_export,
+    get_key,
+    get_state,
+    load_partitions,
+)
 
 """
 Conversion utility for converting a Mamba model
@@ -59,6 +60,8 @@ ARCH = {
 
 
 def create_config(neox_config):
+    from mamba_ssm.models.config_mamba import MambaConfig
+
     class TokenizerArgs:
         # kinda hacky.
         # this is to get something with the same interface as is used in build_tokenizer()
@@ -115,6 +118,18 @@ def convert(
     precision: Literal["auto", "fp16", "bf16", "fp32"] = "auto",
 ):
 
+    check_rmsnorm_for_export(loaded_config, "mamba_ssm", "configuration")
+
+    mp_partitions = get_key(loaded_config, "model-parallel-size")
+    loaded_tp_ranks = load_partitions(
+        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
+    )
+    check_checkpoint_rmsnorm(
+        input_checkpoint_path, loaded_tp_ranks, sequential, "mamba_ssm"
+    )
+
+    from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
+
     mamba_config = create_config(loaded_config)
 
     if precision == "auto":
@@ -154,17 +169,6 @@ def convert(
         device="cuda" if torch.cuda.is_available() else "cpu",
         dtype=torch.float,
     )  # dtype)
-
-    mp_partitions = get_key(loaded_config, "model-parallel-size")
-
-    # Sequential saves all model states from an MP rank in one file.
-    # so we only load the MP ranks only once and index into them with get_state().
-    # for the pipeline-parallel case (pipeline-parallel-size >= 1),
-    # we must load the correct layer's states at each step.
-    # (this does mean that less memory is required for PP conversion.)
-    loaded_tp_ranks = load_partitions(
-        input_checkpoint_path, mp_partitions, layer_idx=0, sequential=sequential
-    )
 
     mamba_model.backbone.embedding.load_state_dict(
         {
