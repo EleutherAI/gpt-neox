@@ -185,7 +185,10 @@ def _init_generation_ranks(rank, tmpdir, world_size):
 
 def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
     from megatron import mpu
-    from megatron.text_generation_utils import stream_tokens
+    from megatron.text_generation_utils import (
+        generate_samples_from_prompt,
+        stream_tokens,
+    )
 
     _init_generation_ranks(rank, tmpdir, world_size)
     reference = {}
@@ -257,6 +260,22 @@ def _check_parallel_generation(rank, tmpdir, target_pp, target_tp, world_size):
                 tokens, start, end, _, done = steps[-1]
                 assert len(steps) == 2 and done.item()
                 assert tokens[0, start.item() : end.item() + 1].tolist() == [400, 400]
+
+                # Only the prompt owner knows the delimiter. Every rank must
+                # still leave generation after the second forward.
+                stop = args.tokenizer.detokenize([400, 400])
+                results = generate_samples_from_prompt(
+                    args,
+                    model,
+                    "Q",
+                    maximum_tokens=3,
+                    stop_strings=[stop] if rank == 0 else None,
+                )
+                if rank == 0:
+                    assert results[0]["finished"] and results[0]["text"] == stop
+                    assert results[0]["length"] == 2
+                else:
+                    assert results == []
             mpu.destroy_model_parallel()
     finally:
         torch.distributed.destroy_process_group()
@@ -287,9 +306,7 @@ def _check_pipeline_generation_handoff(rank, tmpdir):
         assert model.train_batch(batch()).isfinite().all()
         model.eval()
         adapter = EvalHarnessAdapter(model, forward_step, args)
-        adapter.generate_until(
-            [SimpleNamespace(args=("hi", {"max_gen_toks": 3}))]
-        )
+        adapter.generate_until([SimpleNamespace(args=("hi", {"max_gen_toks": 3}))])
         model.train()
         assert model.train_batch(batch()).isfinite().all()
         assert model.global_steps == start_step + 2

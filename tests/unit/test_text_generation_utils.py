@@ -140,26 +140,61 @@ def test_prompt_generation_honors_stop_sequence_on_cpu(args, cached_model):
 @pytest.mark.parametrize(
     "prompt,draws,until,expected,steps",
     [
-        ("4", "1234", "23", "1", 3),         # Two-token delimiter after an answer.
-        ("4", "234", "23", "", 2),           # The completion starts with the delimiter.
+        ("4", "1234", "23", "1", 3),  # Two-token delimiter after an answer.
+        ("4", "234", "23", "", 2),  # The completion starts with the delimiter.
         ("4", "1234", ["4", "3"], "12", 3),  # Alternative single-token delimiter.
         ("4", "1234", ["3", "23"], "1", 3),  # Two suffixes match on the same step.
-        ("2", "3104", "23", "31", 3),        # The prompt's 2 cannot start a match.
-        ("4", "1204", "23", "12", 3),        # EOS after a partial match; keep the 2.
-        ("4", "12", "23", "12", 2),          # Token budget after a partial match.
-        ("4", "01", "23", "", 1),            # EOS on the first step stays excluded.
+        ("2", "3104", "23", "31", 3),  # The prompt's 2 cannot start a match.
+        ("4", "1204", "23", "12", 3),  # EOS after a partial match; keep the 2.
+        ("4", "12", "23", "12", 2),  # Token budget after a partial match.
+        ("4", "01", "23", "", 1),  # EOS on the first step stays excluded.
     ],
 )
 def test_lm_eval_strips_complete_stop(
     args, recompute, prompt, draws, until, expected, steps
 ):
-    from eval_tasks.eval_adapter import EvalHarnessAdapter
-
     args.tokenizer.tokenize = args.tokenizer.encode = lambda text: list(map(int, text))
     args.tokenizer.detokenize = lambda ids: "".join(map(str, ids))
-    args.recompute = recompute
     args.padded_vocab_size = 5
-    sequence = iter(map(int, draws))
+    _check_lm_eval_stop(
+        args, recompute, prompt, list(map(int, draws)), until, expected, steps
+    )
+
+
+@pytest.mark.parametrize("recompute", [False, True], ids=["cached", "recompute"])
+@pytest.mark.parametrize(
+    "draws,until,expected,steps",
+    [
+        ([1, 2, 3, 1], "Question:", "A ", 3),  # Different ID after a space.
+        ([1, 2, 3, 1], ["", "est"], "A Qu", 2),  # Stop inside a token.
+        ([1, 4, 1], "Question", "A", 2),  # Standalone encoding adds BOS.
+        ([1, 5, 6, 1], "é", "A", 3),  # Incomplete UTF-8 after the second ID.
+        ([1, 8, 1], "<end>", "A", 2),  # The decoder hides special tokens.
+    ],
+)
+def test_lm_eval_stop_strings_in_context(
+    args, recompute, draws, until, expected, steps
+):
+    pieces = [b"", b"A", b" Question", b":", b"Question", b"\xc3", b"\xa9", b"est", b""]
+    encodings = {
+        "A": [1],
+        "Question:": [4, 3],
+        "Question": [0, 4],
+        "est": [7],
+        "é": [0, 5, 6],
+        "<end>": [8],
+    }
+    args.tokenizer.tokenize = encodings.__getitem__
+    args.tokenizer.detokenize = lambda ids: b"".join(pieces[i] for i in ids).decode()
+    args.padded_vocab_size = len(pieces)
+    _check_lm_eval_stop(args, recompute, "A", draws, until, expected, steps)
+
+
+def _check_lm_eval_stop(args, recompute, prompt, draws, until, expected, steps):
+    from eval_tasks.eval_adapter import EvalHarnessAdapter
+
+    args.recompute = recompute
+    sequence = iter(draws)
 
     def next_scores(inputs):
         scores = torch.zeros(*inputs[0].shape, args.padded_vocab_size)
