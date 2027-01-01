@@ -107,9 +107,11 @@ def cross_entropy(output, labels, _fp16=False, _fused=False, z_loss=0.0, metrics
     if compute_z_loss:
         losses, penalties = losses
     loss_mask = loss_mask.view(-1)
-    loss = torch.sum(losses.view(-1) * loss_mask) / loss_mask.sum()
+    # A fully masked micro-batch gives zero loss instead of 0 / 0.
+    denominator = loss_mask.sum().clamp_min(1.0)
+    loss = torch.sum(losses.view(-1) * loss_mask) / denominator
     if compute_z_loss:
-        penalty = torch.sum(penalties.view(-1) * loss_mask) / loss_mask.sum()
+        penalty = torch.sum(penalties.view(-1) * loss_mask) / denominator
         loss = add_z_loss(loss, penalty, z_loss, metrics)
     return loss
 

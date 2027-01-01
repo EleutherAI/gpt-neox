@@ -22,7 +22,9 @@ from tests.unit.test_qk_layernorm import _spawn_two_ranks, _tp_rank
 pytestmark = pytest.mark.cpu
 
 
-def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, fp16):
+def _check_sharded_lm_loss(
+    rank, world_size, device, dtype, fused, coefficient, fp16, mask=(1.0, 0.0, 0.5, 1.0)
+):
     # Targets and token maxima lie on different shards. Large offsets exercise
     # logsumexp stability, and the largest offset belongs to a masked token.
     logits = torch.tensor(
@@ -37,7 +39,7 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
     )
     logits = (logits + logits.new_tensor([[300], [400], [-100], [1e-7]])).unsqueeze(0)
     labels = torch.tensor([[4, 1, 0, 0]], device=device)
-    mask = torch.tensor([[1.0, 0.0, 0.5, 1.0]], device=device)
+    mask = torch.tensor([mask], device=device)
     if fp16:
         mask = mask.half()
 
@@ -45,7 +47,8 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
     reference = logits.detach().double().requires_grad_()
     token_losses = F.cross_entropy(reference.transpose(1, 2), labels, reduction="none")
     penalty = reference.logsumexp(dim=-1).square()
-    expected = ((token_losses + coefficient * penalty) * mask).sum() / mask.sum()
+    denominator = mask.sum().clamp_min(1.0)
+    expected = ((token_losses + coefficient * penalty) * mask).sum() / denominator
     expected.backward()
 
     shard = logits.chunk(world_size, dim=-1)[rank].contiguous().requires_grad_()
@@ -64,10 +67,10 @@ def _check_sharded_lm_loss(rank, world_size, device, dtype, fused, coefficient, 
     torch.testing.assert_close(loss, expected.to(work_dtype))
     if coefficient:
         torch.testing.assert_close(
-            metrics["lm_loss"], ((token_losses * mask).sum() / mask.sum()).float()
+            metrics["lm_loss"], ((token_losses * mask).sum() / denominator).float()
         )
         torch.testing.assert_close(
-            metrics["z_loss"], ((penalty * mask).sum() / mask.sum()).float()
+            metrics["z_loss"], ((penalty * mask).sum() / denominator).float()
         )
     else:
         assert metrics == {}
@@ -91,6 +94,11 @@ def _run_tensor_parallel_lm_loss(rank, world_size, store_path):
             # fp16_lm_cross_entropy
             _check_sharded_lm_loss(
                 rank, world_size, device, torch.float16, False, coefficient, True
+            )
+        # A fully masked micro-batch gives zero loss and gradients, not NaN.
+        for fused in (False, True):
+            _check_sharded_lm_loss(
+                rank, world_size, device, torch.float32, fused, 0.025, False, (0.0,) * 4
             )
 
 
