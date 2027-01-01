@@ -204,12 +204,6 @@ class NeoXArgsModel(NeoXArgsTemplate):
         - "sandwich_norm_outside_residual": N_out(x + f(N_in(x))) (Huginn).
     """
 
-    sandwich_norm_depth_init: Optional[dict] = None
-    """
-    Initial gains of the sandwich output RMSNorms, {attention: a, mlp: m}, each divided by
-    sqrt(num_layers). None keeps the default gain of 1.
-    """
-
     final_norm: bool = True
     """
     Apply normalization before the output head. Disable for classic post-norm.

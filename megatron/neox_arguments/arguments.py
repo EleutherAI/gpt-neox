@@ -1613,16 +1613,6 @@ class NeoXArgs(*BASE_CLASSES):
     def _validate_norm_placement(self):
         placement = self.norm_placement
         sandwich = placement.startswith("sandwich")
-        depth_init = self.sandwich_norm_depth_init
-        if depth_init is not None and (
-            not sandwich
-            or self.norm != "rmsnorm"
-            or set(depth_init) != {"attention", "mlp"}
-        ):
-            raise ValueError(
-                "sandwich_norm_depth_init requires a sandwich norm_placement, "
-                "norm: rmsnorm, and exactly the keys attention and mlp."
-            )
         if placement == "pre_norm":
             return
         if set(self.attention_config) - {"global", "flash"}:

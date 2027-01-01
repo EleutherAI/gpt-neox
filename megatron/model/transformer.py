@@ -1470,15 +1470,6 @@ class ParallelTransformerLayer(nn.Module):
         if self.sandwich_norm:
             self.attention_output_layernorm = norm(neox_args.hidden_size, eps=eps)
             self.mlp_output_layernorm = norm(neox_args.hidden_size, eps=eps)
-            if neox_args.sandwich_norm_depth_init is not None:
-                depth_scale = math.sqrt(neox_args.num_layers)
-                with torch.no_grad():
-                    self.attention_output_layernorm.scale.fill_(
-                        neox_args.sandwich_norm_depth_init["attention"] / depth_scale
-                    )
-                    self.mlp_output_layernorm.scale.fill_(
-                        neox_args.sandwich_norm_depth_init["mlp"] / depth_scale
-                    )
 
         # MLP
         def get_mlp(**kw):
