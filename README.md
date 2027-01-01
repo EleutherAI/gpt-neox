@@ -649,44 +649,9 @@ If you need to supply a hostfile for use with the MPI-based DeepSpeed launcher, 
 
 # Profiling
 
-We support profiling with Nsight Systems, the PyTorch Profiler, and PyTorch Memory Profiling.
+For an existing training run, look up the settings for timing traces and memory snapshots, how the capture window is numbered, and where each rank writes its files. [Profiling reference](PROFILING.md)
 
-## Nsight Systems Profiling
-
-To use the Nsight Systems profiling, set config options `profile`, `profile_step_start`, and `profile_step_stop` (see [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/neox_arguments.md) for argument usage, and [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/prof.yml) for a sample config).
-
-To populate nsys metrics, launch training with:
-
-```
-nsys profile -s none -t nvtx,cuda -o <path/to/profiling/output> --force-overwrite true \
---capture-range=cudaProfilerApi --capture-range-end=stop python $TRAIN_PATH/deepy.py \
-$TRAIN_PATH/train.py --conf_dir configs <config files>
-```
-
-The generated output file can then by viewed with the Nsight Systems GUI:
-
-![nsight-prof](images/nsight_profiling.png)
-
-## PyTorch Profiling
-
-To use the built-in PyTorch profiler, set config options `profile`, `profile_step_start`, and `profile_step_stop` (see [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/neox_arguments.md) for argument usage, and [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/prof.yml) for a sample config).
-
-The PyTorch profiler will save traces to your `tensorboard` log directory.  You can view these traces within
-TensorBoard by following the steps [here](https://pytorch.org/tutorials/intermediate/tensorboard_profiler_tutorial.html).
-
-![torch-prof](images/pytorch_profiling.png)
-
-## PyTorch Memory Profiling
-
-To use PyTorch Memory Profiling, set config options `memory_profiling` and `memory_profiling_path` (see [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/neox_arguments.md) for argument usage, and [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/prof.yml) for a sample config).
-
-![mem-prof](images/memory_profiling.png)
-
-View the generated profile with the [memory_viz.py](https://github.com/pytorch/pytorch/blob/main/torch/cuda/_memory_viz.py) script. Run with:
-
-```
-python _memory_viz.py trace_plot <generated_profile> -o trace.html
-```
+For hands-on practice, capture two iterations on one GPU and follow a backward pass in Perfetto. To skip training, download the saved H100 trace and start at step 3. [Profiling tutorial](tutorials/PROFILING_TUTORIAL.md) · [Download the example trace](https://raw.githubusercontent.com/aflah02/ProfilingTesting-NeoX/e891f0be36c37ac15582e0940c58c850b862d7aa/torch/rank0.1797753071056249226.pt.trace.json) · [Jump to step 3](tutorials/PROFILING_TUTORIAL.md#3-follow-a-backward-pass-from-the-cpu-to-the-gpu)
 
 # Adoption and Publications
 

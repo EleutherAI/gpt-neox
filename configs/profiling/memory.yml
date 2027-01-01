@@ -1,0 +1,5 @@
+# Standalone allocator capture for the same two steps as timing.yml.
+memory_profiling: true
+memory_profiling_path: logs/profiling/memory
+profile_step_start: 2
+profile_step_stop: 3

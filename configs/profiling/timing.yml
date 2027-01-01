@@ -1,0 +1,5 @@
+# PyTorch timing capture, or a CUDA capture range when launched with nsys.
+profile: true
+profile_step_start: 2
+profile_step_stop: 3
+tensorboard_dir: logs/profiling/torch

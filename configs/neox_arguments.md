@@ -227,39 +227,32 @@ Logging Arguments
 
     Default = False
 
-    Whether to take a memory snapshot of the model. Useful for debugging memory issues.
+    Record CUDA allocator history on global rank 0 and save a snapshot after each selected training iteration.
 
 - **memory_profiling_path**: str
 
     Default = None
 
-    Path to save memory snapshot to.
+    Directory for mem_snapshot.pickle. Required when memory_profiling is enabled.
 
 - **profile**: bool
 
     Default = False
 
-    Enable nsys and pytorch profiling. When using this option with nsys,
-    nsys options should be directly specified in commandline.
-    An example nsys commandline is
-    ```
-    nsys profile -s none -t nvtx,cuda -o <path/to/output_file>
-    --force-overwrite true
-    --capture-range=cudaProfilerApi
-    --capture-range-end=stop
-    ```
+    Capture a PyTorch timing trace per rank in tensorboard_dir (default: tensorboard/).
+    Under nsys profile, signal the CUDA capture range for Nsight Systems. See the [profiling reference](../PROFILING.md).
 
 - **profile_step_start**: int
 
     Default = 10
 
-    Step to start profiling at.
+    First training iteration to capture, zero-based and inclusive. Applies to timing and allocator snapshots.
 
 - **profile_step_stop**: int
 
     Default = 12
 
-    Step to stop profiling at.
+    Last training iteration to capture, zero-based and inclusive. Set equal to profile_step_start for one step.
 
 ## NeoXArgsMoE
 
