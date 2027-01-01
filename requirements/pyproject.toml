@@ -11,7 +11,7 @@ documentation = "https://www.github.com/eleutherai/gpt-neox"
 
 [tool.poetry.dependencies]
 python = "^3.10"
-deepspeed = {git = "https://github.com/EleutherAI/DeeperSpeed.git", rev = "0c91f20406b27e5eb3e3eada16ea25f30149c7ff"}
+deepspeed = {git = "https://github.com/aflah02/DeeperSpeed.git", rev = "b34dd510e71034aff6ffa08d176ad912056cfe29"}
 ftfy = "^6.0.1"
 huggingface_hub = "^0.11.0"
 jinja2 = "3.1.4"

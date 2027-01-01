@@ -1,5 +1,5 @@
 datasets<3.0.0
-deepspeed@git+https://github.com/EleutherAI/DeeperSpeed.git@0c91f20406b27e5eb3e3eada16ea25f30149c7ff#egg=deepspeed
+deepspeed@git+https://github.com/aflah02/DeeperSpeed.git@b34dd510e71034aff6ffa08d176ad912056cfe29#egg=deepspeed
 ftfy>=6.0.1
 huggingface_hub>=0.11.0
 jinja2==3.1.4
