@@ -39,7 +39,9 @@ from megatron.mpu.random import get_cuda_rng_tracker
 from megatron.mpu.utils import divide
 from megatron.mpu.utils import VocabUtility
 from megatron.model.positional_embeddings import RotaryEmbedding
-from megatron import mpu
+from megatron.model.utils import get_attention_head_dim
+
+from megatron.utils import get_layer_sliding_window_width
 
 # https://github.com/NVIDIA/TransformerEngine/issues/405
 import os
@@ -462,22 +464,23 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
             self.gqa = True
             self.num_kv_heads = neox_args.num_kv_heads
 
+        sliding_window_width = get_layer_sliding_window_width(neox_args, layer_number)
         # TE uses one bias flag for both the Q/K/V and output projections, so
         # NeoXArgs rejects "qkv" here and only "all" and "none" reach this point.
         use_bias = neox_args.use_bias_in_attn_linear == "all"
+        effective_head_dim = get_attention_head_dim(neox_args)
 
         super(TEMultiheadAttention, self).__init__(
             hidden_size=neox_args.hidden_size,
             num_attention_heads=neox_args.num_attention_heads,
+            kv_channels=effective_head_dim,
             attention_dropout=neox_args.attention_dropout,
             layernorm_epsilon=self.eps,
             init_method=self.init_method,
             output_layer_init_method=self.output_layer_init_method,
             layer_number=self.layer_number,
             window_size=(
-                (neox_args.sliding_window_width, 0)
-                if neox_args.sliding_window_width is not None
-                else None
+                (sliding_window_width, 0) if sliding_window_width is not None else None
             ),
             num_gqa_groups=self.num_kv_heads,
             input_layernorm=False,
@@ -497,10 +500,6 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
 
         self.rope_emb = None
         if neox_args.pos_emb == "rotary":
-            self.hidden_size_per_attention_head = mpu.divide(
-                neox_args.hidden_size, neox_args.num_attention_heads
-            )
-
             if neox_args.rotary_pct == 1:
                 self.rotary_ndims = None
             else:
@@ -578,9 +577,6 @@ class TEDelayedScaling(te.common.recipe.DelayedScaling):
     ##TODO Test with H100
     def __init__(self, neox_args):
 
-        self.neox_args = neox_args
-        self.tp_group = get_tensor_model_parallel_group()
-
         if neox_args.te_fp8_format == "e4m3":
             fp8_format = te.common.recipe.Format.E4M3
         elif neox_args.te_fp8_format == "hybrid":
@@ -598,6 +594,11 @@ class TEDelayedScaling(te.common.recipe.DelayedScaling):
             override_linear_precision=override_linear_precision,
             fp8_mha=neox_args.te_fp8_mha,
         )
+
+        # Set after super().__init__(): in TE 1.x, DelayedScaling is a pydantic
+        # dataclass whose constructor replaces the instance __dict__.
+        self.neox_args = neox_args
+        self.tp_group = get_tensor_model_parallel_group()
 
     def get_context(self):
         fp8_group = None

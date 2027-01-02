@@ -292,6 +292,15 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             "The converter would discard the full-head frequency spacing."
         )
 
+    head_dim = get_key(neox_config, "head_dim")
+    num_heads = get_key(neox_config, "num_attention_heads")
+    if head_dim is not None and head_dim * num_heads != get_key(
+        neox_config, "hidden_size"
+    ):
+        raise NotImplementedError(
+            "Hugging Face export requires head_dim = hidden_size / num_attention_heads."
+        )
+
     bias_mode = normalize_attention_bias(
         get_key(neox_config, "use_bias_in_attn_linear", "all")
     )
@@ -312,11 +321,21 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+    if "flash_sliding" in str(get_key(neox_config, "attention_config")):
+        raise NotImplementedError(
+            f"flash_sliding attention is not supported by the '{architecture}' "
+            "export: its HF config has one sliding window for every layer, so the "
+            "exported model would not match the NeoX model."
+        )
     if get_key(neox_config, "use_v_norm", False):
         raise NotImplementedError(
             f"use_v_norm=True is not supported by the '{architecture}' export: "
             "its HF model class does not normalize the attention values, so the "
             "exported model would not match the NeoX model."
+        )
+    if get_key(neox_config, "attention_softmax_scale") is not None:
+        raise NotImplementedError(
+            "Hugging Face export does not support attention_softmax_scale."
         )
     if get_key(neox_config, "use_bias_in_output_layer", False) and not is_rm:
         raise NotImplementedError(

@@ -29,7 +29,11 @@ import torch.nn.functional as F
 
 from megatron import print_rank_0
 from megatron import mpu
-from megatron.utils import get_ltor_masks_and_position_ids, is_mp_rank_0
+from megatron.utils import (
+    get_ltor_masks_and_position_ids,
+    get_mask_sliding_window_width,
+    is_mp_rank_0,
+)
 from megatron.data.indexed_dataset import make_builder, make_dataset
 from megatron.mpu.mappings import gather_from_model_parallel_region
 
@@ -41,7 +45,7 @@ def get_batch(neox_args, context_tokens: torch.Tensor):
         data=tokens,
         eod_token=neox_args.tokenizer.eod,
         eod_mask_loss=neox_args.eod_mask_loss,
-        sliding_window_width=neox_args.sliding_window_width,
+        sliding_window_width=get_mask_sliding_window_width(neox_args),
     )
     return tokens, attention_mask, position_ids
 
@@ -239,6 +243,14 @@ def stream_tokens(
     per step for batch item 0 if neox_args.return_logits, and is None otherwise. done
     marks EOS or a stop sequence.
     """
+    if "gmlp" in neox_args.attention_config or "amlp" in neox_args.attention_config:
+        if not recompute:
+            raise ValueError(
+                "Generation with gMLP or aMLP layers requires `recompute: true` "
+                "because the spatial gate needs the full token prefix."
+            )
+        model.module.inference_mode(use_cache=False)
+
     model.eval()
 
     if neox_args.is_pipe_parallel:

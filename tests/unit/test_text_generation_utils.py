@@ -35,6 +35,7 @@ def args(monkeypatch):
     monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
     return SimpleNamespace(
         tokenizer=SimpleNamespace(eod=0),
+        attention_config=["global"],
         seq_length=16,
         padded_vocab_size=2,
         eod_mask_loss=False,
@@ -174,6 +175,30 @@ def test_lm_eval_strips_complete_stop(
     assert adapter.generate_until([request]) == [expected]
     assert model.module.call_count == steps
 
+
+
+def test_lm_eval_sampling_leaves_rng_state_unchanged(args):
+    from eval_tasks.eval_adapter import EvalHarnessAdapter
+
+    args.tokenizer.tokenize = args.tokenizer.encode = lambda text: list(map(int, text))
+    args.tokenizer.detokenize = lambda ids: "".join(map(str, ids))
+    args.recompute = False
+    model = Mock(
+        device=torch.device("cpu"),
+        module=Mock(side_effect=lambda inputs: torch.zeros(*inputs[0].shape, 2)),
+    )
+    adapter = EvalHarnessAdapter.__new__(EvalHarnessAdapter)
+    adapter.model, adapter.neox_args, adapter.tokenizer = model, args, args.tokenizer
+    adapter.max_gen_toks, adapter.is_main = 4, True
+    adapter.generate = partial(generation.generate_samples_from_prompt, args, model)
+    request = SimpleNamespace(args=("1", {"do_sample": True, "temperature": 1.0}))
+    state = torch.get_rng_state()
+
+    adapter.generate_until([request])
+
+    # Only the sampling rank draws random numbers, so sampling must not leave the
+    # ranks' RNG states apart for training.
+    assert torch.equal(torch.get_rng_state(), state)
 
 @pytest.mark.parametrize("recompute", [False, True], ids=["cached", "recompute"])
 def test_stop_suffix_must_be_generated_by_each_row(args, cached_model, recompute):

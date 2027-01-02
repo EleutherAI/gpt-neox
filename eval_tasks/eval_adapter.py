@@ -63,12 +63,17 @@ class EvalHarnessAdapter(TemplateLM):
         return self.tokenizer.tokenize(string)
 
     def generate_until(self, requests, disable_tqdm=False):
+        device = torch.device(self.model.device)
+        devices = [device] if device.type == "cuda" else []
         self.model.module.inference_mode(use_cache=not self.neox_args.recompute)
         try:
-            return [
-                self._generate_until(*req.args)
-                for req in tqdm(requests, disable=disable_tqdm or not self.is_main)
-            ]
+            # Only the sampling rank draws random numbers. Restoring the RNG
+            # states keeps the ranks in step for training.
+            with torch.random.fork_rng(devices=devices):
+                return [
+                    self._generate_until(*req.args)
+                    for req in tqdm(requests, disable=disable_tqdm or not self.is_main)
+                ]
         finally:
             self.model.module.train_mode()
 
@@ -162,6 +167,9 @@ class EvalHarnessAdapter(TemplateLM):
             torch.distributed.broadcast(greedy, src=src, group=group)
             res = list(zip(lls.tolist(), map(bool, greedy.tolist())))
 
+        if self.is_pipe_parallel:
+            # Training must not reuse the evaluation's pipeline buffers.
+            self.model.reset_activation_shape()
         self.model.module.train_mode()
         return res
 
@@ -176,9 +184,8 @@ class EvalHarnessAdapter(TemplateLM):
         data_iterator = iter([{"text": F.pad(inps, pad=(0, 1))}])
 
         if self.neox_args.is_pipe_parallel:
-            # stops deepspeed pipe parallel from hanging
-            self.model.first_output_send = True
-            self.model.pipe_recv_buf = None
+            # Evaluation batches change shape, so clear the cached pipeline buffers.
+            self.model.reset_activation_shape()
             _, logits = self._forward_step_fn(
                 model=self.model, data_iterator=data_iterator
             )

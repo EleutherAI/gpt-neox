@@ -31,6 +31,7 @@ ATTENTION_TYPE_CHOICES = [
     "gmlp",
     "amlp",
     "flash",
+    "flash_sliding",
     "rwkv",
     "mamba",
 ]
@@ -142,6 +143,11 @@ class NeoXArgsModel(NeoXArgsTemplate):
     If num_kv_heads is set, will control only number of query heads.
     """
 
+    head_dim: Optional[int] = None
+    """
+    Width of each query, key, and value attention head. Defaults to hidden_size / num_attention_heads.
+    """
+
     num_kv_heads: int = None
     """
     Number of transformer key/value attention heads.
@@ -162,6 +168,9 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     Number of earlier tokens each token attends to in sliding window attention. HF's
     `sliding_window` also counts the current token, so it is this value plus one.
+
+    If no layer in `attention_config` is `flash_sliding`, the window applies to every layer. Otherwise
+    it applies only to the `flash_sliding` layers, and all other layers use full attention.
     """
 
     max_position_embeddings: int = None
@@ -345,13 +354,17 @@ class NeoXArgsModel(NeoXArgsTemplate):
     The first item in the list specifies the attention type(s), and should be a list of strings. The second item
     specifies the number of times to repeat those attention types in the full list.
 
-    attention type choices:  [global, "gmlp", "amlp", "flash", "mamba", "rwkv"]
+    attention type choices:  [global, "gmlp", "amlp", "flash", "flash_sliding", "mamba", "rwkv"]
 
     So a 12 layer network with only global attention could be specified like:
         [[[`global`], 12]]
 
     or a 12 layer network with alternating global / flash like:
         [[[`global`, `flash`], 6]]
+
+    `flash_sliding` is flash attention limited to the last `sliding_window_width` tokens. Mixing it with
+    `flash` gives alternating local and global layers, such as Gemma 2's:
+        [[[`flash_sliding`, `flash`], "all"]]
 
     If none is specified, this defaults to
         [[[`global`], n_layers]]
@@ -459,6 +472,13 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Scale Q * K^T by 1 / layer-number. If this flag is set, then it will automatically set attention-softmax-in-fp32 to true
     """
 
+    attention_softmax_scale: float = None
+    """
+    Multiply Q * K^T by this value in place of 1 / sqrt(head_dim). Gemma 2 and 3 use
+    query_pre_attn_scalar ** -0.5, and Gemma 4 uses 1.0. Supported with global and flash
+    attention, but not with mup, completep or Transformer Engine attention.
+    """
+
     use_cpu_initialization: bool = False
     """
     If set, affine parallel weights initialization uses CPU
@@ -493,7 +513,7 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     rotary_pct: float = 1.0
     """
-    pct of hidden dims to apply rotary positional embedding to
+    Fraction of each attention head dimension to apply rotary positional embedding to.
     """
 
     rotary_proportional: bool = False
@@ -1052,7 +1072,9 @@ class NeoXArgsOther(NeoXArgsTemplate):
 
     eod_mask_loss: bool = False
     """
-    Mask loss for the end of document tokens.
+    Mask the loss on the token that follows each end-of-document (EOD) token.
+    For [A, EOD, B], predicting EOD after A still counts toward the loss, and
+    predicting B after EOD does not.
     """
 
     adlr_autoresume: bool = False
@@ -1804,7 +1826,7 @@ class NeoXArgsTextgen(NeoXArgsTemplate):
 
     recompute: bool = False
     """
-    During generation recompute all attention instead of using previously computed keys/values.
+    Recompute the full context at each generation step. Set to true when generating with any gMLP or aMLP layer.
     """
 
     eval_results_prefix: str = ""

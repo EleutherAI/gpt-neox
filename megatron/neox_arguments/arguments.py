@@ -259,6 +259,7 @@ def _validate_qk_norm_args(
     num_kv_heads,
     model_parallel_size,
     te_mha=False,
+    head_dim=None,
 ):
     """Validate QK normalization options before model construction."""
     if use_qk_norm and te_mha:
@@ -299,7 +300,7 @@ def _validate_qk_norm_args(
         and effective_num_kv_heads != num_attention_heads
         and not qk_norm_separate
     ):
-        head_size = hidden_size // num_attention_heads
+        head_size = head_dim or hidden_size // num_attention_heads
         q_norm_size = num_attention_heads // model_parallel_size * head_size
         k_norm_size = effective_num_kv_heads // model_parallel_size * head_size
         raise ValueError(
@@ -1522,15 +1523,20 @@ class NeoXArgs(*BASE_CLASSES):
                 "none",
             ), f"inter_document_attention_masking does not support pos_emb {self.pos_emb}"
             if self.te_mha:
-                assert set(self.attention_config) <= {"global", "flash"}
+                assert set(self.attention_config) <= {
+                    "global",
+                    "flash",
+                    "flash_sliding",
+                }
                 assert packaging.version.Version(
                     version("transformer-engine")
                 ) >= packaging.version.Version(
                     "1.12.0"
                 ), "inter_document_attention_masking requires Transformer Engine >= 1.12.0"
             else:
-                assert set(self.attention_config) == {
-                    "flash"
+                assert set(self.attention_config) <= {
+                    "flash",
+                    "flash_sliding",
                 }, "inter_document_attention_masking requires flash attention in every layer"
 
         # Multi-query or grouped-query attention settings
@@ -1541,13 +1547,18 @@ class NeoXArgs(*BASE_CLASSES):
             ), "num_kv_heads must evenly divide num_attention_heads and be no greater than it"
 
             if self.num_kv_heads < self.num_attention_heads:
-                assert all(
-                    (attn_type == "flash") or (attn_type == "global")
-                    for attn_type in self.attention_config
-                ), "GQA / MQA currently only compatible with Flash or standard global/sliding window Attention"
+                assert set(self.attention_config) <= {
+                    "global",
+                    "flash",
+                    "flash_sliding",
+                }, "GQA / MQA currently only compatible with Flash or standard global/sliding window Attention"
                 assert (
                     self.num_kv_heads % self.model_parallel_size == 0
                 ), "Number of KV heads must be at least model_parallel_size for now!"
+        if "flash_sliding" in self.attention_config:
+            assert (
+                self.sliding_window_width is not None
+            ), "flash_sliding attention requires sliding_window_width"
         # The flash attention path never adds the relative position bias, so the
         # RPE parameters would be created but neither used nor trained.
         if self.pos_emb == "rpe" and "flash" in self.attention_config:
@@ -1558,7 +1569,7 @@ class NeoXArgs(*BASE_CLASSES):
             )
 
         # Flash attention version >=2.3.0 required to combine Flash + Sliding Window Attention
-        if "flash" in self.attention_config:
+        if {"flash", "flash_sliding"} & set(self.attention_config):
             _flash_version = packaging.version.Version(version("flash-attn"))
             if self.sliding_window_width is not None:
                 assert _flash_version >= packaging.version.Version(
@@ -1566,6 +1577,12 @@ class NeoXArgs(*BASE_CLASSES):
                 ), f"Flash-Attention version ({str(_flash_version)}) must be >= 2.3.0 to support sliding window attention."
             if self.pos_emb == "alibi":
                 if not _flash_version >= packaging.version.Version("2.4.0.post1"):
+                    # The triton fallback has no window_size argument, so it
+                    # would silently attend to every earlier token.
+                    assert self.sliding_window_width is None, (
+                        f"Flash-Attention version ({str(_flash_version)}) must be >= 2.4.0.post1 "
+                        "to combine AliBi with sliding window attention."
+                    )
                     print(
                         f"Warning: Flash-Attention version ({str(_flash_version)}) must be >= 2.4.0.post1 to support AliBi. Falling back to flash-attn triton backend, but version 2.4.0.post1 or later will be required in future."
                     )
@@ -1657,11 +1674,11 @@ class NeoXArgs(*BASE_CLASSES):
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
         unsupported_attention = sorted(
-            set(self.attention_config) - {"global", "flash"}
+            set(self.attention_config) - {"global", "flash", "flash_sliding"}
         )
         if unsupported_attention:
             raise ValueError(
-                f"parameterization: {name} supports global and flash attention only. "
+                f"parameterization: {name} supports global, flash and flash_sliding attention only. "
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
@@ -1695,7 +1712,7 @@ class NeoXArgs(*BASE_CLASSES):
                     "`attn_softmax_clipping` is not supported with "
                     "`te_mha` or `te_fp8_mha`."
                 )
-            if "flash" in self.attention_config:
+            if {"flash", "flash_sliding"} & set(self.attention_config):
                 raise ValueError(
                     "`attn_softmax_clipping` is not supported by attention types: flash."
                 )
@@ -1729,16 +1746,29 @@ class NeoXArgs(*BASE_CLASSES):
                 raise ValueError(error_message)
                 return False
 
+        if self.attention_softmax_scale is not None:
+            if not self.attention_softmax_scale > 0:
+                raise ValueError("attention_softmax_scale must be greater than zero")
+            if self.parameterization != "sp" or self.te_mha or self.te_fp8_mha:
+                raise ValueError(
+                    "attention_softmax_scale is not supported with mup, completep or "
+                    "Transformer Engine attention"
+                )
+
         if self.parameterization != "sp":
             self._validate_parameterization()
 
         for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be greater than zero")
+        if self.head_dim is not None and self.head_dim <= 0:
+            raise ValueError("head_dim must be greater than zero")
 
         # Checks.
-        if self.hidden_size % self.num_attention_heads != 0 and not (
-            "mamba" in self.attention_config
+        if (
+            self.head_dim is None
+            and self.hidden_size % self.num_attention_heads != 0
+            and "mamba" not in self.attention_config
         ):
             error_message = (
                 f"{FAIL}"
@@ -1754,7 +1784,7 @@ class NeoXArgs(*BASE_CLASSES):
                 raise ValueError("`rotary_proportional` requires `pos_emb: rotary`.")
             if not 0 < self.rotary_pct < 1:
                 raise ValueError("`rotary_proportional` requires 0 < rotary_pct < 1.")
-            head_dim = self.hidden_size // self.num_attention_heads
+            head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
             rotary_dim = int(head_dim * self.rotary_pct)
             if rotary_dim == 0 or rotary_dim % 2:
                 raise ValueError(
@@ -1783,6 +1813,7 @@ class NeoXArgs(*BASE_CLASSES):
             num_kv_heads=self.num_kv_heads,
             model_parallel_size=self.model_parallel_size,
             te_mha=self.te_mha or self.te_fp8_mha,
+            head_dim=self.head_dim,
         )
 
         _validate_v_norm_args(
