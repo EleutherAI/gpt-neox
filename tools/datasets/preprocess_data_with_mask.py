@@ -326,7 +326,7 @@ def main():
         builders[key] = indexed_dataset.make_builder(
             output_bin_files[key],
             impl=args.dataset_impl,
-            vocab_size=tokenizer.vocab_size,
+            vocab_size=indexed_dataset.effective_vocab_size(tokenizer),
         )
     if token_mask:
         assert (
@@ -342,7 +342,7 @@ def main():
         builders[key] = indexed_dataset.make_builder(
             output_bin_files[key],
             impl=args.dataset_impl,
-            vocab_size=tokenizer.vocab_size,
+            vocab_size=indexed_dataset.effective_vocab_size(tokenizer),
         )
     int32_labels = ["text", "label"]
     for l in int32_labels:
@@ -361,7 +361,7 @@ def main():
         # add each tokenized document / sentence
         for key, sentences in doc.items():
             for sentence in sentences:
-                builders[key].add_item(np.array(sentence, dtype=builders[key].dtype))
+                builders[key].add_item(np.asarray(sentence, dtype=np.int64))
                 if token_mask:
                     masked_sentence = mask(sentence, token_mask)
                     builders["label"].add_item(

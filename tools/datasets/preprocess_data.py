@@ -213,7 +213,7 @@ def main(input_args=None):
         builders[key] = indexed_dataset.make_builder(
             output_bin_files[key],
             impl=args.dataset_impl,
-            vocab_size=tokenizer.vocab_size,
+            vocab_size=indexed_dataset.effective_vocab_size(tokenizer),
         )
 
     # actually do tokenization
@@ -229,7 +229,7 @@ def main(input_args=None):
         # add each tokenized document / sentence
         for key, sentences in doc.items():
             for sentence in sentences:
-                builders[key].add_item(np.array(sentence, dtype=builders[key].dtype))
+                builders[key].add_item(np.asarray(sentence, dtype=np.int64))
             # separate with eos token
             builders[key].end_document()
 

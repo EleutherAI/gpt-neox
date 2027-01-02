@@ -32,6 +32,65 @@ def __best_fitting_dtype(vocab_size=None):
         return np.int32
 
 
+def effective_vocab_size(tokenizer):
+    """Return an exclusive upper bound (max_token_id + 1) across base + added/sparse tokens."""
+    if tokenizer is None:
+        return None
+    upper = getattr(tokenizer, "vocab_size", 0) or 0
+    for candidate in (tokenizer, getattr(tokenizer, "tokenizer", None)):
+        if candidate is None:
+            continue
+        try:
+            upper = max(upper, len(candidate))
+        except TypeError:
+            pass
+        vocab_dict = None
+        if hasattr(candidate, "get_vocab"):
+            try:
+                vocab_dict = candidate.get_vocab()
+            except (AttributeError, NotImplementedError, TypeError, ValueError):
+                vocab_dict = None
+        elif hasattr(candidate, "vocab"):
+            try:
+                vocab_dict = candidate.vocab
+            except NotImplementedError:
+                vocab_dict = None
+        if isinstance(vocab_dict, dict) and vocab_dict:
+            upper = max(upper, max(vocab_dict.values()) + 1)
+    return upper or None
+
+
+def _validate_and_cast_item(item, dtype):
+    target_dtype = np.dtype(dtype)
+    if isinstance(item, torch.Tensor):
+        raw = item.detach().cpu().numpy()
+    elif isinstance(item, np.ndarray):
+        raw = item
+    else:
+        raw = np.asarray(item)
+
+    if not np.issubdtype(raw.dtype, np.number) and raw.size > 0:
+        raise TypeError(f"Expected numeric token array, got dtype {raw.dtype}")
+
+    if (
+        raw.dtype != target_dtype
+        and np.issubdtype(target_dtype, np.integer)
+        and raw.size > 0
+    ):
+        info = np.iinfo(target_dtype)
+        min_val = int(raw.min())
+        max_val = int(raw.max())
+        if min_val < info.min or max_val > info.max:
+            raise OverflowError(
+                f"Token IDs [{min_val}, {max_val}] out of bounds for {target_dtype} "
+                f"[{info.min}, {info.max}]. Pass vocab_size >= 65536 to select int32."
+            )
+        return np.asarray(raw, dtype=target_dtype)
+
+    assert isinstance(raw, np.ndarray) and raw.dtype == target_dtype
+    return raw
+
+
 def infer_dataset_impl(path):
     if IndexedDataset.exists(path):
         with open(index_file_path(path), "rb") as f:
@@ -269,6 +328,7 @@ class IndexedDatasetBuilder(object):
     element_sizes = {
         np.uint8: 1,
         np.int8: 1,
+        np.uint16: 2,
         np.int16: 2,
         np.int32: 4,
         np.int64: 8,
@@ -286,7 +346,7 @@ class IndexedDatasetBuilder(object):
         self.doc_idx = [0]
 
     def add_item(self, np_array):
-        assert isinstance(np_array, np.ndarray) and np_array.dtype == self.dtype
+        np_array = _validate_and_cast_item(np_array, self.dtype)
         bytes = self.out_file.write(np_array)
         self.data_offsets.append(self.data_offsets[-1] + bytes / self.element_size)
         for s in np_array.shape:
@@ -569,7 +629,7 @@ class MMapIndexedDatasetBuilder(object):
         return self._dtype
 
     def add_item(self, np_array):
-        assert isinstance(np_array, np.ndarray) and np_array.dtype == self.dtype
+        np_array = _validate_and_cast_item(np_array, self.dtype)
         self._data_file.write(np_array.tobytes(order="C"))
         self._sizes.append(np_array.size)
 
