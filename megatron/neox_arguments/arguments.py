@@ -1559,6 +1559,15 @@ class NeoXArgs(*BASE_CLASSES):
             assert (
                 self.sliding_window_width is not None
             ), "flash_sliding attention requires sliding_window_width"
+        # The flash attention path never adds the relative position bias, so the
+        # RPE parameters would be created but neither used nor trained.
+        if self.pos_emb == "rpe" and "flash" in self.attention_config:
+            raise ValueError(
+                "pos_emb 'rpe' is not supported with flash attention: the relative "
+                "position bias is only applied by standard attention. Use another "
+                "pos_emb or a non-flash attention type."
+            )
+
         # Flash attention version >=2.3.0 required to combine Flash + Sliding Window Attention
         if {"flash", "flash_sliding"} & set(self.attention_config):
             _flash_version = packaging.version.Version(version("flash-attn"))
