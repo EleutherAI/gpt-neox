@@ -48,11 +48,11 @@ class Encoder(object):
         # Use Encoder class as a container for global data
         Encoder.tokenizer = build_tokenizer(self.args)
 
-    def encode(self, text):
-        if self.args.ftfy:
-            text = ftfy.fix_text(text)
+    def encode(self, texts):
         ids = {}
-        for key in self.args.jsonl_keys:
+        for key, text in zip(self.args.jsonl_keys, texts):
+            if self.args.ftfy:
+                text = ftfy.fix_text(text)
             doc_ids = []
             text_ids = Encoder.tokenizer.tokenize(text)
             if len(text_ids) > 0:
@@ -60,7 +60,7 @@ class Encoder(object):
             if self.args.append_eod and doc_ids:
                 doc_ids[-1].append(Encoder.tokenizer.eod)
             ids[key] = doc_ids
-        return ids, len(text)
+        return ids, sum(len(text) for text in texts)
 
 
 def get_args(input_args=None):
@@ -156,18 +156,20 @@ def get_args(input_args=None):
     return args
 
 
-def yield_from_files(fnames: list, semaphore):
+def yield_from_files(fnames: list, semaphore, jsonl_keys: list):
     """
     Iterator over input documents using lm_dataformat. Should be able to handle jsons / texts /
     other compressed formats. Also filters out empty documents.
 
     :param fnames: list of filenames
+    :param jsonl_keys: keys to read from each jsonl document; yields one tuple of texts per document
     """
 
     def yielder(fname, semaphore):
-        for f in filter(lambda x: x, lmd.Reader(fname).stream_data()):
+        streams = [lmd.Reader(fname).stream_data(key=key) for key in jsonl_keys]
+        for texts in filter(any, zip(*streams)):
             semaphore.acquire()
-            yield f
+            yield texts
 
     for fname in fnames:
         semaphore.acquire()
@@ -189,7 +191,7 @@ def main(input_args=None):
     semaphore = Semaphore(10000 + args.workers)
 
     # use multiprocessing to iterate over input documents
-    fin = yield_from_files(args.input.split(","), semaphore)
+    fin = yield_from_files(args.input.split(","), semaphore, args.jsonl_keys)
 
     if args.workers > 1:
         pool = multiprocessing.Pool(args.workers, initializer=encoder.initializer)
