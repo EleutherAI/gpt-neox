@@ -321,26 +321,26 @@ def main():
         builders[key] = indexed_dataset.make_builder(
             output_bin_files[key],
             impl=args.dataset_impl,
-            vocab_size=tokenizer.vocab_size,
+            vocab_size=indexed_dataset.effective_vocab_size(tokenizer),
         )
         builders[key]._dtype = np.int32
-        # With --no-mask the labels equal the tokens.
-        assert (
-            key + "_label" not in args.jsonl_keys
-        ), "label should not be included as it will be generated according to the mask."
-        label_key = key + "_label"
-        output_bin_files[label_key] = "{}_{}_{}.bin".format(
-            args.output_prefix, label_key, "document"
-        )
-        output_idx_files[label_key] = "{}_{}_{}.idx".format(
-            args.output_prefix, label_key, "document"
-        )
-        builders[label_key] = indexed_dataset.make_builder(
-            output_bin_files[label_key],
-            impl=args.dataset_impl,
-            vocab_size=tokenizer.vocab_size,
-        )
-        builders[label_key]._dtype = np.int32
+        if not args.no_mask:
+            assert (
+                key + "_label" not in args.jsonl_keys
+            ), "label should not be included as it will be generated according to the mask."
+            label_key = key + "_label"
+            output_bin_files[label_key] = "{}_{}_{}.bin".format(
+                args.output_prefix, label_key, "document"
+            )
+            output_idx_files[label_key] = "{}_{}_{}.idx".format(
+                args.output_prefix, label_key, "document"
+            )
+            builders[label_key] = indexed_dataset.make_builder(
+                output_bin_files[label_key],
+                impl=args.dataset_impl,
+                vocab_size=indexed_dataset.effective_vocab_size(tokenizer),
+            )
+            builders[label_key]._dtype = np.int32
         if args.reward_key is not None:
             assert (
                 key + "_reward" not in args.jsonl_keys
@@ -355,7 +355,7 @@ def main():
             builders[reward_key] = indexed_dataset.make_builder(
                 output_bin_files[reward_key],
                 impl=args.dataset_impl,
-                vocab_size=tokenizer.vocab_size,
+                vocab_size=indexed_dataset.effective_vocab_size(tokenizer),
             )
             builders[reward_key]._dtype = np.int32
 
@@ -374,7 +374,7 @@ def main():
             tokens = conv[0]
             token_mask = conv[1]
             reward = conv[2]
-            builders[key].add_item(np.array(tokens, dtype=builders[key].dtype))
+            builders[key].add_item(np.asarray(tokens, dtype=np.int64))
             builders[key + "_label"].add_item(
                 np.array(token_mask, dtype=builders[key + "_label"].dtype)
             )
